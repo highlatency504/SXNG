@@ -1,0 +1,137 @@
+{
+  "root": "ROADMAP",
+  "items": [
+    {
+      "id": "ROADMAP",
+      "kind": "index",
+      "title": "Roadmap de SXNG",
+      "summary": "Seguimiento de los bloques del motor, el perfil Scarlett y las interfaces de SXNG. Las tareas reclamables explican el alcance y la evidencia requerida."
+    },
+    {
+      "id": "B00",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "areas": ["infra"],
+      "title": "Repositorio y relevo",
+      "summary": "Establecer el Git, la documentación y el laboratorio separados del producto.",
+      "acceptance": ["El launcher compila en Windows x64", "El índice contiene únicamente producto y documentación"],
+      "initiallyDone": true
+    },
+    {
+      "id": "B01",
+      "kind": "epic",
+      "parent": "ROADMAP",
+      "areas": ["engine"],
+      "title": "Cargador y servicios básicos",
+      "summary": "Ejecutar un invitado PE x64 propio dentro de sxng-runner y demostrar el cargador y los servicios antes de Scarlett. Casos L01–L09 en el manual."
+    },
+    {
+      "id": "B01.1",
+      "kind": "task",
+      "parent": "B01",
+      "after": ["B00"],
+      "areas": ["engine"],
+      "title": "Inspección PE y contrato del runner",
+      "summary": "Crear el workspace Rust x64 y una inspección PE32+ de solo lectura. Fijar toolchain, CLI y diagnósticos.",
+      "acceptance": ["L01 inspecciona el PE válido y conserva su hash", "L02 rechaza truncado y arquitectura incompatible", "El PR compila con el lockfile"]
+    },
+    {
+      "id": "B01.2",
+      "kind": "task",
+      "parent": "B01",
+      "after": ["B01.1"],
+      "areas": ["engine"],
+      "title": "Carga e importaciones con un invitado propio",
+      "summary": "Ejecutar guest.exe en el proceso del runner y demostrar al menos un servicio real de SXNG por el contrato de importaciones.",
+      "acceptance": ["L03 comprueba PID, solicitud y respuesta del servicio", "L04 verifica orden y código de salida", "L05 detecta importación ausente antes de la entrada"]
+    },
+    {
+      "id": "B01.3",
+      "kind": "task",
+      "parent": "B01",
+      "after": ["B01.2"],
+      "areas": ["engine", "storage"],
+      "title": "TLS, hilos, archivos y cierre",
+      "summary": "Completar el invitado de prueba con TLS por hilo, E/S controlada, fallos recuperables y sesiones independientes.",
+      "acceptance": ["L06–L09 cubren TLS, archivos, reintento y aislamiento", "L01–L09 pasan en secuencia completa", "El kit se conserva en lab y el PR de producto apunta a los resultados"]
+    },
+    {
+      "id": "B02",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "after": ["B01"],
+      "areas": ["engine", "storage"],
+      "title": "Sesiones, compatibilidad y persistencia",
+      "summary": "Identidad de instalación, configuración efectiva tipada, catálogo HLE y caché versionada.",
+      "acceptance": ["Dos instalaciones conservan espacios distintos", "Actualizar el título conserva partidas", "La caché tolera concurrencia y fallos de escritura"]
+    },
+    {
+      "id": "B03",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "after": ["B01"],
+      "areas": ["gpu"],
+      "title": "GPU y shaders mínimos",
+      "summary": "Validar un backend Windows D3D12 con shaders propios, descriptores y sincronización.",
+      "acceptance": ["Frame, compute y copia de texturas verificables", "Orden reproducible en dos colas", "Error de dispositivo observable"]
+    },
+    {
+      "id": "B04",
+      "kind": "epic",
+      "parent": "ROADMAP",
+      "areas": ["engine"],
+      "title": "Servicios del título",
+      "summary": "Ampliar la cobertura de servicios según observaciones del invitado y sus casos de error."
+    },
+    {
+      "id": "B04.1",
+      "kind": "task",
+      "parent": "B04",
+      "after": ["B02"],
+      "areas": ["engine", "storage"],
+      "title": "Entrada, audio y guardado",
+      "summary": "Añadir los servicios mínimos de entrada, audio y partidas con límites explícitos.",
+      "acceptance": ["Mando tolera desconexión y reconexión", "Buffers de audio validados y guardado con reintento"]
+    },
+    {
+      "id": "B04.2",
+      "kind": "task",
+      "parent": "B04",
+      "after": ["B02", "B03"],
+      "areas": ["storage", "gpu"],
+      "title": "Streaming y cancelación",
+      "summary": "Implantar la cola de streaming con cancelación y presupuestos observables.",
+      "acceptance": ["Orden, cancelación y presión de recursos verificados"]
+    },
+    {
+      "id": "B05",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "after": ["B02", "B03", "B04"],
+      "areas": ["engine", "compat"],
+      "title": "Perfil Scarlett",
+      "summary": "Fijar compilación, perfil y configuración efectiva del control VODKA y comparar con SXNG.",
+      "acceptance": ["Arranque frío y caliente comparables", "Render, audio, mando, guardado y relanzamiento verificados"]
+    },
+    {
+      "id": "B06",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "after": ["B05"],
+      "areas": ["ui"],
+      "title": "WinUI y menú F10",
+      "summary": "Conectar WinUI al runner y conservar F10 con diseño SXNG sobre el mismo servicio de ajustes.",
+      "acceptance": ["Foco y errores de sesión visibles", "Ajustes efectivos coherentes y aplicación inmediata o diferida comprobada"]
+    },
+    {
+      "id": "B07",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "after": ["B05", "B06"],
+      "areas": ["compat", "gpu"],
+      "title": "Paridad y escala",
+      "summary": "Completar capacidades con criterios de fidelidad, rendimiento y distribución reproducible.",
+      "acceptance": ["Matriz por capacidad y host", "p99, memoria y fidelidad comparados", "Instalación limpia con runtimes reproducibles"]
+    }
+  ]
+}

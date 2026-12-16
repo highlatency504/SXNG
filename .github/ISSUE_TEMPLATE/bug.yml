@@ -1,0 +1,18 @@
+name: Defecto
+description: Informar de un fallo reproducible de SXNG
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: textarea
+    id: current
+    attributes:
+      label: Resultado observado y esperado
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Pasos, versión y entorno
+      description: Indica el commit o versión, Windows y los pasos mínimos de reproducción.
+    validations:
+      required: true

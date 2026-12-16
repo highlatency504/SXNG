@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="SXNG.Launcher.Pages.HomePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer HorizontalContentAlignment="Stretch" VerticalScrollBarVisibility="Auto">
+                <Grid x:Name="Dashboard" Padding="28,22,28,28" RowSpacing="20">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition x:Name="DashboardRail" Width="0" />
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <TextBlock Grid.ColumnSpan="2" AutomationProperties.HeadingLevel="Level1" Style="{StaticResource SxPageTitleStyle}" Text="{Binding Home, Source={StaticResource LauncherStrings}}" />
+
+            <Grid Grid.Row="1" Grid.ColumnSpan="2" ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition x:Name="FavoritesRail" Width="264" />
+                </Grid.ColumnDefinitions>
+
+                <Border x:Name="HeroPanel" Height="308" Style="{StaticResource SxGlassPanelStyle}">
+                    <Grid>
+                        <Border x:Name="HeroArt" CornerRadius="11" />
+                        <Border Background="{ThemeResource SxHeroShade}" CornerRadius="11" IsHitTestVisible="False" />
+                        <StackPanel Margin="24" VerticalAlignment="Bottom" Spacing="8">
+                            <TextBlock
+                                x:Name="HeroContext"
+                                Style="{StaticResource SxEyebrowStyle}"
+                                Foreground="{ThemeResource SxAccentBrush}"
+                                Text="{Binding LastGame, Source={StaticResource LauncherStrings}}" />
+                            <TextBlock
+                                x:Name="HeroTitle"
+                                FontSize="40"
+                                Style="{StaticResource SxPageTitleStyle}"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock
+                                x:Name="HeroMeta"
+                                Foreground="{ThemeResource SxTextSecondaryBrush}"
+                                Style="{StaticResource BodyTextBlockStyle}" />
+                            <Button
+                                x:Name="ContinueButton"
+                                AutomationProperties.AutomationId="HomeContinue"
+                                AutomationProperties.Name="{Binding ResumeLastGame, Source={StaticResource LauncherStrings}}"
+                                Margin="0,8,0,0"
+                                Click="Continue_Click"
+                                Style="{StaticResource SxCompactPrimaryStyle}">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconPlay}" Width="13" Height="13" Foreground="{ThemeResource SxOnAccentBrush}" />
+                                    <TextBlock x:Name="ContinueLabel" Style="{StaticResource SxActionLabelStyle}" Text="{Binding Resume, Source={StaticResource LauncherStrings}}" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <Border Grid.Column="1" Padding="16" Style="{StaticResource SxGlassPanelStyle}">
+                    <Grid RowSpacing="12">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock AutomationProperties.HeadingLevel="Level2" Style="{StaticResource SxSectionTitleStyle}" Text="{Binding Favorites, Source={StaticResource LauncherStrings}}" />
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                            <StackPanel x:Name="FavoritesList" Spacing="6" />
+                        </ScrollViewer>
+                        <Grid Grid.Row="2" ColumnSpacing="10" Padding="0,12,0,0"
+                              BorderBrush="{ThemeResource SxDividerBrush}" BorderThickness="0,1,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="36" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border Width="36" Height="36" VerticalAlignment="Center"
+                                    CornerRadius="8" Background="{ThemeResource SxGlassFillStrong}">
+                                <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconGamepad}" x:Name="PadIcon" Width="17" Height="17" />
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock x:Name="PadTitle" Style="{StaticResource BodyStrongTextBlockStyle}" Foreground="{ThemeResource SxTextPrimaryBrush}" />
+                                <TextBlock x:Name="PadDetail" Style="{StaticResource CaptionTextBlockStyle}"
+                                           Foreground="{ThemeResource SxTextSecondaryBrush}" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Grid>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <Grid x:Name="RecentHeader" Grid.Row="2" Grid.ColumnSpan="2">
+                <TextBlock AutomationProperties.HeadingLevel="Level2" VerticalAlignment="Center"
+                           Style="{StaticResource SxSectionTitleStyle}" Text="{Binding RecentGames, Source={StaticResource LauncherStrings}}" />
+                <Button HorizontalAlignment="Right" x:Name="OpenLibraryButton" AutomationProperties.AutomationId="HomeOpenLibrary" AutomationProperties.Name="{Binding OpenLibrary, Source={StaticResource LauncherStrings}}"
+                        Click="OpenLibrary_Click" Style="{StaticResource SxCompactSecondaryStyle}">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Style="{StaticResource SxActionLabelStyle}" Text="{Binding OpenLibrary, Source={StaticResource LauncherStrings}}" />
+                        <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconNext}" Width="12" Height="12" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+            <Grid x:Name="RecentRow" Grid.Row="3" Grid.ColumnSpan="2" ColumnSpacing="12" />
+
+            <Border x:Name="WeeklyPanel" Grid.Row="4" Grid.ColumnSpan="2" Padding="12" Style="{StaticResource SxGlassPanelStyle}">
+                <Grid ColumnSpacing="12" RowSpacing="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="36" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Border Width="36" Height="36" VerticalAlignment="Center" CornerRadius="8"
+                            Background="{ThemeResource SxGlassFillStrong}">
+                        <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconClock}" Width="17" Height="17" Foreground="{ThemeResource SxAccentBrush}" />
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                        <TextBlock Text="{Binding WeeklyActivity, Source={StaticResource LauncherStrings}}" TextWrapping="Wrap" Style="{StaticResource BodyStrongTextBlockStyle}"
+                                   Foreground="{ThemeResource SxTextPrimaryBrush}" />
+                        <TextBlock x:Name="WeeklyActivity" Style="{StaticResource CaptionTextBlockStyle}"
+                                   Foreground="{ThemeResource SxTextSecondaryBrush}" />
+                    </StackPanel>
+                    <Button x:Name="WeeklyButton" Grid.Column="2" AutomationProperties.AutomationId="HomeOpenSessions" Content="{Binding ViewSessions, Source={StaticResource LauncherStrings}}"
+                            Click="OpenSessions_Click" Style="{StaticResource SxCompactSecondaryStyle}" />
+                </Grid>
+            </Border>
+        </Grid>
+    </ScrollViewer>
+</Page>

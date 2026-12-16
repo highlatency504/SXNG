@@ -1,0 +1,17 @@
+name: Propuesta
+description: Proponer un resultado nuevo o un cambio de alcance
+title: "[Propuesta] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Problema y resultado buscado
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Cómo comprobar el resultado
+    validations:
+      required: true

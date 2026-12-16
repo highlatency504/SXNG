@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="SXNG.Launcher.Pages.LibraryPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:models="using:SXNG.Launcher.Models">
+
+    <Page.Resources>
+        <DataTemplate x:Key="PosterTemplate" x:DataType="models:Game">
+            <RadioButton
+                AutomationProperties.AutomationId="{x:Bind Id, Mode=OneTime}"
+                AutomationProperties.Name="{x:Bind Title, Mode=OneTime}"
+                AutomationProperties.HelpText="{x:Bind StatusLabel, Mode=OneTime}"
+                Checked="Poster_Checked"
+                DoubleTapped="Poster_DoubleTapped"
+                GotFocus="Poster_GotFocus"
+                GroupName="LibraryPosters"
+                Style="{StaticResource SxPosterStyle}"
+                Tag="{x:Bind Id, Mode=OneTime}">
+                <Border Style="{StaticResource SxGlassPanelStyle}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="190" />
+                            <RowDefinition Height="52" />
+                        </Grid.RowDefinitions>
+                        <Border Background="{x:Bind PosterBrush, Mode=OneTime}" CornerRadius="11,11,0,0">
+                            <Border Margin="8" Padding="6"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                                    Background="{ThemeResource SxArtLabelBrush}" CornerRadius="6"
+                                    Visibility="{x:Bind IsFavorite, Mode=OneTime}" ToolTipService.ToolTip="{Binding Favorite, Source={StaticResource LauncherStrings}}">
+                                <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconStar}" Width="12" Height="12" Foreground="{ThemeResource SxAccentBrush}" />
+                            </Border>
+                        </Border>
+                        <StackPanel Grid.Row="1" Padding="10,6" Spacing="3">
+                            <TextBlock
+                                Style="{StaticResource BodyStrongTextBlockStyle}"
+                                Foreground="{ThemeResource SxTextPrimaryBrush}"
+                                Text="{x:Bind Title, Mode=OneTime}"
+                                TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Title, Mode=OneTime}" />
+                            <Grid ColumnSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="6" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Ellipse Width="6" Height="6" Fill="{x:Bind StatusBrush, Mode=OneTime}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="1"
+                                           Style="{StaticResource CaptionTextBlockStyle}"
+                                           Foreground="{ThemeResource SxTextSecondaryBrush}"
+                                           Text="{x:Bind StatusLabel, Mode=OneTime}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+            </RadioButton>
+        </DataTemplate>
+    </Page.Resources>
+
+    <Grid x:Name="LibraryLayout" Padding="28,22,28,22" RowSpacing="16">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="GalleryColumn" Width="*" />
+            <ColumnDefinition x:Name="DetailColumn" Width="0" />
+            <ColumnDefinition x:Name="GalleryGutter" Width="0" />
+        </Grid.ColumnDefinitions>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid Grid.ColumnSpan="2" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="12">
+                <TextBlock AutomationProperties.HeadingLevel="Level1" Style="{StaticResource SxPageTitleStyle}" Text="{Binding Library, Source={StaticResource LauncherStrings}}" />
+                <TextBlock x:Name="GameCount" AutomationProperties.AutomationId="LibraryGameCount"
+                           AutomationProperties.LiveSetting="Polite" VerticalAlignment="Center"
+                           Foreground="{ThemeResource SxTextSecondaryBrush}" />
+            </StackPanel>
+            <Button Grid.Column="1" AutomationProperties.AutomationId="LibraryAdd"
+                    AutomationProperties.Name="{Binding AddGame, Source={StaticResource LauncherStrings}}" Click="AddGame_Click" Style="{StaticResource SxCompactSecondaryStyle}">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconPlus}" Width="14" Height="14" />
+                    <TextBlock Style="{StaticResource SxActionLabelStyle}" Text="{Binding AddGame, Source={StaticResource LauncherStrings}}" />
+                </StackPanel>
+            </Button>
+        </Grid>
+
+        <Grid Grid.Row="1" Grid.ColumnSpan="2" ColumnSpacing="16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                <RadioButton x:Name="AllFilter" AutomationProperties.AutomationId="LibraryAll" Checked="Filter_Checked" Content="{Binding All, Source={StaticResource LauncherStrings}}"
+                             GroupName="LibraryFilter" IsChecked="True" Style="{StaticResource SxChipStyle}" Tag="all" />
+                <RadioButton AutomationProperties.AutomationId="LibraryFavorites" Checked="Filter_Checked" Content="{Binding Favorites, Source={StaticResource LauncherStrings}}"
+                             GroupName="LibraryFilter" Style="{StaticResource SxChipStyle}" Tag="favorites" />
+                <RadioButton AutomationProperties.AutomationId="LibraryPlayable" Checked="Filter_Checked" Content="{Binding PlayableGames, Source={StaticResource LauncherStrings}}"
+                             GroupName="LibraryFilter" Style="{StaticResource SxChipStyle}" Tag="playable" />
+            </StackPanel>
+            <Grid Grid.Column="1" Width="244">
+                <TextBox x:Name="SearchBox" AutomationProperties.AutomationId="LibrarySearch"
+                         AutomationProperties.Name="{Binding SearchGames, Source={StaticResource LauncherStrings}}" MinHeight="36" Padding="36,6,8,6"
+                         Background="{ThemeResource SxGlassFill}" BorderBrush="{ThemeResource SxGlassStroke}"
+                         CornerRadius="8" PlaceholderText="{Binding SearchGames, Source={StaticResource LauncherStrings}}" TextChanged="Search_TextChanged" />
+                <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconSearch}" Margin="11,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                          Width="14" Height="14" Foreground="{ThemeResource SxTextSecondaryBrush}"
+                          IsHitTestVisible="False" />
+            </Grid>
+        </Grid>
+
+        <ScrollViewer Grid.Row="2" Padding="3,3,3,8" VerticalScrollBarVisibility="Auto">
+            <Grid>
+                <ItemsRepeater x:Name="Posters" ElementPrepared="Posters_ElementPrepared"
+                               ItemTemplate="{StaticResource PosterTemplate}">
+                    <ItemsRepeater.Layout>
+                        <UniformGridLayout x:Name="PosterLayout" ItemsStretch="Fill" MinColumnSpacing="12" MinItemHeight="244"
+                                           MinItemWidth="150" MinRowSpacing="12" />
+                    </ItemsRepeater.Layout>
+                </ItemsRepeater>
+                <StackPanel x:Name="EmptyState" Margin="0,64,0,0" HorizontalAlignment="Center"
+                            Spacing="10" Visibility="Collapsed">
+                    <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconSearch}" Width="24" Height="24" Foreground="{ThemeResource SxTextSecondaryBrush}" />
+                    <TextBlock AutomationProperties.LiveSetting="Polite" Style="{StaticResource SxSectionTitleStyle}"
+                               Text="{Binding NoMatches, Source={StaticResource LauncherStrings}}" TextAlignment="Center" />
+                    <Button AutomationProperties.AutomationId="LibraryReset" HorizontalAlignment="Center"
+                            Click="Reset_Click" Content="{Binding ClearSearch, Source={StaticResource LauncherStrings}}" Style="{StaticResource SxCompactSecondaryStyle}" />
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+
+        <Border x:Name="SelectionBar" Grid.Row="3" Grid.ColumnSpan="2" Padding="12" Style="{StaticResource SxGlassPanelStyle}"
+                Background="{ThemeResource SxGlassFillStrong}">
+            <Grid x:Name="SelectionLayout" ColumnSpacing="14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="SelectionImageColumn" Width="128" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Border x:Name="SelectionThumb" Height="76" CornerRadius="8" />
+                <StackPanel x:Name="SelectionCopy" Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                    <TextBlock x:Name="SelectionTitle" AutomationProperties.AutomationId="LibrarySelectionTitle"
+                               Style="{StaticResource SxSectionTitleStyle}"
+                               Foreground="{ThemeResource SxTextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                    <ContentControl x:Name="SelectionStatus" />
+                    <TextBlock x:Name="SelectionSummary" Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource SxTextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <StackPanel x:Name="SelectionActions" Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="DetailsButton" AutomationProperties.AutomationId="LibraryDetails" AutomationProperties.Name="{Binding Details, Source={StaticResource LauncherStrings}}" Click="Details_Click"
+                        Style="{StaticResource SxCompactSecondaryStyle}">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconInfo}" Width="14" Height="14" />
+                        <TextBlock Style="{StaticResource SxActionLabelStyle}" Text="{Binding Details, Source={StaticResource LauncherStrings}}" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="PlayButton" AutomationProperties.AutomationId="LibraryPlay" AutomationProperties.Name="{Binding Launch, Source={StaticResource LauncherStrings}}" Click="Launch_Click"
+                        Style="{StaticResource SxCompactPrimaryStyle}">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconPlay}" Width="13" Height="13" Foreground="{ThemeResource SxOnAccentBrush}" />
+                        <TextBlock Style="{StaticResource SxActionLabelStyle}" Text="{Binding Launch, Source={StaticResource LauncherStrings}}" />
+                    </StackPanel>
+                </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</Page>
