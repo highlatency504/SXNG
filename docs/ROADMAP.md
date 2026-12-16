@@ -14,6 +14,7 @@ Las [issues del roadmap](https://github.com/highlatency504/SXNG/issues?q=is%3Ais
 - Trabaja desde `main` en una rama como `work/b01-1-inspeccion-pe`. Para cada PR usa una sola referencia en una línea, `Closes #n` al completar la tarea o `Refs #n` para un cambio parcial. GitHub cierra la issue al integrar el PR de cierre en `main`. El workflow actualiza estados, etiquetas y dependencias.
 - Los PRs a `main` compilan WinUI y, cuando existe, el motor. CI también ejecuta las pruebas simuladas del roadmap desde `lab`. Pon la revisión del kit y los resultados de otras pruebas en el PR. Los workflows de metadatos ejecutan exclusivamente el script de la rama predeterminada. [Eventos y seguridad de GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target)
 - Un mantenedor puede ejecutar el workflow **Roadmap** con `seed` para crear las issues y etiquetas iniciales o recuperar una siembra incompleta, y con `reconcile` para actualizar relaciones y estados. La ejecución evita duplicar las issues identificadas y preserva los criterios añadidos manualmente.
+- En Windows, usa `./.github/scripts/owner-gh.ps1` delante de los argumentos de GitHub CLI para reclamar tareas y abrir PRs con la cuenta del proyecto. El script comprueba la identidad antes de ejecutar el comando. Para `git push`, configura `credential.https://github.com.username` como `highlatency504` en tu checkout.
 
 ## B01 Cargador y servicios básicos
 
