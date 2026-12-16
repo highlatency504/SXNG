@@ -34,5 +34,6 @@ El flujo adapta de EGM la preparación, verificación y revisión con contexto f
 ## Git
 
 - Identidad de este repositorio `HighLatency504 <highlatency@504.re>` para autor y committer de commits nuevos. Configúrala localmente. Antes de entregar, verifica `git log -1 --format="%an <%ae> | %cn <%ce>"`. Conserva la autoría de commits existentes.
+- `main` y `lab` usan objetos SHA-256. Usa una versión de Git que admita ese formato y verifica `git rev-parse --show-object-format` en cada checkout. Para operaciones públicas del proyecto, comprueba que la cuenta autenticada es `highlatency504`.
 - Usa commits pequeños que describan la intención. Haz `git diff --check`, revisa `git diff --cached --name-status` y confirma que la compilación y la evidencia corresponden al mismo contenido. El remoto previsto es `https://github.com/highlatency504/SXNG.git` y la rama principal es `main`.
 - Publica ramas de producto y PRs según el alcance autorizado. `lab` tiene historia separada para los fuentes y recetas reproducibles de prueba. Los binarios, datos de títulos, capturas y resultados quedan en el laboratorio local. Una reescritura de historia, un cambio de licencia o una operación destructiva requieren autorización específica.
