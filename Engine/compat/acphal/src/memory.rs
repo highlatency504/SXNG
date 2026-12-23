@@ -3,7 +3,7 @@ use std::{
     ffi::c_void,
     ptr,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -46,26 +46,30 @@ struct Bounds {
     end: u32,
 }
 
-struct Block {
-    device: u32,
+struct Allocation {
     host: usize,
     layout: Layout,
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.host as *mut u8, self.layout) };
+    }
+}
+
+struct Block {
+    device: u32,
+    allocation: Arc<Allocation>,
     owner: Owner,
 }
 
 impl Block {
     fn size(&self) -> u32 {
-        self.layout.size() as u32
+        self.allocation.layout.size() as u32
     }
 
     fn end(&self) -> u32 {
         self.device + self.size()
-    }
-}
-
-impl Drop for Block {
-    fn drop(&mut self) {
-        unsafe { dealloc(self.host as *mut u8, self.layout) };
     }
 }
 
@@ -178,8 +182,7 @@ impl Heap {
             device_index,
             Block {
                 device,
-                host,
-                layout,
+                allocation: Arc::new(Allocation { host, layout }),
                 owner,
             },
         );
@@ -199,7 +202,10 @@ impl Heap {
 
     fn host_for(&self, device: u32, length: u32) -> Option<usize> {
         let block = self.block_at(device, length)?;
-        block.host.checked_add((device - block.device) as usize)
+        block
+            .allocation
+            .host
+            .checked_add((device - block.device) as usize)
     }
 
     fn device_for(&self, host: usize) -> Option<u32> {
@@ -210,7 +216,7 @@ impl Heap {
         let entry = self.by_host[index];
         let block = self.block_at(entry.device, 1)?;
         let offset = host.checked_sub(entry.host)?;
-        (offset < block.layout.size()).then(|| entry.device + offset as u32)
+        (offset < block.allocation.layout.size()).then(|| entry.device + offset as u32)
     }
 
     fn release_device(&mut self, device: u32, owner: Owner) -> bool {
@@ -223,7 +229,7 @@ impl Heap {
         if self.blocks[index].owner != owner {
             return false;
         }
-        let host = self.blocks[index].host;
+        let host = self.blocks[index].allocation.host;
         let Ok(host_index) = self.by_host.binary_search_by_key(&host, |entry| entry.host) else {
             return false;
         };
@@ -311,8 +317,18 @@ pub(crate) fn with_notification(device: u32, operation: impl FnOnce() -> i32) ->
     if !device.is_multiple_of(4) {
         return E_INVALIDARG;
     }
-    let guard = memory();
-    let Some(host) = guard.as_ref().and_then(|heap| heap.host_for(device, 4)) else {
+    let region = {
+        let guard = memory();
+        guard.as_ref().and_then(|heap| {
+            let block = heap.block_at(device, 4)?;
+            let host = block
+                .allocation
+                .host
+                .checked_add((device - block.device) as usize)?;
+            Some((Arc::clone(&block.allocation), host))
+        })
+    };
+    let Some((_allocation, host)) = region else {
         return E_INVALIDARG;
     };
     if !host.is_multiple_of(align_of::<AtomicU32>()) {
