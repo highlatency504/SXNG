@@ -9,4 +9,5 @@ name = "xapu"
 crate-type = ["cdylib"]
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
+opus-pure = "=0.2.4"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
