@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableSourceLink>false</EnableSourceLink>
+    <SxngRoot Condition="'$(SxngRoot)' == ''">$(MSBuildThisFileDirectory)../../../SXNG</SxngRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(SxngRoot)/UI/SXNG.Library/SXNG.Library.csproj" />
+  </ItemGroup>
+</Project>

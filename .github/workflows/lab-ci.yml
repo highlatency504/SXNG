@@ -1,0 +1,54 @@
+name: Lab CI
+
+on:
+  push:
+    branches: [lab]
+  pull_request:
+    branches: [lab]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Lab Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      SXNG_ROOT: ${{ github.workspace }}/sxng
+      SXNG_LAB_ROOT: ${{ github.workspace }}/sxng-lab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: sxng-lab
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          path: sxng
+          persist-credentials: false
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7
+        with:
+          dotnet-version: 10.0.x
+      - name: Record verified revisions
+        run: |
+          Write-Host 'Product (main)'
+          git -C sxng rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host 'Laboratory (event revision)'
+          git -C sxng-lab rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify metadata
+        run: node --test sxng-lab/automation/roadmap.test.mjs
+      - name: Verify development workflow
+        run: |
+          ./sxng-lab/automation/workflow.check.ps1 -SxngRoot ./sxng
+      - name: Verify synthetic guest
+        working-directory: sxng
+        run: ./dev.ps1 verify -Area Engine -Suite Guest
+      - name: Verify library catalogue
+        run: dotnet run --project sxng-lab/kits/library-catalog/LibraryCatalogCheck.csproj -c Release "-p:SxngRoot=$env:SXNG_ROOT"
