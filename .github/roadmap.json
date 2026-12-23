@@ -1,0 +1,646 @@
+{
+  "root": "ROADMAP",
+  "items": [
+    {
+      "id": "ROADMAP",
+      "kind": "index",
+      "title": "SXNG roadmap",
+      "summary": "Engineering tasks for the compatibility engine, launcher and integrated capabilities, with explicit dependencies and acceptance criteria."
+    },
+    {
+      "id": "B00",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "areas": [
+        "infra"
+      ],
+      "title": "Repository and development foundation",
+      "summary": "Establish Git, engineering documentation and a separate test laboratory.",
+      "acceptance": [
+        "The launcher builds on Windows x64",
+        "The product index contains only product and documentation"
+      ],
+      "initiallyDone": true
+    },
+    {
+      "id": "B01",
+      "kind": "epic",
+      "parent": "ROADMAP",
+      "areas": [
+        "engine"
+      ],
+      "title": "Loader and core services",
+      "summary": "Execute synthetic x64 guests through sxng-runner and verify image validation, loading and services. See acceptance cases L01-L09."
+    },
+    {
+      "id": "B01.1",
+      "kind": "task",
+      "parent": "B01",
+      "after": [
+        "B00"
+      ],
+      "areas": [
+        "engine"
+      ],
+      "title": "PE inspection and runner contract",
+      "summary": "Create the Rust x64 workspace and read-only PE32+ inspector with pinned tooling, a CLI and structured diagnostics.",
+      "acceptance": [
+        "L01 inspects a valid PE and preserves its hash",
+        "L02 rejects truncated and unsupported architecture images",
+        "The PR builds with the lockfile"
+      ],
+      "initiallyDone": true
+    },
+    {
+      "id": "B01.2",
+      "kind": "task",
+      "parent": "B01",
+      "after": [
+        "B01.1"
+      ],
+      "areas": [
+        "engine"
+      ],
+      "title": "Guest loading and imports",
+      "summary": "Run a native DLL inside the runner and a synthetic EXE as a supervised child process. Verify real SXNG service calls.",
+      "acceptance": [
+        "L03 verifies the PID and service request and response",
+        "L04 verifies ordering and exit status",
+        "L05 detects missing imports or required services before guest entry"
+      ],
+      "initiallyDone": true
+    },
+    {
+      "id": "B01.3",
+      "kind": "task",
+      "parent": "B01",
+      "after": [
+        "B01.2"
+      ],
+      "areas": [
+        "engine",
+        "storage"
+      ],
+      "title": "TLS, threads, files and teardown",
+      "summary": "Complete synthetic guest cases for per-thread TLS, controlled I/O, recoverable failure and independent sessions.",
+      "acceptance": [
+        "L06-L09 cover TLS, files, retry and isolation",
+        "L01-L09 pass as a complete suite",
+        "The lab kit and product PR link to the verification evidence"
+      ],
+      "initiallyDone": true
+    },
+    {
+      "id": "B02",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "engine",
+        "storage"
+      ],
+      "title": "Sessions, capabilities and persistence",
+      "summary": "Define installation identity, typed effective configuration, service catalog and versioned cache.",
+      "acceptance": [
+        "Two installations preserve independent state",
+        "Installation updates preserve saved data",
+        "The cache tolerates concurrency and failed publication"
+      ]
+    },
+    {
+      "id": "B03",
+      "kind": "epic",
+      "parent": "ROADMAP",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu"
+      ],
+      "title": "Graphics and shaders",
+      "summary": "Complete the D3D12 backend for resources, memory, shaders, pipelines, commands and presentation. Integrate advanced capabilities after reproducible first-frame output."
+    },
+    {
+      "id": "B03.1",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "D3D12.X views, tables and resources",
+      "summary": "Complete descriptor views, tables and resource lifetimes in Engine/compat/d3d12-xs. Coordinate shared memory boundaries with B03.2.",
+      "acceptance": [
+        "CBV, SRV, UAV, sampler and render views produce verified output",
+        "GPU textures and buffers preserve their data",
+        "Teardown, reset and in-flight resources are covered"
+      ]
+    },
+    {
+      "id": "B03.2",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "XMem, XG and resource memory",
+      "summary": "Complete residency, CPU/GPU aliasing and texture layouts in Engine/compat/xmem and Engine/compat/xg-xs. Coordinate shared D3D12.X contracts with B03.1.",
+      "acceptance": [
+        "Mapping, remapping and recycling follow fences",
+        "2D and 3D mipmapped texture layout and byte content are verified",
+        "RAM and VRAM pressure is observable"
+      ]
+    },
+    {
+      "id": "B03.3",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "Shader decoding and intermediate representation",
+      "summary": "Planned scope: Engine/compat/shader-ir and lab/kits/shader-ir. Parse shader containers, programs, resource metadata and signatures into a verified intermediate representation. Agree the IR contract with B03.5.",
+      "acceptance": [
+        "Synthetic shader programs produce expected instructions, resource metadata and signatures",
+        "Truncated formats and unsupported instructions return localized errors",
+        "The IR preserves types, semantics and control flow for supported cases"
+      ]
+    },
+    {
+      "id": "B03.5",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "Shader translation and execution",
+      "summary": "Planned scope: Engine/compat/shader-compiler and lab/kits/shader-compiler. Emit host-compatible shader code from the agreed IR or synthetic input; verify instructions, types, resources and semantics.",
+      "acceptance": [
+        "Synthetic compute and draw shaders produce expected GPU readback",
+        "Resources, types and compile errors follow the IR contract",
+        "Cache keys identify compiler version and translation options"
+      ]
+    },
+    {
+      "id": "B03.6",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "Pipeline and signature contracts",
+      "summary": "Planned scope: Engine/compat/pipeline and lab/kits/pipeline. Translate rasterization, blend, depth, root signatures, bindings and PSO descriptors to host D3D12.",
+      "acceptance": [
+        "Valid compute and draw PSOs execute with correct bindings",
+        "Incompatible descriptors and out-of-range resources return explicit errors",
+        "PSO identity includes relevant shaders, signatures, state, adapter and driver"
+      ]
+    },
+    {
+      "id": "B03.7",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "Command state, barriers and submission",
+      "summary": "Planned scope: Engine/compat/command-state and lab/kits/command-state. Translate and validate commands, barriers, state, queues, fences and draw, dispatch and copy ordering.",
+      "acceptance": [
+        "Buffers, textures and compute results preserve bytes across transitions",
+        "Two queues respect wait, signal, execution order and fence-based release",
+        "Invalid commands are detected before device submission"
+      ]
+    },
+    {
+      "id": "B03.8",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "ui"
+      ],
+      "title": "D3D12 presentation and window lifecycle",
+      "summary": "Planned scope: Engine/compat/presentation and lab/kits/presentation. Implement host frame presentation, swap chain, window events, resizing, recovery and synchronization.",
+      "acceptance": [
+        "A synthetic texture reaches the window with expected pixels and dimensions",
+        "Resize, minimize, restore and close preserve resource lifetimes and fences",
+        "Presentation and device errors have reproducible phase diagnostics"
+      ]
+    },
+    {
+      "id": "B03.9",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "Ray tracing and advanced D3D12 capabilities",
+      "summary": "Planned scope: Engine/compat/raytracing and lab/kits/raytracing. Adapt acceleration structures, signatures and ray dispatch; validate with synthetic geometry.",
+      "acceptance": [
+        "A synthetic scene returns expected hits, misses and indices",
+        "Acceleration structures survive in-flight use and release correctly",
+        "Unsupported host capability returns an explicit result and documented fallback when available"
+      ]
+    },
+    {
+      "id": "B03.10",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "Image fidelity, HDR and scaling",
+      "summary": "Planned scope: Engine/compat/image-processing and lab/kits/image-processing. Define color, HDR, internal resolution and scaling contracts. Track rendered and generated frames separately.",
+      "acceptance": [
+        "Color, alpha, resolution and HDR/SDR conversions preserve expected test patterns",
+        "Scaling and parameters have reproducible output",
+        "Unsupported capabilities report their fallback and metrics distinguish rendered and generated frames"
+      ]
+    },
+    {
+      "id": "B03.4",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B03.1",
+        "B03.2",
+        "B03.3",
+        "B03.5",
+        "B03.6",
+        "B03.7",
+        "B03.8"
+      ],
+      "areas": [
+        "gpu",
+        "ui"
+      ],
+      "title": "Graphics integration and first frame",
+      "summary": "Integrate the shader, pipeline, command, state and presentation modules with D3D12.X after their independent validation. Coordinate the XMem/XG bridge with B03.2.",
+      "acceptance": [
+        "Triangle, compute and texture copy are reproducible",
+        "Two queues maintain ordering and release in-flight resources safely",
+        "First-frame output and device failures are observable through a synthetic guest ABI"
+      ]
+    },
+    {
+      "id": "B03.11",
+      "kind": "task",
+      "parent": "B03",
+      "after": [
+        "B03.4",
+        "B03.9",
+        "B03.10"
+      ],
+      "areas": [
+        "gpu",
+        "compat"
+      ],
+      "title": "Advanced graphics integration and fidelity",
+      "summary": "Integrate ray tracing, image processing and capability contracts with D3D12.X and presentation. Coordinate effective configuration with B02 and retain base graphics regressions.",
+      "acceptance": [
+        "Supported advanced graphics options return correct output and explicit fallbacks",
+        "HDR, resolution and scaling retain effective session state",
+        "First-frame regressions continue to pass with advanced capabilities enabled"
+      ]
+    },
+    {
+      "id": "B04",
+      "kind": "epic",
+      "parent": "ROADMAP",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "engine"
+      ],
+      "title": "Guest services",
+      "summary": "Complete audio, input, storage and saves with separately verified service contracts and runner integration."
+    },
+    {
+      "id": "B04.1",
+      "kind": "task",
+      "parent": "B04",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "engine",
+        "compat"
+      ],
+      "title": "Audio, DSP and APU",
+      "summary": "Scope: Engine/compat/xapu, Engine/compat/chad, Engine/compat/acphal and lab/kits/audio. Implement audio and DSP services, buffers, mixing, clocks, events and device handling.",
+      "acceptance": [
+        "Buffers and DSP operations produce expected samples and formats",
+        "Playback, pause, underrun and recovery respect clocks and buffer lifecycle",
+        "Device changes and teardown release resources and report errors"
+      ]
+    },
+    {
+      "id": "B04.2",
+      "kind": "task",
+      "parent": "B04",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "storage",
+        "gpu"
+      ],
+      "title": "DirectStorage, decompression and cancellation",
+      "summary": "Scope: Engine/compat/xcrdapi and lab/kits/storage. Complete read queues, priorities, decompression, cancellation, limits and CPU results. Define GPU destination contracts for B04.5.",
+      "acceptance": [
+        "Uncompressed and supported compressed reads produce expected bytes",
+        "Ordering, cancel, I/O retry and queue synchronization are verified",
+        "Resource budgets, retained bytes and concurrent pressure are observable"
+      ]
+    },
+    {
+      "id": "B04.3",
+      "kind": "task",
+      "parent": "B04",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "engine",
+        "compat"
+      ],
+      "title": "Input, controllers and vibration",
+      "summary": "Planned scope: Engine/compat/input and lab/kits/input. Adapt states, buttons, axes, focus, connection, timestamps and vibration to host services with session context.",
+      "acceptance": [
+        "Disconnect and reconnect preserve expected controller buttons and axes",
+        "Focus loss, repetition and simultaneous input have defined results",
+        "Synthetic replay verifies latency and event delivery"
+      ]
+    },
+    {
+      "id": "B04.4",
+      "kind": "task",
+      "parent": "B04",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "engine",
+        "storage"
+      ],
+      "title": "Per-installation saves and recovery",
+      "summary": "Planned scope: Engine/compat/saves and lab/kits/saves. Implement open, write, commit, reload, retry and recovery within the supplied session root. Coordinate identity and paths with B02.",
+      "acceptance": [
+        "Save, close and reload restore the expected bytes",
+        "A failed write preserves previously committed data and permits recovery",
+        "Separate sessions and installations preserve isolated state and immutable sources"
+      ]
+    },
+    {
+      "id": "B04.5",
+      "kind": "task",
+      "parent": "B04",
+      "after": [
+        "B02",
+        "B03.4",
+        "B04.1",
+        "B04.2",
+        "B04.3",
+        "B04.4"
+      ],
+      "areas": [
+        "engine",
+        "storage",
+        "gpu",
+        "compat"
+      ],
+      "title": "Service integration and GPU destinations",
+      "summary": "Integrate service dispatch after B02 and DirectStorage destinations after B03.4. Connect audio, input, saves and streaming through explicit session context and resource ownership.",
+      "acceptance": [
+        "Reads and decompression populate CPU and GPU destinations with correct readback",
+        "Audio, input and saves work together through a synthetic guest",
+        "Teardown, cancel, retry and independent sessions release resources and preserve data"
+      ]
+    },
+    {
+      "id": "B05",
+      "kind": "task",
+      "parent": "ROADMAP",
+      "after": [
+        "B02",
+        "B03.4",
+        "B04"
+      ],
+      "areas": [
+        "engine",
+        "compat"
+      ],
+      "title": "End-to-end capability integration",
+      "summary": "Establish a reproducible synthetic guest workload with the effective configuration, integrated graphics and core services. Coordinate shared session and service boundaries.",
+      "acceptance": [
+        "Cold and warm runs are reproducible",
+        "A stable synthetic scene renders expected image and texture output",
+        "Rendering, audio, input, streaming, save, reload and relaunch are verified"
+      ]
+    },
+    {
+      "id": "B06",
+      "kind": "epic",
+      "parent": "ROADMAP",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "ui"
+      ],
+      "title": "WinUI session UI and F10 menu",
+      "summary": "Develop the session client, library and runtime controls. Connect them to the verified runner integration."
+    },
+    {
+      "id": "B06.1",
+      "kind": "task",
+      "parent": "B06",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "ui"
+      ],
+      "title": "WinUI session client and library",
+      "summary": "Planned scope: UI/SXNG.Launcher/Services/SessionClient.cs, UI/SXNG.Launcher/Pages/SessionsPage.xaml and SessionsPage.xaml.cs, and lab/kits/launcher-session. Consume a versioned runner process and event contract.",
+      "acceptance": [
+        "Launch, exit, failure and cancellation of a test process reach an identified WinUI session",
+        "Process events dispatch to the UI and teardown releases pending callbacks and resources",
+        "Library identity, preferences and local data access are preserved"
+      ]
+    },
+    {
+      "id": "B06.2",
+      "kind": "task",
+      "parent": "B06",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "ui",
+        "compat"
+      ],
+      "title": "F10 menu and runtime settings",
+      "summary": "Planned scope: Engine/compat/session-overlay and lab/kits/session-overlay. Implement the SXNG menu with F10 input, focus, navigation and effective settings. Coordinate configuration with B02.",
+      "acceptance": [
+        "F10 opens and closes the menu and navigation returns focus to the session",
+        "Immediate and deferred settings reflect their effective value",
+        "A synthetic case verifies rendering, actions and resource cleanup"
+      ]
+    },
+    {
+      "id": "B06.3",
+      "kind": "task",
+      "parent": "B06",
+      "after": [
+        "B05",
+        "B06.1",
+        "B06.2"
+      ],
+      "areas": [
+        "ui",
+        "engine",
+        "compat"
+      ],
+      "title": "Launcher and runtime menu integration",
+      "summary": "Integrate UI/SXNG.Launcher/MainWindow.xaml.cs, the library launch flow, presentation and runtime settings. Coordinate shared contracts with B02 and B03.4.",
+      "acceptance": [
+        "A synthetic workload launches from the library and presents its stable scene",
+        "F10 displays the SXNG menu with coherent effective settings",
+        "Save, reload, relaunch, focus and session errors are verified from the launcher"
+      ]
+    },
+    {
+      "id": "B07",
+      "kind": "epic",
+      "parent": "ROADMAP",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "compat",
+        "gpu",
+        "infra"
+      ],
+      "title": "Fidelity, performance and scale",
+      "summary": "Build reproducible instrumentation and complete fidelity, performance, distribution and scale of the integrated release."
+    },
+    {
+      "id": "B07.1",
+      "kind": "task",
+      "parent": "B07",
+      "after": [
+        "B01"
+      ],
+      "areas": [
+        "gpu",
+        "infra"
+      ],
+      "title": "Instrumentation and benchmark protocol",
+      "summary": "Planned scope: lab/kits/benchmark and docs/PERFORMANCE.md. Measure frame rate, percentiles, RAM/VRAM, stutter, stability, streaming and visual correctness using synthetic inputs. Define A/A and A/B protocols.",
+      "acceptance": [
+        "A synthetic workload verifies metric capture, units and percentiles",
+        "Warmup, cache state, resolution, ray tracing and scaling are controlled",
+        "The recipe records local data, input identity, and rendered versus generated frame counts"
+      ]
+    },
+    {
+      "id": "B07.2",
+      "kind": "task",
+      "parent": "B07",
+      "after": [
+        "B06"
+      ],
+      "areas": [
+        "infra"
+      ],
+      "title": "Reproducible distribution",
+      "summary": "Planned scope: tools/package and lab/kits/package. Package the runner, compatibility adapters and WinUI with pinned runtime requirements and applicable notices.",
+      "acceptance": [
+        "A new package starts a synthetic guest on a clean Windows host",
+        "Binaries, dependencies, architecture and notices have reproducible provenance",
+        "The distribution excludes user data, guest fixtures and local results"
+      ]
+    },
+    {
+      "id": "B07.3",
+      "kind": "task",
+      "parent": "B07",
+      "after": [
+        "B03",
+        "B05",
+        "B06",
+        "B07.1"
+      ],
+      "areas": [
+        "compat",
+        "gpu"
+      ],
+      "title": "Fidelity, performance and scene stability",
+      "summary": "Measure baseline and candidate SXNG revisions under identical hardware, inputs and effective settings. Record configuration and revision identity.",
+      "acceptance": [
+        "Image, texture, transparency, lighting and motion are compared for correctness",
+        "Rendered FPS, frame time p95/p99, RAM/VRAM, stutter and stability are measured against the baseline",
+        "Audio, input, streaming, saves, reload and relaunch regressions pass under the measured configuration"
+      ]
+    },
+    {
+      "id": "B07.4",
+      "kind": "task",
+      "parent": "B07",
+      "after": [
+        "B07.2",
+        "B07.3"
+      ],
+      "areas": [
+        "compat",
+        "engine",
+        "gpu"
+      ],
+      "title": "Release readiness, capabilities and scale",
+      "summary": "Complete the capability matrix, host requirements and error behavior. Evaluate subsystem contention and reuse of the engine for independent concurrent sessions.",
+      "acceptance": [
+        "A capability and host matrix links expected behavior to reproducible tests",
+        "Independent sessions preserve data and measured resource budgets",
+        "Windows x64 packaging, launcher startup and integrated synthetic scene verification are complete"
+      ]
+    }
+  ]
+}

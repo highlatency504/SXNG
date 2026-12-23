@@ -1,0 +1,3 @@
+# Preserve vendored source bytes and whitespace for the provenance inventory.
+*.h -text -whitespace
+*.cpp -text -whitespace

@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="SXNG.Launcher.Pages.SettingsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Page.Resources>
+        <Style x:Key="SettingsHeading" BasedOn="{StaticResource SxSectionTitleStyle}" TargetType="TextBlock">
+            <Setter Property="AutomationProperties.HeadingLevel" Value="Level2" />
+        </Style>
+        <Style x:Key="SettingsLabel" BasedOn="{StaticResource BodyStrongTextBlockStyle}" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{ThemeResource SxTextPrimaryBrush}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style x:Key="SettingsDescription" BasedOn="{StaticResource CaptionTextBlockStyle}" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{ThemeResource SxTextSecondaryBrush}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style x:Key="SettingsPicker" TargetType="ComboBox">
+            <Setter Property="Width" Value="190" />
+            <Setter Property="MinHeight" Value="36" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="FontFamily" Value="{StaticResource SxTextFont}" />
+            <Setter Property="FontSize" Value="14" />
+        </Style>
+        <Style x:Key="SettingsSwitch" TargetType="ToggleSwitch">
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="FontFamily" Value="{StaticResource SxTextFont}" />
+        </Style>
+        <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="SxAccentFill" />
+        <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="SxAccentFill" />
+        <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="SxAccentFill" />
+        <StaticResource x:Key="ToggleSwitchStrokeOn" ResourceKey="SxAccentBrush" />
+        <StaticResource x:Key="ToggleSwitchKnobFillOn" ResourceKey="SxOnAccentBrush" />
+        <StaticResource x:Key="ToggleSwitchKnobFillOnPointerOver" ResourceKey="SxOnAccentBrush" />
+        <StaticResource x:Key="ToggleSwitchKnobFillOnPressed" ResourceKey="SxOnAccentBrush" />
+    </Page.Resources>
+
+    <ScrollViewer HorizontalContentAlignment="Stretch" VerticalScrollBarVisibility="Auto">
+        <Grid x:Name="SettingsLayout" Padding="28,22,28,28" RowSpacing="16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="SettingsColumn" Width="*" />
+                <ColumnDefinition x:Name="SettingsAside" Width="0" />
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <TextBlock Grid.ColumnSpan="2" AutomationProperties.AutomationId="SettingsTitle"
+                       AutomationProperties.HeadingLevel="Level1" Style="{StaticResource SxPageTitleStyle}"
+                       Text="{Binding Settings, Source={StaticResource LauncherStrings}}" />
+            <InfoBar x:Name="SaveError" Grid.Row="1" Grid.ColumnSpan="2" Severity="Error"
+                     Title="{Binding SaveErrorTitle, Source={StaticResource LauncherStrings}}"
+                     Message="{Binding SaveErrorMessage, Source={StaticResource LauncherStrings}}" />
+
+            <StackPanel Grid.Row="2" Spacing="8">
+                <TextBlock Style="{StaticResource SettingsHeading}" Text="{Binding Language, Source={StaticResource LauncherStrings}}" />
+                <Border Padding="14" Style="{StaticResource SxGlassPanelStyle}">
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Spacing="4">
+                            <TextBlock Style="{StaticResource SettingsLabel}" Text="{Binding InterfaceLanguage, Source={StaticResource LauncherStrings}}" />
+                            <TextBlock Style="{StaticResource SettingsDescription}" Text="{Binding LanguageDescription, Source={StaticResource LauncherStrings}}" />
+                        </StackPanel>
+                        <ComboBox x:Name="LanguagePicker" Grid.Column="1" AutomationProperties.AutomationId="SettingsLanguage"
+                                  AutomationProperties.Name="{Binding InterfaceLanguage, Source={StaticResource LauncherStrings}}"
+                                  SelectionChanged="Preferences_Changed" Style="{StaticResource SettingsPicker}">
+                            <ComboBoxItem Content="Español" AutomationProperties.AutomationId="SettingsLanguageSpanish" />
+                            <ComboBoxItem Content="English" AutomationProperties.AutomationId="SettingsLanguageEnglish" />
+                        </ComboBox>
+                    </Grid>
+                </Border>
+            </StackPanel>
+
+            <StackPanel Grid.Row="3" Spacing="8">
+                <TextBlock Style="{StaticResource SettingsHeading}" Text="{Binding Appearance, Source={StaticResource LauncherStrings}}" />
+                <Border Style="{StaticResource SxGlassPanelStyle}">
+                    <StackPanel>
+                        <Grid Padding="14" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel VerticalAlignment="Center" Spacing="4">
+                                <TextBlock Style="{StaticResource SettingsLabel}" Text="{Binding Material, Source={StaticResource LauncherStrings}}" />
+                                <TextBlock Style="{StaticResource SettingsDescription}" Text="{Binding MaterialDescription, Source={StaticResource LauncherStrings}}" />
+                            </StackPanel>
+                            <ComboBox x:Name="MaterialPicker" Grid.Column="1" AutomationProperties.AutomationId="SettingsMaterial"
+                                      AutomationProperties.Name="{Binding Material, Source={StaticResource LauncherStrings}}"
+                                      SelectionChanged="Preferences_Changed" Style="{StaticResource SettingsPicker}">
+                                <ComboBoxItem Content="{Binding SmokedGlass, Source={StaticResource LauncherStrings}}" AutomationProperties.AutomationId="SettingsMaterialGlass" />
+                                <ComboBoxItem Content="{Binding SolidGraphite, Source={StaticResource LauncherStrings}}" AutomationProperties.AutomationId="SettingsMaterialSolid" />
+                            </ComboBox>
+                        </Grid>
+                        <Grid Padding="14" ColumnSpacing="16"
+                              BorderBrush="{ThemeResource SxDividerBrush}" BorderThickness="0,1,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel VerticalAlignment="Center" Spacing="4">
+                                <TextBlock Style="{StaticResource SettingsLabel}" Text="{Binding Animations, Source={StaticResource LauncherStrings}}" />
+                                <TextBlock Style="{StaticResource SettingsDescription}" Text="{Binding AnimationsDescription, Source={StaticResource LauncherStrings}}" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="AnimationsSwitch" Grid.Column="1" AutomationProperties.AutomationId="SettingsAnimations"
+                                          AutomationProperties.Name="{Binding Animations, Source={StaticResource LauncherStrings}}"
+                                          OnContent="{Binding On, Source={StaticResource LauncherStrings}}"
+                                          OffContent="{Binding Off, Source={StaticResource LauncherStrings}}"
+                                          Toggled="Preferences_Changed" Style="{StaticResource SettingsSwitch}" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <StackPanel x:Name="ApplicationGroup" Grid.Row="4" Spacing="8">
+                <TextBlock Style="{StaticResource SettingsHeading}" Text="{Binding Application, Source={StaticResource LauncherStrings}}" />
+                <Border Style="{StaticResource SxGlassPanelStyle}">
+                    <StackPanel>
+                        <Grid Padding="14" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel VerticalAlignment="Center" Spacing="4">
+                                <TextBlock Style="{StaticResource SettingsLabel}" Text="{Binding StartupPage, Source={StaticResource LauncherStrings}}" />
+                                <TextBlock Style="{StaticResource SettingsDescription}" Text="{Binding StartupDescription, Source={StaticResource LauncherStrings}}" />
+                            </StackPanel>
+                            <ComboBox x:Name="StartupPicker" Grid.Column="1" AutomationProperties.AutomationId="SettingsStartupPage"
+                                      AutomationProperties.Name="{Binding StartupPage, Source={StaticResource LauncherStrings}}"
+                                      SelectionChanged="Preferences_Changed" Style="{StaticResource SettingsPicker}">
+                                <ComboBoxItem Content="{Binding Home, Source={StaticResource LauncherStrings}}" AutomationProperties.AutomationId="SettingsStartupHome" />
+                                <ComboBoxItem Content="{Binding Library, Source={StaticResource LauncherStrings}}" AutomationProperties.AutomationId="SettingsStartupLibrary" />
+                            </ComboBox>
+                        </Grid>
+                        <Grid Padding="14" ColumnSpacing="16"
+                              BorderBrush="{ThemeResource SxDividerBrush}" BorderThickness="0,1,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel VerticalAlignment="Center" Spacing="4">
+                                <TextBlock Style="{StaticResource SettingsLabel}" Text="{Binding StartMaximized, Source={StaticResource LauncherStrings}}" />
+                                <TextBlock Style="{StaticResource SettingsDescription}" Text="{Binding MaximizedDescription, Source={StaticResource LauncherStrings}}" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="MaximizedSwitch" Grid.Column="1" AutomationProperties.AutomationId="SettingsMaximized"
+                                          AutomationProperties.Name="{Binding StartMaximized, Source={StaticResource LauncherStrings}}"
+                                          OnContent="{Binding Yes, Source={StaticResource LauncherStrings}}"
+                                          OffContent="{Binding No, Source={StaticResource LauncherStrings}}"
+                                          Toggled="Preferences_Changed" Style="{StaticResource SettingsSwitch}" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Grid>
+    </ScrollViewer>
+</Page>

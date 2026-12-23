@@ -1,0 +1,17 @@
+name: Proposal
+description: Propose a capability or a change in scope
+title: "[Proposal] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Problem and intended outcome
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: How to verify the result
+    validations:
+      required: true

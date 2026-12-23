@@ -1,0 +1,18 @@
+[package]
+name = "sxng-d3d12-xs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "d3d12_xs"
+crate-type = ["cdylib"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader",
+    "Win32_System_Memory", "Win32_System_SystemServices", "Win32_System_Threading",
+] }
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common",
+] }

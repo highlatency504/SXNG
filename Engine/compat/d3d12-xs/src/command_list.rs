@@ -1,0 +1,646 @@
+use std::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    mem::ManuallyDrop,
+    ptr,
+    sync::{Arc, Mutex},
+};
+
+use windows::{
+    Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
+        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_GLOBAL, D3D12_COMMAND_LIST_TYPE,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
+        D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATES,
+        D3D12_RESOURCE_TRANSITION_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+        ID3D12PipelineState,
+    },
+    core::{Interface, PCWSTR},
+};
+use windows_sys::{
+    Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK},
+    core::GUID,
+};
+
+use super::{
+    allocator::AllocatorRef,
+    compute::{Bindings, Dispatch},
+    device::{Device, DeviceRef},
+    object::{
+        COMMAND_LIST, DEVICE_CHILD, Header, IUNKNOWN, OBJECT, Vtable, same_interface,
+        unsupported_slot, unsupported_slots,
+    },
+    resource,
+    upload::AddressRead,
+};
+
+const COMMAND_LIST_IID: GUID = GUID::from_u128(0x7116d91c_e7e4_47ce_b8c6_ec8168f437e5);
+const GRAPHICS_LIST_IID: GUID = GUID::from_u128(0x5b160d0f_ac1b_4185_8ba8_b3ae42a5a455);
+const XBOX_GRAPHICS_LIST6_IID: GUID = GUID::from_u128(0xc3827890_4024_474c_98cf_645b51dc4874);
+const SUPPORTED_XBOX_FLAGS: u32 = 2;
+const GLOBAL_WAIT_WITH_CACHE_FLAGS: u32 = 0x0070_0000;
+const GLOBAL_COMPUTE_WAIT_FLAGS: u32 = 0x0010_0000;
+const DIRECT_CACHE_SYNC_FLAGS: u32 = 0x0000_c3c0;
+const DIRECT_CACHE_SYNC_CONTROL: u32 = 0x8002_0000;
+const COMPUTE_CACHE_SYNC_FLAGS: u32 = 0x0000_c380;
+const COMPUTE_CACHE_SYNC_CONTROL: u32 = 0x0002_0000;
+const GLOBAL_PIPELINE_RANGE_SIZE: u64 = 0x0000_ffff_ffff_ff00;
+
+#[repr(C)]
+pub(super) struct ListDescX {
+    kind: D3D12_COMMAND_LIST_TYPE,
+    flags: u32,
+    nodes: u32,
+    barrier_batch: u32,
+}
+
+#[repr(C)]
+struct GuestList {
+    object: Header<160>,
+    kind: D3D12_COMMAND_LIST_TYPE,
+    _padding: u32,
+    command_buffer: UnsafeCell<[u64; 5]>,
+    inline_state: UnsafeCell<[u8; 0x920]>,
+}
+
+#[repr(C)]
+struct List {
+    guest: GuestList,
+    host: ID3D12GraphicsCommandList,
+    barriers: Option<ID3D12GraphicsCommandList7>,
+    recording: Mutex<Recording>,
+    parent: DeviceRef,
+}
+
+struct Recording {
+    allocator: AllocatorRef,
+    address_reads: Vec<AddressRead>,
+    bindings: Bindings,
+    dispatches: Vec<Arc<Dispatch>>,
+    pending_cache_sync: bool,
+    closed: bool,
+}
+
+const _: () = {
+    assert!(size_of::<ListDescX>() == 16);
+    assert!(align_of::<ListDescX>() == 4);
+    assert!(std::mem::offset_of!(GuestList, object) == 0);
+    assert!(std::mem::offset_of!(GuestList, kind) == 0x10);
+    assert!(std::mem::offset_of!(GuestList, command_buffer) == 0x18);
+    assert!(std::mem::offset_of!(GuestList, inline_state) == 0x40);
+    assert!(std::mem::offset_of!(List, host) == 0x960);
+};
+
+static VTABLE: Vtable<160> = {
+    let mut slots = unsupported_slots![COMMAND_LIST;
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
+        71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93,
+        94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
+        116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
+        137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157,
+        158, 159,
+    ];
+    slots[0] = query as *const ();
+    slots[1] = retain as *const ();
+    slots[2] = release as *const ();
+    slots[6] = set_name as *const ();
+    slots[7] = get_device as *const ();
+    slots[8] = list_type as *const ();
+    slots[9] = close as *const ();
+    slots[10] = reset as *const ();
+    slots[14] = dispatch as *const ();
+    slots[15] = copy_buffer_region as *const ();
+    slots[25] = set_pipeline as *const ();
+    slots[26] = resource_barrier as *const ();
+    slots[32] = set_heaps as *const ();
+    slots[33] = set_compute_root as *const ();
+    slots[35] = set_compute_table as *const ();
+    slots[131] = sync_cache as *const ();
+    slots[132] = sync_wait as *const ();
+    slots[139] = reset_x as *const ();
+    Vtable(slots)
+};
+
+unsafe fn validate_request(iid: *const GUID, out: *mut *mut c_void) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return E_POINTER;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    if iid.is_null() || !iid.is_aligned() {
+        return E_INVALIDARG;
+    }
+    let iid = unsafe { &*iid };
+    let interfaces = [
+        XBOX_GRAPHICS_LIST6_IID,
+        GRAPHICS_LIST_IID,
+        COMMAND_LIST_IID,
+        DEVICE_CHILD,
+        OBJECT,
+        IUNKNOWN,
+    ];
+    if interfaces
+        .iter()
+        .any(|supported| same_interface(iid, supported))
+    {
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+pub(super) unsafe extern "system" fn create_x(
+    parent: *mut Device,
+    desc: *const ListDescX,
+    allocator: *mut c_void,
+    pipeline: *const c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let result = unsafe { validate_request(iid, out) };
+    if result != S_OK {
+        return result;
+    }
+    if desc.is_null() || !desc.is_aligned() {
+        return E_INVALIDARG;
+    }
+    let desc = unsafe { &*desc };
+    if desc.nodes > 1 {
+        return E_INVALIDARG;
+    }
+    if !matches!(desc.flags, 0 | SUPPORTED_XBOX_FLAGS | 6)
+        || desc.barrier_batch != 0
+        || !pipeline.is_null()
+    {
+        return E_NOTIMPL;
+    }
+    let Some(allocator) = (unsafe { AllocatorRef::acquire(allocator, parent, desc.kind) }) else {
+        return E_INVALIDARG;
+    };
+    let device = unsafe { &*parent };
+    let host: ID3D12GraphicsCommandList = match unsafe {
+        device.host.CreateCommandList(
+            desc.nodes,
+            desc.kind,
+            allocator.host(),
+            None::<&ID3D12PipelineState>,
+        )
+    } {
+        Ok(host) => host,
+        Err(error) => return error.code().0,
+    };
+    let barriers = if matches!(
+        desc.kind,
+        D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+    ) && device.supports_enhanced_barriers()
+    {
+        host.cast().ok()
+    } else {
+        None
+    };
+    let list = Box::new(List {
+        guest: GuestList {
+            object: Header::new(&VTABLE),
+            kind: desc.kind,
+            _padding: 0,
+            command_buffer: UnsafeCell::new([0; 5]),
+            inline_state: UnsafeCell::new([0; 0x920]),
+        },
+        host,
+        barriers,
+        recording: Mutex::new(Recording {
+            allocator,
+            address_reads: Vec::new(),
+            bindings: Bindings::default(),
+            dispatches: Vec::new(),
+            pending_cache_sync: false,
+            closed: false,
+        }),
+        parent: unsafe { DeviceRef::retain(parent) },
+    });
+    unsafe { out.write(Box::into_raw(list).cast()) };
+    S_OK
+}
+
+unsafe extern "system" fn query(this: *mut List, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+    let result = unsafe { validate_request(iid, out) };
+    if result != S_OK {
+        return result;
+    }
+    unsafe {
+        retain(this);
+        out.write(this.cast());
+    }
+    S_OK
+}
+
+unsafe extern "system" fn retain(this: *const List) -> u32 {
+    unsafe { (*this).guest.object.retain() }
+}
+
+unsafe extern "system" fn release(this: *mut List) -> u32 {
+    let remaining = unsafe { (*this).guest.object.release() };
+    if remaining == 0 {
+        drop(unsafe { Box::from_raw(this) });
+    }
+    remaining
+}
+
+unsafe extern "system" fn set_name(this: *const List, name: *const u16) -> i32 {
+    if name.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { (*this).host.SetName(PCWSTR(name)) }.map_or_else(|error| error.code().0, |()| S_OK)
+}
+
+unsafe extern "system" fn get_device(
+    this: *const List,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe { (*this).parent.query(iid, out) }
+}
+
+unsafe extern "system" fn list_type(this: *const List) -> i32 {
+    unsafe { (*this).guest.kind.0 }
+}
+
+unsafe extern "system" fn close(this: *const List) -> i32 {
+    let list = unsafe { &*this };
+    let Ok(mut recording) = list.recording.lock() else {
+        return E_FAIL;
+    };
+    recording.pending_cache_sync = false;
+    if let Err(error) = unsafe { list.host.Close() } {
+        return error.code().0;
+    }
+    recording.closed = true;
+    S_OK
+}
+
+unsafe extern "system" fn reset(
+    this: *const List,
+    allocator: *mut c_void,
+    pipeline: *const c_void,
+) -> i32 {
+    if !pipeline.is_null() {
+        return E_NOTIMPL;
+    }
+    let list = unsafe { &*this };
+    let Some(next) =
+        (unsafe { AllocatorRef::acquire(allocator, list.parent.as_ptr(), list.guest.kind) })
+    else {
+        return E_INVALIDARG;
+    };
+    let Ok(mut recording) = list.recording.lock() else {
+        return E_FAIL;
+    };
+    if let Err(error) = unsafe { list.host.Reset(next.host(), None::<&ID3D12PipelineState>) } {
+        return error.code().0;
+    }
+    recording.allocator = next;
+    recording.address_reads.clear();
+    recording.bindings = Bindings::default();
+    recording.dispatches.clear();
+    recording.pending_cache_sync = false;
+    recording.closed = false;
+    S_OK
+}
+
+unsafe extern "system" fn reset_x(
+    this: *const List,
+    allocator: *mut c_void,
+    pipeline: *const c_void,
+    flags: u32,
+) -> i32 {
+    if flags & !SUPPORTED_XBOX_FLAGS != 0 {
+        return E_NOTIMPL;
+    }
+    unsafe { reset(this, allocator, pipeline) }
+}
+
+pub(super) unsafe fn native_for_execution(
+    object: *const c_void,
+    parent: *mut Device,
+    kind: D3D12_COMMAND_LIST_TYPE,
+) -> Option<*mut c_void> {
+    let table = object.cast::<*const Vtable<160>>();
+    if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
+        return None;
+    }
+    let list = unsafe { &*object.cast::<List>() };
+    if list.parent.as_ptr() != parent || list.guest.kind != kind {
+        return None;
+    }
+    let recording = list.recording.lock().ok()?;
+    if !recording.closed
+        || recording
+            .address_reads
+            .iter()
+            .any(|read| read.refresh().is_err())
+        || recording
+            .dispatches
+            .iter()
+            .any(|dispatch| !dispatch.refresh())
+    {
+        return None;
+    }
+    Some(list.host.as_raw())
+}
+
+impl List {
+    fn compute_binding(&self, set: impl FnOnce(&mut Bindings) -> Option<()>) -> bool {
+        if !matches!(
+            self.guest.kind,
+            D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+        ) {
+            return false;
+        }
+        self.recording
+            .lock()
+            .is_ok_and(|mut recording| !recording.closed && set(&mut recording.bindings).is_some())
+    }
+
+    fn record_dispatch(&self, x: u32, y: u32, z: u32) -> Option<()> {
+        if !matches!(
+            self.guest.kind,
+            D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+        ) || [x, y, z].iter().any(|n| *n > 65535)
+        {
+            return None;
+        }
+        let mut recording = self.recording.lock().ok()?;
+        if recording.closed {
+            return None;
+        }
+        let dispatch = Arc::new(
+            recording
+                .bindings
+                .prepare(unsafe { &*self.parent.as_ptr() })?,
+        );
+        recording.dispatches.try_reserve(1).ok()?;
+        recording.allocator.hold_dispatch(dispatch.clone()).ok()?;
+        dispatch.record(&self.host, x, y, z);
+        recording.dispatches.push(dispatch);
+        recording.pending_cache_sync = false;
+        Some(())
+    }
+}
+
+unsafe extern "system" fn set_pipeline(this: *const List, object: *const c_void) {
+    let list = unsafe { &*this };
+    if !list.compute_binding(|bindings| unsafe { bindings.pipeline(list.parent.as_ptr(), object) })
+    {
+        unsupported_slot::<COMMAND_LIST, 25>()
+    }
+}
+
+unsafe extern "system" fn set_compute_root(this: *const List, object: *const c_void) {
+    let list = unsafe { &*this };
+    if !list.compute_binding(|bindings| unsafe { bindings.root(list.parent.as_ptr(), object) }) {
+        unsupported_slot::<COMMAND_LIST, 33>()
+    }
+}
+
+unsafe extern "system" fn set_heaps(this: *const List, count: u32, heaps: *const *mut c_void) {
+    let list = unsafe { &*this };
+    if !list
+        .compute_binding(|bindings| unsafe { bindings.heaps(list.parent.as_ptr(), count, heaps) })
+    {
+        unsupported_slot::<COMMAND_LIST, 32>()
+    }
+}
+
+unsafe extern "system" fn set_compute_table(this: *const List, slot: u32, start: usize) {
+    let list = unsafe { &*this };
+    if !list.compute_binding(|bindings| bindings.table(slot, start)) {
+        unsupported_slot::<COMMAND_LIST, 35>()
+    }
+}
+
+unsafe extern "system" fn dispatch(this: *const List, x: u32, y: u32, z: u32) {
+    if unsafe { &*this }.record_dispatch(x, y, z).is_none() {
+        unsupported_slot::<COMMAND_LIST, 14>()
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct GuestBarrier {
+    kind: u32,
+    flags: u32,
+    object: *const c_void,
+    subresource: u32,
+    before: i32,
+    after: i32,
+    padding: u32,
+}
+
+const _: () = assert!(size_of::<GuestBarrier>() == 32);
+
+fn record_transitions(list: &List, barriers: &[GuestBarrier]) -> Option<()> {
+    let mut recording = list.recording.lock().ok()?;
+    if recording.closed {
+        return None;
+    }
+    let mut resources = Vec::new();
+    resources.try_reserve_exact(barriers.len()).ok()?;
+    for barrier in barriers {
+        if barrier.kind != 0
+            || barrier.flags != 0
+            || !matches!(barrier.subresource, 0 | u32::MAX)
+            || ![0, 0x8, 0x400, 0x800, 0x40].contains(&barrier.before)
+            || ![0, 0x8, 0x400, 0x800, 0x40].contains(&barrier.after)
+            || barrier.before == barrier.after
+        {
+            return None;
+        }
+        let host = unsafe { resource::transition_buffer(barrier.object, list.parent.as_ptr()) }?;
+        resources.push(host);
+    }
+    let mut native = Vec::new();
+    native.try_reserve_exact(barriers.len()).ok()?;
+    for host in &resources {
+        recording.allocator.hold_upload(host).ok()?;
+    }
+    for (barrier, host) in barriers.iter().zip(resources) {
+        native.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: ManuallyDrop::new(Some(host.clone())),
+                    Subresource: barrier.subresource,
+                    StateBefore: D3D12_RESOURCE_STATES(barrier.before),
+                    StateAfter: D3D12_RESOURCE_STATES(barrier.after),
+                }),
+            },
+        });
+    }
+    unsafe { list.host.ResourceBarrier(&native) };
+    for barrier in native {
+        let transition = unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) };
+        drop(ManuallyDrop::into_inner(transition.pResource));
+    }
+    recording.pending_cache_sync = false;
+    Some(())
+}
+
+unsafe extern "system" fn resource_barrier(
+    this: *const List,
+    count: u32,
+    barriers: *const GuestBarrier,
+) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    if barriers.is_null() || !barriers.is_aligned() {
+        unsupported_slot::<COMMAND_LIST, 26>()
+    }
+    if record_transitions(unsafe { &*this }, unsafe {
+        std::slice::from_raw_parts(barriers, count as usize)
+    })
+    .is_none()
+    {
+        unsupported_slot::<COMMAND_LIST, 26>()
+    }
+    0
+}
+
+unsafe extern "system" fn copy_buffer_region(
+    this: *const List,
+    destination: *const c_void,
+    destination_offset: u64,
+    source: *const c_void,
+    source_offset: u64,
+    bytes: u64,
+) {
+    let list = unsafe { &*this };
+    if !matches!(
+        list.guest.kind,
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+            | D3D12_COMMAND_LIST_TYPE_COMPUTE
+            | D3D12_COMMAND_LIST_TYPE_COPY
+    ) {
+        unsupported_slot::<COMMAND_LIST, 15>();
+    }
+    let parent = list.parent.as_ptr();
+    let destination =
+        unsafe { resource::copy_destination(destination, parent, destination_offset, bytes) };
+    let source = unsafe { resource::copy_source(source, parent, source_offset, bytes) };
+    let (Some(destination), Some(source)) = (destination, source) else {
+        unsupported_slot::<COMMAND_LIST, 15>();
+    };
+    let Ok(mut recording) = list.recording.lock() else {
+        unsupported_slot::<COMMAND_LIST, 15>();
+    };
+    if recording.closed {
+        drop(recording);
+        unsupported_slot::<COMMAND_LIST, 15>();
+    }
+    if bytes == 0 {
+        return;
+    }
+    let (source, source_offset) = match source {
+        resource::CopySource::Native(native) => (native, source_offset),
+        resource::CopySource::Address(address) => {
+            let Ok(read) = AddressRead::new(unsafe { &*parent }, address, bytes as usize) else {
+                drop(recording);
+                unsupported_slot::<COMMAND_LIST, 15>();
+            };
+            if recording.address_reads.try_reserve(1).is_err()
+                || recording.allocator.hold_upload(&read.resource).is_err()
+            {
+                drop(recording);
+                unsupported_slot::<COMMAND_LIST, 15>();
+            }
+            (&recording.address_reads.push_mut(read).resource, 0)
+        }
+    };
+    unsafe {
+        list.host.CopyBufferRegion(
+            destination,
+            destination_offset,
+            source,
+            source_offset,
+            bytes,
+        )
+    };
+    recording.pending_cache_sync = false;
+}
+
+unsafe extern "system" fn sync_wait(
+    this: *const List,
+    flags: u32,
+    control: u32,
+    address: u64,
+    size: u64,
+) {
+    let list = unsafe { &*this };
+    if (control, address, size) != (0, 0, GLOBAL_PIPELINE_RANGE_SIZE)
+        || !matches!(
+            (list.guest.kind, flags),
+            (D3D12_COMMAND_LIST_TYPE_DIRECT, GLOBAL_WAIT_WITH_CACHE_FLAGS)
+                | (D3D12_COMMAND_LIST_TYPE_COMPUTE, GLOBAL_COMPUTE_WAIT_FLAGS)
+        )
+    {
+        unsupported_slot::<COMMAND_LIST, 132>();
+    }
+    let Some(barriers) = list.barriers.as_ref() else {
+        unsupported_slot::<COMMAND_LIST, 132>();
+    };
+    let Ok(mut recording) = list.recording.lock() else {
+        unsupported_slot::<COMMAND_LIST, 132>();
+    };
+    let global = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: &raw const global,
+        },
+    };
+    unsafe { barriers.Barrier(&[group]) };
+    recording.pending_cache_sync = true;
+}
+
+unsafe extern "system" fn sync_cache(
+    this: *const List,
+    flags: u32,
+    control: u32,
+    address: u64,
+    size: u64,
+) {
+    let list = unsafe { &*this };
+    if (address, size) != (0, GLOBAL_PIPELINE_RANGE_SIZE)
+        || !matches!(
+            (list.guest.kind, flags, control),
+            (
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                DIRECT_CACHE_SYNC_FLAGS,
+                DIRECT_CACHE_SYNC_CONTROL
+            ) | (
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                COMPUTE_CACHE_SYNC_FLAGS,
+                COMPUTE_CACHE_SYNC_CONTROL
+            )
+        )
+    {
+        unsupported_slot::<COMMAND_LIST, 131>();
+    }
+    let covered = list
+        .recording
+        .lock()
+        .is_ok_and(|mut recording| std::mem::take(&mut recording.pending_cache_sync));
+    if !covered {
+        unsupported_slot::<COMMAND_LIST, 131>();
+    }
+}

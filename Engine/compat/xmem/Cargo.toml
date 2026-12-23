@@ -1,0 +1,15 @@
+[package]
+name = "sxng-xmem"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "xmem"
+crate-type = ["cdylib"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Memory",
+    "Win32_System_SystemInformation", "Win32_System_SystemServices",
+] }

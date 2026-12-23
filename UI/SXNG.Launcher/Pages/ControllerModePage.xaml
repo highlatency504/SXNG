@@ -1,0 +1,234 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="SXNG.Launcher.Pages.ControllerModePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    PreviewKeyDown="Page_PreviewKeyDown">
+
+    <Viewbox Stretch="Uniform">
+        <Grid Width="1672" Height="870">
+
+            <Border
+                x:Name="PadPill"
+                Height="50"
+                Visibility="Collapsed"
+                Margin="0,6,38,0"
+                Padding="22,0"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                CornerRadius="12"
+                Style="{StaticResource SxGlassPanelStyle}">
+                <StackPanel
+                    VerticalAlignment="Center"
+                    Orientation="Horizontal"
+                    Spacing="16">
+                    <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconGamepad}"
+                        x:Name="PadIcon"
+                        Width="24" Height="24" />
+                    <TextBlock
+                        x:Name="PadText"
+                        VerticalAlignment="Center"
+                        FontSize="19"
+                        Foreground="{StaticResource SxTextPrimaryBrush}" />
+                </StackPanel>
+            </Border>
+
+            <TextBlock
+                Margin="56,58,0,0"
+                VerticalAlignment="Top"
+                FontSize="48"
+                Style="{StaticResource SxPageTitleStyle}"
+                Text="{Binding MyGames, Source={StaticResource LauncherStrings}}" />
+
+            <Canvas
+                x:Name="Carousel"
+                Height="340"
+                Margin="0,135,0,0"
+                VerticalAlignment="Top" />
+
+            <StackPanel
+                Margin="0,488,0,0"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Spacing="0">
+                <StackPanel.RenderTransform>
+                    <TranslateTransform x:Name="InfoShift" />
+                </StackPanel.RenderTransform>
+                <TextBlock
+                    x:Name="GameTitle"
+                    HorizontalAlignment="Center"
+                    FontSize="72"
+                    Style="{StaticResource SxPageTitleStyle}">
+                    <TextBlock.Foreground>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                            <GradientStop Offset="0" Color="#FFFFFF" />
+                            <GradientStop Offset="1" Color="#C9D0D4" />
+                        </LinearGradientBrush>
+                    </TextBlock.Foreground>
+                </TextBlock>
+                <StackPanel
+                    HorizontalAlignment="Center"
+                    Orientation="Horizontal"
+                    Spacing="14">
+                    <Ellipse
+                        x:Name="StatusDot"
+                        Width="22"
+                        Height="22"
+                        VerticalAlignment="Center" />
+                    <TextBlock
+                        x:Name="StatusText"
+                        FontSize="30"
+                        Foreground="{StaticResource SxTextSecondaryBrush}" />
+                </StackPanel>
+                <Button x:Name="EmptyLibraryButton" HorizontalAlignment="Center" Margin="0,14,0,0"
+                        Click="OpenLibrary_Click" Content="{Binding OpenLibrary, Source={StaticResource LauncherStrings}}"
+                        Style="{StaticResource SxCompactSecondaryStyle}" Visibility="Collapsed" />
+            </StackPanel>
+
+            <StackPanel
+                Margin="0,642,0,0"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Orientation="Horizontal"
+                Spacing="38">
+                <Button
+                    x:Name="PlayButton"
+                    Width="362"
+                    Height="80"
+                    AutomationProperties.AutomationId="ControllerPlay" AutomationProperties.Name="{Binding Play, Source={StaticResource LauncherStrings}}"
+                        Click="Play_Click"
+                    CornerRadius="14"
+                    Style="{StaticResource SxPrimaryButtonStyle}">
+                    <StackPanel Orientation="Horizontal" Spacing="22">
+                        <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconPlay}"
+                            x:Name="PlayIcon"
+                            Width="26" Height="26" Foreground="{ThemeResource SxOnAccentBrush}" />
+                        <Grid
+                            x:Name="PlayBadge"
+                            Width="46"
+                            Height="46"
+                            Visibility="Collapsed">
+                            <Ellipse Fill="#0A1713" />
+                            <TextBlock
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                FontSize="24"
+                                FontWeight="SemiBold"
+                                Foreground="White"
+                                Text="A" />
+                        </Grid>
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            FontSize="34"
+                            Text="{Binding Play, Source={StaticResource LauncherStrings}}" />
+                    </StackPanel>
+                </Button>
+                <Button
+                    x:Name="SettingsButton"
+                    Width="372"
+                    Height="80"
+                    AutomationProperties.AutomationId="ControllerSettings" AutomationProperties.Name="{Binding GameSettings, Source={StaticResource LauncherStrings}}"
+                        Click="Settings_Click"
+                    CornerRadius="14"
+                    Style="{StaticResource SxGlassButtonStyle}">
+                    <StackPanel Orientation="Horizontal" Spacing="22">
+                        <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconSliders}"
+                            x:Name="SettingsIcon"
+                            Width="26" Height="26" />
+                        <Grid
+                            x:Name="SettingsBadge"
+                            Width="46"
+                            Height="46"
+                            Visibility="Collapsed">
+                            <Ellipse Stroke="White" StrokeThickness="2" />
+                            <TextBlock
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                FontSize="22"
+                                Text="Y" />
+                        </Grid>
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            FontSize="30"
+                            Text="{Binding GameSettings, Source={StaticResource LauncherStrings}}" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+
+            <Border
+                Height="62"
+                Margin="25,0,25,22"
+                VerticalAlignment="Bottom"
+                CornerRadius="14"
+                Style="{StaticResource SxGlassPanelStyle}">
+                <Grid>
+                    <StackPanel
+                        HorizontalAlignment="Center"
+                        Orientation="Horizontal"
+                        Spacing="34">
+                        <Button
+                            x:Name="PreviousButton"
+                            AutomationProperties.AutomationId="ControllerPrevious" AutomationProperties.Name="{Binding PreviousGame, Source={StaticResource LauncherStrings}}"
+                        Click="Previous_Click"
+                            IsTabStop="False"
+                            Style="{StaticResource SxGhostButtonStyle}">
+                            <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconPrevious}" Width="20" Height="20" />
+                        </Button>
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            FontSize="24"
+                            Foreground="{StaticResource SxTextPrimaryBrush}"
+                            Text="{Binding Browse, Source={StaticResource LauncherStrings}}" />
+                        <Button
+                            x:Name="NextButton"
+                            AutomationProperties.AutomationId="ControllerNext" AutomationProperties.Name="{Binding NextGame, Source={StaticResource LauncherStrings}}"
+                        Click="Next_Click"
+                            IsTabStop="False"
+                            Style="{StaticResource SxGhostButtonStyle}">
+                            <ContentControl Style="{StaticResource SxIconStyle}" Template="{StaticResource SxIconNext}" Width="20" Height="20" />
+                        </Button>
+                    </StackPanel>
+                    <Button
+                        Margin="0,0,14,0"
+                        HorizontalAlignment="Right"
+                        AutomationProperties.AutomationId="ControllerExit" AutomationProperties.Name="{Binding ExitControllerMode, Source={StaticResource LauncherStrings}}"
+                        Click="Exit_Click"
+                        IsTabStop="False"
+                        Style="{StaticResource SxGhostButtonStyle}">
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <Border
+                                x:Name="ExitKey"
+                                Padding="8,2"
+                                BorderBrush="#80B4BDC2"
+                                BorderThickness="1.5"
+                                CornerRadius="6">
+                                <TextBlock
+                                    FontSize="14"
+                                    Foreground="{StaticResource SxTextSecondaryBrush}"
+                                    Text="Esc" />
+                            </Border>
+                            <Grid
+                                x:Name="ExitBadge"
+                                Width="30"
+                                Height="30"
+                                Visibility="Collapsed">
+                                <Ellipse Stroke="#B4BDC2" StrokeThickness="1.5" />
+                                <TextBlock
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    FontSize="15"
+                                    Foreground="{StaticResource SxTextSecondaryBrush}"
+                                    Text="B" />
+                            </Grid>
+                            <TextBlock
+                                VerticalAlignment="Center"
+                                FontSize="18"
+                                Foreground="{StaticResource SxTextSecondaryBrush}"
+                                Text="{Binding Exit, Source={StaticResource LauncherStrings}}" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+            </Border>
+        </Grid>
+    </Viewbox>
+</Page>

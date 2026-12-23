@@ -1,0 +1,28 @@
+name: Bug report
+description: Report a reproducible SXNG issue
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: textarea
+    id: current
+    attributes:
+      label: Observed and expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps, version and environment
+      description: Check for an existing issue and provide the revision, Windows version and minimal steps.
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and configuration
+      description: Include relevant GPU, VRAM, driver, CPU, RAM, resolution and cache state.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Include the error code, failure phase and relevant public diagnostics. Prefer a synthetic reproduction.

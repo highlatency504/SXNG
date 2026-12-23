@@ -1,0 +1,16 @@
+[package]
+name = "sxng-xg-xs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "xg_xs"
+crate-type = ["cdylib"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi_Common"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
+
+[build-dependencies]
+cc = "1.2"

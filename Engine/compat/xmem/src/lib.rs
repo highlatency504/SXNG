@@ -1,0 +1,224 @@
+#![cfg(all(windows, target_arch = "x86_64"))]
+
+mod graphics;
+mod mapping;
+mod physical;
+
+use std::{
+    alloc::{Layout, alloc, dealloc},
+    collections::HashMap,
+    ffi::c_void,
+    ptr,
+    sync::{LazyLock, Mutex, OnceLock},
+};
+
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+    },
+    System::{
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        Memory::{
+            MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY,
+            PAGE_READWRITE, VirtualAlloc, VirtualQuery,
+        },
+    },
+};
+
+const ALIGNMENT_SHIFT: u32 = 24;
+const ALIGNMENT_MASK: u64 = 31 << ALIGNMENT_SHIFT;
+const MAX_ALIGNMENT_EXPONENT: u64 = 16;
+const XBOX_PHYSICAL_PAGE_BYTES: usize = 1 << 16;
+
+#[repr(C)]
+struct MemoryQuery {
+    host: MEMORY_BASIC_INFORMATION,
+    flags: u64,
+    tag: u32,
+    reserved: u32,
+}
+
+const _: () = assert!(size_of::<MemoryQuery>() == 64);
+
+static CPU_ALLOCATIONS: LazyLock<Mutex<HashMap<usize, Layout>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static TITLE_HAS_ALLOCATION_HOOKS: OnceLock<bool> = OnceLock::new();
+
+fn error<T: Default>(code: u32) -> T {
+    unsafe { SetLastError(code) };
+    T::default()
+}
+
+#[unsafe(export_name = "XMemAllocDefault")]
+pub extern "system" fn alloc_default(size: usize, attributes: u64) -> *mut c_void {
+    let exponent = (attributes & ALIGNMENT_MASK) >> ALIGNMENT_SHIFT;
+    if attributes & !ALIGNMENT_MASK != 0 || exponent == 1 || exponent > MAX_ALIGNMENT_EXPONENT {
+        return error(ERROR_NOT_SUPPORTED);
+    }
+    let Ok(layout) = Layout::from_size_align(size, 1 << exponent.max(4)) else {
+        return error(ERROR_INVALID_PARAMETER);
+    };
+    if size == 0 {
+        return error(ERROR_INVALID_PARAMETER);
+    }
+    let mut allocations = CPU_ALLOCATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if allocations.try_reserve(1).is_err() {
+        return error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let address = unsafe { alloc(layout) };
+    if address.is_null() {
+        return error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    allocations.insert(address as usize, layout);
+    address.cast()
+}
+
+#[unsafe(export_name = "XMemFreeDefault")]
+pub extern "system" fn free_default(address: *mut c_void, _: u64) {
+    if address.is_null() {
+        return;
+    }
+    let layout = CPU_ALLOCATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(address as usize));
+    if let Some(layout) = layout {
+        unsafe { dealloc(address.cast(), layout) };
+    } else {
+        error::<()>(ERROR_INVALID_ADDRESS);
+    }
+}
+
+fn title_has_allocation_hooks() -> bool {
+    *TITLE_HAS_ALLOCATION_HOOKS.get_or_init(|| {
+        let module = unsafe { GetModuleHandleW(ptr::null()) };
+        !module.is_null()
+            && unsafe { GetProcAddress(module, c"__XMemAllocationHooks__".as_ptr().cast()) }
+                .is_some()
+    })
+}
+
+#[unsafe(export_name = "XMemAlloc")]
+pub extern "system" fn alloc_for_title(size: usize, attributes: u64) -> *mut c_void {
+    if title_has_allocation_hooks() {
+        return error(ERROR_NOT_SUPPORTED);
+    }
+    alloc_default(size, attributes)
+}
+
+#[unsafe(export_name = "XMemFree")]
+pub extern "system" fn free_for_title(address: *mut c_void, attributes: u64) {
+    if title_has_allocation_hooks() {
+        return error(ERROR_NOT_SUPPORTED);
+    }
+    free_default(address, attributes);
+}
+
+#[unsafe(export_name = "XMemVirtualAlloc")]
+pub extern "system" fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protection: u32,
+) -> *mut c_void {
+    if size == 0 {
+        return error(ERROR_INVALID_PARAMETER);
+    }
+    if (base.is_null() && (flags != 0 || kind == graphics::PLACEHOLDER_RESERVATION))
+        || kind & graphics::XBOX_PAGE_OPTIONS != 0
+    {
+        return graphics::allocate(base, size, kind, flags, protection);
+    }
+    let reserve_and_commit = MEM_RESERVE | MEM_COMMIT;
+    if !base.is_null()
+        || (kind != MEM_RESERVE && kind != reserve_and_commit)
+        || !matches!(protection, PAGE_NOACCESS | PAGE_READONLY | PAGE_READWRITE)
+    {
+        return error(ERROR_NOT_SUPPORTED);
+    }
+    unsafe { VirtualAlloc(ptr::null(), size, kind, protection) }
+}
+
+#[unsafe(export_name = "XMemIsToolsMemAvailable")]
+pub extern "system" fn tools_memory_available() -> i32 {
+    0
+}
+
+#[unsafe(export_name = "XMemVirtualQuery")]
+unsafe extern "system" fn virtual_query(
+    process: HANDLE,
+    address: *const c_void,
+    out: *mut MemoryQuery,
+) -> i32 {
+    if process != INVALID_HANDLE_VALUE {
+        return error(ERROR_INVALID_HANDLE);
+    }
+    if out.is_null() {
+        return error(ERROR_INVALID_PARAMETER);
+    }
+    let mut host = MEMORY_BASIC_INFORMATION::default();
+    if unsafe { VirtualQuery(address, &mut host, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return 0;
+    }
+    unsafe {
+        out.write(MemoryQuery {
+            host,
+            flags: 0,
+            tag: 0,
+            reserved: 0,
+        });
+    }
+    1
+}
+
+#[unsafe(export_name = "XMemAllocatePhysicalPages")]
+unsafe extern "system" fn allocate_physical_pages(
+    flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+) -> i32 {
+    unsafe { physical::allocate(flags, count, pages) }
+}
+
+#[unsafe(export_name = "XMemFreePhysicalPages")]
+unsafe extern "system" fn free_physical_pages(count: usize, pages: *const usize) -> i32 {
+    unsafe { physical::free(count, pages) }
+}
+
+#[unsafe(export_name = "XMemMapPhysicalPages")]
+unsafe extern "system" fn map_physical_pages(
+    address: *mut c_void,
+    count: usize,
+    pages: *const usize,
+) -> *mut c_void {
+    match unsafe { physical::map(address, count, pages) } {
+        Ok(()) => address,
+        Err(code) => error(code),
+    }
+}
+
+#[unsafe(export_name = "XMemMapPhysicalPagesScatter")]
+unsafe extern "system" fn map_scattered_physical_pages(
+    addresses: *const *mut c_void,
+    count: usize,
+    pages: *const usize,
+) -> i32 {
+    match unsafe { physical::map_scatter(addresses, count, pages) } {
+        Ok(()) => 1,
+        Err(code) => error(code),
+    }
+}
+
+#[unsafe(export_name = "XMemGetWorkingSetStatistics")]
+pub extern "system" fn working_set_statistics(_: u32, _: *mut c_void) -> i32 {
+    error(ERROR_NOT_SUPPORTED)
+}
+
+#[unsafe(export_name = "XMemTransferMemory")]
+pub extern "system" fn transfer_memory(_: u32, _: usize) -> i32 {
+    error(ERROR_NOT_SUPPORTED)
+}

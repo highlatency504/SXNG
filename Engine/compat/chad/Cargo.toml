@@ -1,0 +1,12 @@
+[package]
+name = "sxng-chad"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "chad"
+crate-type = ["cdylib"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
