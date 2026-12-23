@@ -4,3 +4,5 @@ pub mod cache;
 pub mod digest;
 pub mod hle;
 pub mod pe;
+#[cfg(windows)]
+pub mod session;

@@ -1,5 +1,6 @@
 mod executable;
 mod files;
+mod installation;
 mod resources;
 mod services;
 mod threads;
@@ -8,11 +9,12 @@ mod wire;
 
 use std::{
     ffi::CStr,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io,
     os::windows::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     process,
+    time::Duration,
 };
 
 use serde::Serialize;
@@ -20,6 +22,7 @@ use sxng_engine::pe::{self, ImageKind, InspectError};
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use files::Files;
+pub(crate) use installation::{PrepareError, Prepared, Request, SessionReport};
 use services::{AVAILABLE_SERVICES, ObservationV1, Session};
 use windows::Module;
 
@@ -60,7 +63,6 @@ enum RunEvent {
 }
 
 pub(crate) enum RunError {
-    Image(InspectError),
     State(io::Error),
     Load(io::Error),
     MissingExport(&'static CStr),
@@ -72,42 +74,50 @@ pub(crate) enum RunError {
     Child(io::Error),
 }
 
-pub(crate) unsafe fn run(
-    image: &Path,
-    state_dir: &Path,
-    trace: impl Fn(&'static str),
-) -> Result<RunReport, RunError> {
-    trace("preflight");
-    let open_error = |cause| {
-        RunError::Image(InspectError::Io {
+pub(crate) struct GuestImage {
+    path: PathBuf,
+    file: File,
+    kind: ImageKind,
+}
+
+impl GuestImage {
+    pub(crate) fn open(path: &Path) -> Result<Self, InspectError> {
+        let open_error = |cause| InspectError::Io {
             phase: "open",
             cause,
-        })
-    };
-    let image = fs::canonicalize(image).map_err(open_error)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(&image)
-        .map_err(open_error)?;
-    let kind = pe::inspect_kind(file.try_clone().map_err(open_error)?).map_err(RunError::Image)?;
-    if kind == ImageKind::Executable
-        && !image
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-    {
-        return Err(RunError::Image(InspectError::Invalid {
-            phase: "headers",
-            reason: "native guest path must end in .exe",
-        }));
+        };
+        let path = fs::canonicalize(path).map_err(open_error)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .map_err(open_error)?;
+        let kind = pe::inspect_kind(file.try_clone().map_err(open_error)?)?;
+        if kind == ImageKind::Executable
+            && !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        {
+            return Err(InspectError::Invalid {
+                phase: "headers",
+                reason: "native guest path must end in .exe",
+            });
+        }
+        Ok(Self { path, file, kind })
     }
+}
+
+pub(crate) unsafe fn run(
+    image: GuestImage,
+    state_dir: &Path,
+    time_limit: Duration,
+    trace: impl Fn(&'static str),
+) -> Result<RunReport, RunError> {
     let files = Files::new(state_dir).map_err(RunError::State)?;
-    let report = match kind {
-        ImageKind::Dll => unsafe { run_module(&image, files, trace) },
-        ImageKind::Executable => run_executable(&image, files, trace),
-    };
-    drop(file);
-    report
+    match image.kind {
+        ImageKind::Dll => unsafe { run_module(&image.path, files, trace) },
+        ImageKind::Executable => run_executable(&image.path, files, time_limit, trace),
+    }
 }
 
 unsafe fn run_module(
@@ -166,9 +176,11 @@ unsafe fn run_module(
 fn run_executable(
     image: &Path,
     files: Files,
+    time_limit: Duration,
     trace: impl Fn(&'static str),
 ) -> Result<RunReport, RunError> {
-    let (guest_process_id, guest_exit_code, outcome) = executable::run(image, files, trace)?;
+    let (guest_process_id, guest_exit_code, outcome) =
+        executable::run(image, files, time_limit, trace)?;
     let mut events = vec![
         RunEvent::ImageValidated,
         RunEvent::ProcessStarted,
