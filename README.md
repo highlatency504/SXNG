@@ -15,6 +15,7 @@ From the product root, run `./dev.ps1 verify -Area Engine -Profile Release -Suit
 
 - Run `node --test automation/roadmap.test.mjs` to check the roadmap fixtures. Set `SXNG_ROOT` to the product checkout when it is not named SXNG or is not in a sibling directory.
 - `automation/workflow.check.ps1` accepts `-SxngRoot` and verifies the development workflow with synthetic guests and tools.
+- Run `python -B kits/saves/check.py --engine <product>/Engine` to verify transactional saves, recovery and isolation.
 - Run `python -B experiments/cache_concurrency.py` to reproduce the cache concurrency test.
 - The [D3D12 backend](kits/d3d12-backend/) and [64 KiB pages](kits/physical-pages/) kits exercise isolated engine capabilities using synthetic data.
 - `kits/compat-abi` contains the synthetic ABI and subsystem regression tests used by the Graphics suite.
