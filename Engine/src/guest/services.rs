@@ -6,16 +6,15 @@ use std::{
     time::Instant,
 };
 
+use sxng_engine::hle::{self, Transport};
+
 use super::{
     files::{Files, MAX_NAME_BYTES, MAX_TRANSFER_BYTES},
     threads::{ThreadEntry, Threads},
 };
 
-const CLOCK_SERVICE: u64 = 1 << 0;
-const THREAD_SERVICE: u64 = 1 << 1;
-const FILE_SERVICE: u64 = 1 << 2;
-pub(super) const AVAILABLE_SERVICES: u64 = CLOCK_SERVICE | THREAD_SERVICE | FILE_SERVICE;
-pub(super) const PROCESS_SERVICES: u64 = CLOCK_SERVICE | FILE_SERVICE;
+pub(super) const AVAILABLE_SERVICES: u64 = hle::available(Transport::Module);
+pub(super) const PROCESS_SERVICES: u64 = hle::available(Transport::Process);
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
