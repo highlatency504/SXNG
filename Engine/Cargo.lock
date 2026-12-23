@@ -129,6 +129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxng-saves"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "sxng-xapu"
 version = "0.1.0"
 dependencies = [

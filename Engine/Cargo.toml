@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["compat/acphal", "compat/chad", "compat/d3d12-xs", "compat/xapu", "compat/xcrdapi", "compat/xg-xs", "compat/xmem"]
+members = ["compat/acphal", "compat/chad", "compat/d3d12-xs", "compat/saves", "compat/xapu", "compat/xcrdapi", "compat/xg-xs", "compat/xmem"]
 default-members = ["."]
 
 [package]
