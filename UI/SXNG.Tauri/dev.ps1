@@ -36,6 +36,7 @@ try {
     Invoke-Checked cargo $engineBuild $engine
     Invoke-Checked pnpm @('install', '--frozen-lockfile') $PSScriptRoot
     if ($Action -eq 'verify') {
+        Invoke-Checked rustup @('component', 'add', '--toolchain', '1.98.1', 'rustfmt', 'clippy') $PSScriptRoot
         Invoke-Checked pnpm @('check') $PSScriptRoot
         Invoke-Checked cargo @('fmt', '--all', '--', '--check') $PSScriptRoot
     }
