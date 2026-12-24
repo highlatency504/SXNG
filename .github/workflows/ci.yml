@@ -70,3 +70,8 @@ jobs:
         env:
           SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite Memory
+      - name: Verify command dependencies and publication
+        if: ${{ hashFiles('Engine/compat/command-state/src/lib.rs') != '' }}
+        env:
+          SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
+        run: ./dev.ps1 verify -Area Engine -Profile Release -Suite CommandState
