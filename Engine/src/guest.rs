@@ -1,6 +1,7 @@
 mod executable;
 mod files;
 mod installation;
+mod modules;
 mod resources;
 mod services;
 mod threads;
@@ -23,6 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use files::Files;
 pub(crate) use installation::{PrepareError, Prepared, Request, SessionReport};
+pub(crate) use modules::LinkedModule;
 use services::{AVAILABLE_SERVICES, ObservationV1, Session};
 use windows::Module;
 
@@ -64,7 +66,9 @@ enum RunEvent {
 
 pub(crate) enum RunError {
     State(io::Error),
-    Load(io::Error),
+    Load(String),
+    Loader(u32),
+    Disconnected(io::Error),
     MissingExport(&'static CStr),
     UnavailableServices(u64),
     Unload(io::Error),
@@ -105,6 +109,10 @@ impl GuestImage {
         }
         Ok(Self { path, file, kind })
     }
+
+    pub(crate) fn link(&self) -> Result<Vec<LinkedModule>, InspectError> {
+        modules::link(&self.path, self.kind)
+    }
 }
 
 pub(crate) unsafe fn run(
@@ -114,19 +122,27 @@ pub(crate) unsafe fn run(
     trace: impl Fn(&'static str),
 ) -> Result<RunReport, RunError> {
     let files = Files::new(state_dir).map_err(RunError::State)?;
+    let modules = modules::directory().map_err(|error| RunError::Load(error.to_string()))?;
+    modules::report_load_errors_to_caller();
     match image.kind {
-        ImageKind::Dll => unsafe { run_module(&image.path, files, trace) },
-        ImageKind::Executable => run_executable(&image.path, files, time_limit, trace),
+        ImageKind::Dll => unsafe { run_module(&image.path, &modules, files, trace) },
+        ImageKind::Executable => run_executable(&image.path, &modules, files, time_limit, trace),
     }
 }
 
 unsafe fn run_module(
     image: &Path,
+    modules: &Path,
     files: Files,
     trace: impl Fn(&'static str),
 ) -> Result<RunReport, RunError> {
     trace("load");
-    let module = unsafe { Module::load(image) }.map_err(RunError::Load)?;
+    let module = unsafe { Module::load(image, modules) }.map_err(|error| {
+        RunError::Load(format!(
+            "{error}; {}",
+            modules::explain(image, ImageKind::Dll)
+        ))
+    })?;
     trace("link");
     let required = unsafe { module.required_services() }.map_err(RunError::MissingExport)?;
     let missing = required & !AVAILABLE_SERVICES;
@@ -175,12 +191,19 @@ unsafe fn run_module(
 
 fn run_executable(
     image: &Path,
+    modules: &Path,
     files: Files,
     time_limit: Duration,
     trace: impl Fn(&'static str),
 ) -> Result<RunReport, RunError> {
     let (guest_process_id, guest_exit_code, outcome) =
-        executable::run(image, files, time_limit, trace)?;
+        executable::run(image, modules, files, time_limit, trace).map_err(|error| match error {
+            RunError::Loader(status) => RunError::Load(format!(
+                "Windows could not load the guest process (0x{status:08X}); {}",
+                modules::explain(image, ImageKind::Executable)
+            )),
+            error => error,
+        })?;
     let mut events = vec![
         RunEvent::ImageValidated,
         RunEvent::ProcessStarted,

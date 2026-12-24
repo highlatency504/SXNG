@@ -11,9 +11,11 @@ mod object;
 mod queue;
 mod resource;
 mod samplers;
+mod submission;
 mod texture;
 mod upload;
 mod views;
+mod writeback;
 
 use std::{ffi::c_void, ptr, sync::OnceLock};
 

@@ -1,8 +1,9 @@
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, ops::Range, ptr};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Resource,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device,
+    ID3D12Resource,
 };
 use windows_sys::Win32::Foundation::{E_FAIL, S_OK};
 
@@ -13,6 +14,7 @@ unsafe extern "system" {
     fn SxngReadGraphicsRange(address: usize, bytes: usize, out: *mut c_void) -> i32;
 }
 
+#[derive(Clone)]
 pub(super) struct AddressRead {
     pub resource: ID3D12Resource,
     address: usize,
@@ -21,6 +23,10 @@ pub(super) struct AddressRead {
 
 impl AddressRead {
     pub(super) fn new(device: &Device, address: usize, bytes: usize) -> Result<Self, i32> {
+        Self::new_on(&device.host, address, bytes)
+    }
+
+    pub(super) fn new_on(device: &ID3D12Device, address: usize, bytes: usize) -> Result<Self, i32> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes as u64,
@@ -35,7 +41,7 @@ impl AddressRead {
             ..Default::default()
         };
         let heap = resource::heap_properties(D3D12_HEAP_TYPE_UPLOAD);
-        let resource = resource::committed_native(
+        let resource = resource::committed_on(
             device,
             &heap,
             &desc,
@@ -47,6 +53,10 @@ impl AddressRead {
             address,
             bytes,
         })
+    }
+
+    pub(super) fn range(&self) -> Range<usize> {
+        self.address..self.address + self.bytes
     }
 
     pub(super) fn refresh(&self) -> Result<(), i32> {

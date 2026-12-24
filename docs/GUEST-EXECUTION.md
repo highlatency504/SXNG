@@ -1,6 +1,6 @@
 # In-process guest execution
 
-`sxng-runner run <guest.dll> --state-dir <dir>` validates a native PE32+ AMD64 DLL and loads it with `LoadLibraryExW` using `LOAD_LIBRARY_SEARCH_SYSTEM32` for dependencies. The state directory must already exist. The guest and dependencies are trusted native code sharing the runner's address space and permissions. Windows performs native TLS and DLL initialization.
+`sxng-runner run <guest.dll> --state-dir <dir>` validates a native PE32+ AMD64 DLL and loads it with `LoadLibraryExW` using `LOAD_LIBRARY_SEARCH_USER_DIRS` and `LOAD_LIBRARY_SEARCH_SYSTEM32` for dependencies. The runner directory is the only user directory, so [compatibility modules](GUEST-PROTOCOL.md#module-resolution) beside the runner resolve before system libraries. The state directory must already exist. The guest and dependencies are trusted native code sharing the runner's address space and permissions. Windows performs native TLS and DLL initialization.
 
 ## ABI v1
 

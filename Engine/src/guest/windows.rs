@@ -1,11 +1,17 @@
-use std::{ffi::CStr, io, os::windows::ffi::OsStrExt, path::Path, ptr};
+use std::{ffi::CStr, io, path::Path, ptr};
 
 use windows_sys::Win32::{
     Foundation::{FreeLibrary, HMODULE},
-    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+    System::LibraryLoader::{
+        AddDllDirectory, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LOAD_LIBRARY_SEARCH_USER_DIRS, LoadLibraryExW, RemoveDllDirectory,
+    },
 };
 
-use super::services::{ObservationV1, ServicesV1};
+use super::{
+    modules::wide,
+    services::{ObservationV1, ServicesV1},
+};
 
 pub(super) const REQUIREMENTS_EXPORT: &CStr = c"sxng_guest_required_services_v1";
 pub(super) const ENTRY_EXPORT: &CStr = c"sxng_guest_entry_v1";
@@ -15,14 +21,22 @@ type Entry = unsafe extern "system" fn(*const ServicesV1, *mut ObservationV1) ->
 pub(super) struct Module(HMODULE);
 
 impl Module {
-    pub(super) unsafe fn load(path: &Path) -> io::Result<Self> {
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let handle =
-            unsafe { LoadLibraryExW(path.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        if handle.is_null() {
+    pub(super) unsafe fn load(path: &Path, modules: &Path) -> io::Result<Self> {
+        let path = wide(path.as_os_str());
+        let modules = wide(modules.as_os_str());
+        let cookie = unsafe { AddDllDirectory(modules.as_ptr()) };
+        if cookie.is_null() {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(handle))
+        let search = LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        let handle = unsafe { LoadLibraryExW(path.as_ptr(), ptr::null_mut(), search) };
+        let loaded = if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        };
+        unsafe { RemoveDllDirectory(cookie) };
+        loaded
     }
 
     pub(super) unsafe fn required_services(&self) -> Result<u64, &'static CStr> {
