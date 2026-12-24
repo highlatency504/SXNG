@@ -22,6 +22,8 @@ The extended allocation query `GetResourceAllocationInfo2` (slot 108) uses the s
 
 Command allocators and lists preserve parent and allocator ownership. The extended command-list descriptor is 16 bytes, aligned to four bytes. Its 160-entry object stores type at 0x10, guest recording state from 0x18 and writable inline storage at 0x40 through 0x95f. Private state starts at 0x960. ResetX occupies slot 139. Close and Reset share serialized state; replacement of an allocator occurs only when native Reset succeeds. Submission retains resources until their execution and fence lifetime permit recycling.
 
+Allocator slot 9 accepts an allocation callback and its context. SXNG uses a native D3D12 command allocator for the command stream, so the slot acknowledges registration without retaining the pointers or calling into the guest. Slot 8 still resets the native command allocator after its recorded work retires.
+
 The initial command subset covers global synchronization and supported cache operations, buffer state transitions, copies and compute dispatch. A guest synchronization or cache operation records a GPU barrier; the recording call itself does not wait on CPU. The guest serializes command recording and observes completion before recycling its allocator or mutating backing memory.
 
 `ResourceBarrier` receives a 32-byte discriminated record. Transition and UAV descriptors read only the fields of the selected union member. Resource-specific UAV barriers require an unordered-access-capable native resource, while a null resource denotes a global UAV barrier. Both forms are restricted to direct and compute lists. Unsupported flags and aliasing or split barrier requests are diagnosed before recording.
