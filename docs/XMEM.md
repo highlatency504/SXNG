@@ -84,4 +84,4 @@ For transfer kind 0, nonzero requests surrender the requested amount from the st
 
 Failures preserve the output buffer. Host range observations are reconciled during a query. Counters reflect the allocation registries at their respective observation points. Callers requiring a stable combined snapshot must synchronize memory operations across those registries.
 
-The [verification suites](VERIFICATION.md) exercise memory ownership, physical aliasing, remapping and graphics integration. The separate lab memory kit also checks optional budget configuration, concurrent transfers, external virtual allocation changes and mapping latency using synthetic data.
+Run `./dev.ps1 verify -Area Engine -Profile Release -Suite Memory` for the CPU memory acceptance suite, including mapping generations, deferred publication, accounting and budget transfer. The Windows product CI runs this suite against the paired lab revision. The [Graphics suite](VERIFICATION.md) covers native graphics integration, and the lab memory kit provides a separate mapping-latency comparison using synthetic data.
