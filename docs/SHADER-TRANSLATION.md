@@ -28,12 +28,14 @@ Descriptor words are never read. A load from a resource or sampler table yields 
 
 | Binding | Content |
 | --- | --- |
-| Constant buffer `b0`, space 1000 | User data, up to 64 words. `user_data` is the number of words read. |
+| Constants at `b0`, space 1000 | User data, up to 64 words. `user_data` is the number of words read. |
 | `b`, `t` or `u` register, space 1001 | One root view per entry in `views`. |
 | Sampler register, space 1002 | One static sampler per entry in `samplers`, in order. `words` holds the guest descriptor and `comparison` selects a comparison sampler. |
 | `resource_heap`, `sampler_heap` | The root signature must allow direct indexing of that heap. |
 
 `wave_size` is set when results depend on the lane layout: a mask read as a number, a lane index or an operation across lanes. Those shaders need a host wave of the guest size. All others run on any wave size.
+
+The layout matches the [shader interface](PIPELINE.md#shader-interface) of the pipeline module, which builds the root signature from these fields.
 
 ## Behavior
 
