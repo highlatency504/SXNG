@@ -76,7 +76,7 @@ def signature(test, kind, stride):
 
 
 def execute(test, commands, signature, maximum, source, offset, count=None, count_offset=0):
-    method(commands, 59, None, PTR, U32, PTR, U64, PTR, U64)(
+    method(commands, 61, None, PTR, U32, PTR, U64, PTR, U64)(
         commands, signature, maximum, source, offset, count, count_offset,
     )
 
