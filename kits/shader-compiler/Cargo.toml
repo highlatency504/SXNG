@@ -1,0 +1,17 @@
+[package]
+name = "sxng-shader-compiler-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "=1.0.105"
+sxng-shader-compiler = "=0.1.0"
+windows = { version = "=0.62.2", features = [
+    "Win32_Graphics_Direct3D_Dxc",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
