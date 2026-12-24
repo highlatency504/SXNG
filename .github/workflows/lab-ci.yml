@@ -50,6 +50,9 @@ jobs:
       - name: Verify synthetic guest
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Suite Guest
+      - name: Verify end-to-end guest sessions
+        if: ${{ hashFiles('sxng/Engine/src/guest/modules.rs') != '' }}
+        run: python -B sxng-lab/kits/end-to-end/check.py sxng/Engine/target/x86_64-pc-windows-msvc/debug/sxng-runner.exe
       - name: Verify sessions and cache
         if: ${{ hashFiles('sxng/Engine/src/session.rs') != '' }}
         working-directory: sxng
