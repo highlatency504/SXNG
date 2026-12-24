@@ -118,7 +118,7 @@ impl GuestImage {
 pub(crate) unsafe fn run(
     image: GuestImage,
     state_dir: &Path,
-    time_limit: Duration,
+    time_limit: Option<Duration>,
     trace: impl Fn(&'static str),
 ) -> Result<RunReport, RunError> {
     let files = Files::new(state_dir).map_err(RunError::State)?;
@@ -193,7 +193,7 @@ fn run_executable(
     image: &Path,
     modules: &Path,
     files: Files,
-    time_limit: Duration,
+    time_limit: Option<Duration>,
     trace: impl Fn(&'static str),
 ) -> Result<RunReport, RunError> {
     let (guest_process_id, guest_exit_code, outcome) =

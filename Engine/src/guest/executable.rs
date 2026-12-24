@@ -24,7 +24,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         },
-        Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
+        Threading::{CREATE_NO_WINDOW, INFINITE, WaitForSingleObject},
     },
 };
 
@@ -51,13 +51,13 @@ pub(super) fn run(
     image: &Path,
     modules: &Path,
     files: Files,
-    time_limit: Duration,
+    time_limit: Option<Duration>,
     trace: impl Fn(&'static str),
 ) -> Result<(u32, u32, Outcome), RunError> {
     trace("process");
     let mut child =
         GuestProcess::start(image, modules).map_err(|error| RunError::Load(error.to_string()))?;
-    let deadline = Instant::now() + time_limit;
+    let deadline = time_limit.map(|limit| Instant::now() + limit);
     let process_id = child.process.id();
     let input = child
         .process
@@ -79,7 +79,10 @@ pub(super) fn run(
         .map_err(RunError::Child)?;
 
     trace("protocol");
-    let result = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let result = match deadline {
+        Some(deadline) => receiver.recv_timeout(remaining(deadline)),
+        None => receiver.recv().map_err(RecvTimeoutError::from),
+    };
     let result = match result {
         Ok(result) => result,
         Err(RecvTimeoutError::Disconnected) => {
@@ -98,6 +101,10 @@ pub(super) fn run(
     trace("wait");
     let exit_code = child.wait_until(deadline)?;
     Ok((process_id, exit_code, outcome))
+}
+
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 struct GuestProcess {
@@ -135,8 +142,9 @@ impl GuestProcess {
         Ok(guest)
     }
 
-    fn disconnected(&mut self, error: io::Error, deadline: Instant) -> RunError {
-        match self.wait_until(deadline.min(Instant::now() + EXIT_GRACE)) {
+    fn disconnected(&mut self, error: io::Error, deadline: Option<Instant>) -> RunError {
+        let grace = Instant::now() + EXIT_GRACE;
+        match self.wait_until(Some(deadline.map_or(grace, |deadline| deadline.min(grace)))) {
             Ok(status) if LOADER_FAILURES.contains(&(status as NTSTATUS)) => {
                 RunError::Loader(status)
             }
@@ -147,9 +155,10 @@ impl GuestProcess {
         }
     }
 
-    fn wait_until(&mut self, deadline: Instant) -> Result<u32, RunError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout_ms = u32::try_from(remaining.as_millis()).unwrap_or_default();
+    fn wait_until(&mut self, deadline: Option<Instant>) -> Result<u32, RunError> {
+        let timeout_ms = deadline.map_or(INFINITE, |deadline| {
+            u32::try_from(remaining(deadline).as_millis()).unwrap_or_default()
+        });
         match unsafe { WaitForSingleObject(self.process.as_raw_handle(), timeout_ms) } {
             WAIT_OBJECT_0 => {
                 let status = self.process.wait().map_err(RunError::Child)?;

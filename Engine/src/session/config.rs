@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 
 use super::document;
 
+const NO_TIMEOUT_MS: u64 = 0;
 const TIMEOUT_MS: RangeInclusive<u64> = 1_000..=600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -76,7 +77,7 @@ enum Rejection {
 pub struct EffectiveConfig {
     pub cache_mode: Resolved<CacheMode>,
     #[serde(rename = "sessionTimeoutMs", serialize_with = "serialize_milliseconds")]
-    pub session_timeout: Resolved<Duration>,
+    pub session_timeout: Resolved<Option<Duration>>,
     pub ignored: Vec<String>,
 }
 
@@ -105,7 +106,7 @@ impl Default for EffectiveConfig {
     fn default() -> Self {
         Self {
             cache_mode: Resolved::default(CacheMode::ReadWrite),
-            session_timeout: Resolved::default(Duration::from_millis(8_000)),
+            session_timeout: Resolved::default(Some(Duration::from_millis(8_000))),
             ignored: Vec::new(),
         }
     }
@@ -175,13 +176,14 @@ fn cache_mode(value: &Value) -> Result<CacheMode, String> {
     }
 }
 
-fn timeout(value: &Value) -> Result<Duration, String> {
+fn timeout(value: &Value) -> Result<Option<Duration>, String> {
     match value.as_u64() {
+        Some(NO_TIMEOUT_MS) => Ok(None),
         Some(milliseconds) if TIMEOUT_MS.contains(&milliseconds) => {
-            Ok(Duration::from_millis(milliseconds))
+            Ok(Some(Duration::from_millis(milliseconds)))
         }
         _ => Err(format!(
-            "expected an integer from {} to {}",
+            "expected {NO_TIMEOUT_MS} or an integer from {} to {}",
             TIMEOUT_MS.start(),
             TIMEOUT_MS.end()
         )),
@@ -189,11 +191,13 @@ fn timeout(value: &Value) -> Result<Duration, String> {
 }
 
 fn serialize_milliseconds<S: Serializer>(
-    timeout: &Resolved<Duration>,
+    timeout: &Resolved<Option<Duration>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     Resolved {
-        value: timeout.value.as_millis() as u64,
+        value: timeout
+            .value
+            .map_or(NO_TIMEOUT_MS, |limit| limit.as_millis() as u64),
         origin: timeout.origin,
         fallback: timeout.fallback.clone(),
     }
