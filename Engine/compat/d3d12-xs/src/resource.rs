@@ -66,6 +66,10 @@ pub(super) unsafe fn generation(object: *const c_void, parent: *mut Device) -> O
     unsafe { acquire(object, parent) }.map(|resource| resource.generation)
 }
 
+pub(super) fn graphics_range(address: usize, bytes: usize) -> bool {
+    unsafe { SxngValidateGraphicsRange(address, bytes, 0) == S_OK }
+}
+
 pub(super) unsafe fn transition_target<'a>(
     object: *const c_void,
     parent: *mut Device,
