@@ -54,6 +54,7 @@ const COMPUTE_CACHE_SYNC_FLAGS: u32 = 0x0000_c380;
 const COMPUTE_CACHE_SYNC_CONTROL: u32 = 0x0002_0000;
 const GLOBAL_PIPELINE_RANGE_SIZE: u64 = 0x0000_ffff_ffff_ff00;
 const DEPTH_CLEAR: u32 = 1;
+const STENCIL_CLEAR: u32 = 2;
 
 #[repr(C)]
 pub(super) struct ListDescX {
@@ -733,7 +734,7 @@ unsafe fn record_texture_copy(
             host,
             index,
             texture::extent(desc, index)?,
-            desc.Format,
+            texture::copy_format(device, desc, index)?,
             depth,
         )
     } else {
@@ -747,7 +748,7 @@ unsafe fn record_texture_copy(
         let (_, desc) = unsafe { resource::copy_texture(source.object, parent) }?;
         (
             texture::extent(desc, index)?,
-            desc.Format,
+            texture::copy_format(device, desc, index)?,
             texture::is_depth(desc),
         )
     } else {
@@ -992,13 +993,16 @@ unsafe extern "system" fn clear_depth(
     count: u32,
     rects: *const RECT,
 ) {
-    let recorded = (flags == DEPTH_CLEAR && (0.0..=1.0).contains(&depth))
+    let valid = (1..=DEPTH_CLEAR | STENCIL_CLEAR).contains(&flags)
+        && (flags & DEPTH_CLEAR == 0 || (0.0..=1.0).contains(&depth));
+    let recorded = valid
         .then(|| {
             unsafe { &*this }.record_clear(handle, true, count, rects, |list, target, rects| {
-                if target.read_only & DEPTH_CLEAR != 0 {
+                if target.read_only & flags != 0 || (flags & STENCIL_CLEAR != 0 && !target.stencil)
+                {
                     return false;
                 }
-                let flags = D3D12_CLEAR_FLAGS(DEPTH_CLEAR as i32);
+                let flags = D3D12_CLEAR_FLAGS(flags as i32);
                 unsafe { list.ClearDepthStencilView(target.handle, flags, depth, stencil, rects) };
                 true
             })

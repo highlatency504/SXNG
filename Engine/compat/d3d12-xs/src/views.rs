@@ -28,6 +28,7 @@ const RENDER_TEXTURE2D_ARRAY: u32 = 5;
 const DEPTH_TEXTURE2D: u32 = 3;
 const DEPTH_TEXTURE2D_ARRAY: u32 = 4;
 const READ_ONLY_DEPTH: u32 = 1;
+const READ_ONLY_STENCIL: u32 = 2;
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 enum Shape {
@@ -445,6 +446,12 @@ fn write_texture(
     let mips = desc.map_or(1, |desc| u32::from(desc.MipLevels));
     match (kind, shape) {
         (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, Shape::Shader(words)) => {
+            if desc.is_some_and(|desc| {
+                desc.Flags
+                    .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+            }) {
+                return None;
+            }
             let view = match words {
                 Some(words) => {
                     let mut view = unsafe {
@@ -558,6 +565,7 @@ pub(super) struct HostTarget {
     pub resource: ID3D12Resource,
     pub extent: [u32; 2],
     pub read_only: u32,
+    pub stencil: bool,
 }
 
 struct TargetPlan {
@@ -638,7 +646,8 @@ fn plan_target(
             if !slices_valid
                 || slice[0] >= u32::from(desc.MipLevels)
                 || plane != 0
-                || flags & !READ_ONLY_DEPTH != 0
+                || flags & !(READ_ONLY_DEPTH | READ_ONLY_STENCIL) != 0
+                || (flags & READ_ONLY_STENCIL != 0 && !texture::has_stencil(format))
             {
                 return None;
             }
@@ -771,5 +780,6 @@ pub(super) fn host_target(device: &Device, handle: usize, depth: bool) -> Option
         resource,
         extent,
         read_only: plan.read_only,
+        stencil: depth && texture::has_stencil(source.desc.Format),
     })
 }

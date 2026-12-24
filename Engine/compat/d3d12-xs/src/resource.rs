@@ -4,11 +4,12 @@ use windows::{
     Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_CLEAR_VALUE,
         D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC,
-        D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
-        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Resource,
+        D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ID3D12Resource,
     },
     core::PCWSTR,
 };
@@ -19,7 +20,9 @@ use windows_sys::{
 
 use super::{
     device::{Device, DeviceRef},
-    object::{Header, RESOURCE, Vtable, pageable_interface, unsupported_slot, unsupported_slots},
+    object::{
+        DEVICE, Header, RESOURCE, Vtable, pageable_interface, unsupported_slot, unsupported_slots,
+    },
     texture,
 };
 
@@ -131,6 +134,46 @@ static VTABLE: Vtable<32> = {
     slots[14] = get_heap_properties as *const ();
     Vtable(slots)
 };
+
+pub(super) unsafe extern "system" fn copyable_footprints(
+    this: *const Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: *mut u32,
+    row_sizes: *mut u64,
+    total: *mut u64,
+) {
+    if !(desc.is_aligned()
+        && layouts.is_aligned()
+        && rows.is_aligned()
+        && row_sizes.is_aligned()
+        && total.is_aligned())
+    {
+        unsupported_slot::<DEVICE, 38>();
+    }
+    match unsafe { desc.as_ref() } {
+        Some(desc) => unsafe {
+            (*this).host.GetCopyableFootprints(
+                desc,
+                first,
+                count,
+                base,
+                (!layouts.is_null()).then_some(layouts),
+                (!rows.is_null()).then_some(rows),
+                (!row_sizes.is_null()).then_some(row_sizes),
+                (!total.is_null()).then_some(total),
+            )
+        },
+        None => {
+            if let Some(total) = unsafe { total.as_mut() } {
+                *total = u64::MAX;
+            }
+        }
+    }
+}
 
 unsafe fn validate_request(iid: *const GUID, out: *mut *mut c_void) -> i32 {
     if out.is_null() || !out.is_aligned() {

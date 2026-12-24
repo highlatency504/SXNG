@@ -50,7 +50,8 @@ pub(super) fn validate(
         || desc.SampleDesc.Count != 1
         || desc.SampleDesc.Quality != 0
         || !INITIAL_STATES.contains(&state)
-        || plane_count(device, desc.Format) != Some(1)
+        || plane_count(device, desc.Format) != Some(planes(desc))
+        || (planes(desc) == 2 && !is_depth(desc))
     {
         return Err(E_NOTIMPL);
     }
@@ -73,7 +74,7 @@ fn valid_clear(desc: &D3D12_RESOURCE_DESC, clear: &D3D12_CLEAR_VALUE) -> bool {
     }
     if is_depth(desc) {
         let depth = unsafe { clear.Anonymous.DepthStencil }.Depth;
-        DEPTH_ONLY.contains(&clear.Format.0) && (0.0..=1.0).contains(&depth)
+        depth_view(clear.Format) && (0.0..=1.0).contains(&depth)
     } else {
         desc.Flags.0 & RENDER_TARGET != 0
             && unsafe { clear.Anonymous.Color }
@@ -118,10 +119,12 @@ pub(super) fn supports(
         && support.Support1.0 & required.0 == required.0
 }
 
-const TYPELESS: [i32; 18] = [
-    1, 9, 15, 23, 27, 33, 39, 48, 53, 60, 70, 73, 76, 79, 82, 90, 94, 97,
+const TYPELESS: [i32; 20] = [
+    1, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 70, 73, 76, 79, 82, 90, 94, 97,
 ];
 const DEPTH_ONLY: [i32; 2] = [40, 55];
+const DEPTH_WITH_STENCIL: [i32; 2] = [20, 45];
+const STENCIL_GROUPS: [i32; 2] = [19, 44];
 const BLOCK_COMPRESSED: [i32; 7] = [70, 73, 76, 79, 82, 94, 97];
 
 fn group(format: DXGI_FORMAT) -> i32 {
@@ -129,10 +132,12 @@ fn group(format: DXGI_FORMAT) -> i32 {
         2..=4 => 1,
         10..=14 => 9,
         16..=18 => 15,
+        20..=22 => 19,
         24..=25 => 23,
         28..=32 => 27,
         34..=38 => 33,
         40..=43 => 39,
+        45..=47 => 44,
         49..=52 => 48,
         54..=59 => 53,
         61..=64 => 60,
@@ -150,8 +155,7 @@ fn group(format: DXGI_FORMAT) -> i32 {
 
 pub(super) fn view_format(resource: DXGI_FORMAT, view: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     if TYPELESS.contains(&resource.0) {
-        (view != resource && group(view) == resource.0 && !DEPTH_ONLY.contains(&view.0))
-            .then_some(view)
+        (view != resource && group(view) == resource.0 && !depth_view(view)).then_some(view)
     } else {
         (view.0 == 0 || view == resource).then_some(resource)
     }
@@ -159,10 +163,47 @@ pub(super) fn view_format(resource: DXGI_FORMAT, view: DXGI_FORMAT) -> Option<DX
 
 pub(super) fn depth_format(resource: DXGI_FORMAT, view: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     if TYPELESS.contains(&resource.0) {
-        (DEPTH_ONLY.contains(&view.0) && group(view) == resource.0).then_some(view)
+        (depth_view(view) && group(view) == resource.0).then_some(view)
     } else {
-        (DEPTH_ONLY.contains(&resource.0) && (view.0 == 0 || view == resource)).then_some(resource)
+        (depth_view(resource) && (view.0 == 0 || view == resource)).then_some(resource)
     }
+}
+
+fn depth_view(format: DXGI_FORMAT) -> bool {
+    DEPTH_ONLY.contains(&format.0) || DEPTH_WITH_STENCIL.contains(&format.0)
+}
+
+pub(super) fn has_stencil(format: DXGI_FORMAT) -> bool {
+    STENCIL_GROUPS.contains(&group(format))
+}
+
+pub(super) fn planes(desc: &D3D12_RESOURCE_DESC) -> u8 {
+    if has_stencil(desc.Format) { 2 } else { 1 }
+}
+
+pub(super) fn copy_format(
+    device: &Device,
+    desc: &D3D12_RESOURCE_DESC,
+    subresource: u32,
+) -> Option<DXGI_FORMAT> {
+    if planes(desc) == 1 {
+        return Some(desc.Format);
+    }
+    let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0;
+    unsafe {
+        device.host.GetCopyableFootprints(
+            desc,
+            subresource,
+            1,
+            0,
+            Some(&mut layout),
+            None,
+            None,
+            Some(&mut total),
+        )
+    };
+    (total != u64::MAX).then_some(layout.Footprint.Format)
 }
 
 pub(super) fn copy_compatible(first: DXGI_FORMAT, second: DXGI_FORMAT) -> bool {
@@ -178,7 +219,7 @@ pub(super) fn block_size(format: DXGI_FORMAT) -> u32 {
 }
 
 pub(super) fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> u32 {
-    u32::from(desc.MipLevels) * u32::from(desc.DepthOrArraySize)
+    u32::from(desc.MipLevels) * u32::from(desc.DepthOrArraySize) * u32::from(planes(desc))
 }
 
 pub(super) fn extent(desc: &D3D12_RESOURCE_DESC, subresource: u32) -> Option<[u32; 2]> {

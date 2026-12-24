@@ -149,6 +149,7 @@ static VTABLE: Vtable<160> = {
     slots[26] = custom_heap_properties as *const ();
     slots[27] = resource::create_committed as *const ();
     slots[36] = fence::create as *const ();
+    slots[38] = resource::copyable_footprints as *const ();
     slots[37] = removed_reason as *const ();
     slots[43] = adapter_luid as *const ();
     slots[48] = queue::create_x as *const ();
