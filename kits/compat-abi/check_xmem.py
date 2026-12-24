@@ -515,6 +515,25 @@ class XmemCheck(unittest.TestCase):
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_private_value_capture_rejects_a_released_allocation(self):
+        allocate = bind("XMemVirtualAlloc", ctypes.c_void_p, ctypes.c_void_p, SIZE_T,
+                        wintypes.DWORD, ctypes.c_uint64, wintypes.DWORD)
+        capture = bind("SxngCaptureGraphicsValue", ctypes.c_int32, SIZE_T, SIZE_T,
+                       ctypes.POINTER(ctypes.c_uint64))
+        publish = bind("SxngPublishGraphicsValue", ctypes.c_int32, ctypes.c_uint64,
+                       ctypes.c_uint64)
+        address = allocate(None, PAGE_BYTES, MEM_RESERVE_COMMIT, 3, PAGE_READWRITE)
+        self.assertTrue(address)
+        token = ctypes.c_uint64()
+        try:
+            self.assertEqual(capture(address + 4, 4, ctypes.byref(token)), 0)
+            self.assertEqual(publish(token, 0x11223344), 0)
+            self.assertEqual(ctypes.string_at(address, 12), b"\0\0\0\0\x44\x33\x22\x11\0\0\0\0")
+            self.assertEqual(capture(address + 4, 4, ctypes.byref(token)), 0)
+        finally:
+            self.assertTrue(WIN32.VirtualFree(address, 0, MEM_RELEASE))
+        self.assertEqual(publish(token, 0), INVALID_ARGUMENT)
+
     def test_graphics_writeback_preserves_disjoint_bytes(self):
         capture, publish, cancel = writeback_functions()
         base = reserve_graphics(3)

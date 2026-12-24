@@ -830,6 +830,88 @@ class DescriptorCompute(unittest.TestCase):
         for row in range(4):
             self.assertEqual(actual[row * 256:row * 256 + 32], bytes((64, 128, 255, 255)) * 8)
 
+    def test_addressed_msaa_color_resolves_and_depth_is_readable(self):
+        import check_xmem as memory
+
+        device = self.device
+        memory.XMEM = self.modules[0]
+        base = memory.reserve_graphics(2)
+        frames = memory.physical_frames(2)
+        self.addCleanup(memory.release_placeholder, base, 2)
+        self.addCleanup(memory.release_frames, frames)
+        self.addCleanup(memory.map_frames, base, 2)
+        self.assertEqual(memory.map_frames(base, 2, frames), base)
+
+        def surface(fmt, flags, address=base):
+            desc = AddressBufferDesc(TEXTURE2D, 0, 4, 2, 1, 1, fmt, 4, 0, 0, flags)
+            return self.create_object(133, RESOURCE, (ADDRESS, PTR, c.c_int32, PTR),
+                                      address, c.byref(desc), 6, None)
+
+        color, depth = surface(R8G8B8A8_UNORM, 1), surface(19, 2)
+        self.assertNotEqual(color.value, depth.value)
+        for resource, fmt in ((color, R8G8B8A8_UNORM), (depth, 19)):
+            self.assertEqual(method(resource, 11, U64)(resource), base)
+            reported = BufferDesc()
+            method(resource, 10, None, PTR)(resource, c.byref(reported))
+            self.assertEqual((reported.format, reported.samples), (fmt, 4))
+
+        color_heap, depth_heap = self.heap(1, False, 2), self.heap(1, False, 3)
+        color_slot, depth_slot = [method(heap, 9, ADDRESS)(heap) for heap in (color_heap, depth_heap)]
+        method(device, 20, None, PTR, PTR, ADDRESS)(device, color, None, color_slot)
+        depth_view = (U32 * 3)(20, 5, 0)
+        method(device, 21, None, PTR, PTR, ADDRESS)(device, depth, depth_view, depth_slot)
+        views = self.heap(2, True)
+        start = method(views, 9, ADDRESS)(views)
+        depth_srv = (U32 * 3)(21, 6, DEFAULT_COMPONENT_MAPPING)
+        method(device, 18, None, PTR, PTR, ADDRESS)(device, depth, depth_srv, start)
+        sampled = self.texture(4, 1, 1, R32_UINT, 8, flags=4)
+        output = (U32 * 4)(R32_UINT, TEXTURE2D_VIEW, 0, 0)
+        method(device, 19, None, PTR, PTR, PTR, ADDRESS)(device, sampled, None, output, start + STRIDE)
+        root = self.root_signature((((0, 1, 0), (1, 1, 0)),))
+        shader = compile_shader(b"""
+            Texture2DMS<float, 4> source : register(t0);
+            RWTexture2D<uint> target : register(u0);
+            [numthreads(4,1,1)] void main(uint3 id : SV_DispatchThreadID) {
+                target[id.xy] = asuint(source.Load(int2(0, 0), id.x));
+            }
+        """)
+        compute = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, PIPELINE, (PTR,), c.byref(compute))
+        resolved = self.texture(4, 2, 1, R8G8B8A8_UNORM, 0x1000)
+        readback = self.buffer(768, 3, 0x400)
+
+        self.recorder()
+        commands = self.commands
+        self.transition(color, 0xC0, RENDER_TARGET)
+        self.transition(depth, 0xC0, DEPTH_WRITE)
+        values = (c.c_float * 4)(64 / 255, 128 / 255, 191 / 255, 1.0)
+        method(commands, 52, None, ADDRESS, PTR, U32, PTR)(commands, color_slot, values, 0, None)
+        method(commands, 51, None, ADDRESS, U32, c.c_float, c.c_uint8, U32, PTR)(
+            commands, depth_slot, 3, 0.375, 0x5D, 0, None)
+        self.transition(color, RENDER_TARGET, 0x2000)
+        resolve = method(commands, 19, None, PTR, U32, PTR, U32, U32)
+        self.assert_diagnostic(resolve, commands, resolved, 1, color, 0, R8G8B8A8_UNORM)
+        resolve(commands, resolved, 0, color, 0, R8G8B8A8_UNORM)
+        self.transition(resolved, 0x1000, COPY_SOURCE)
+        self.copy_texture(placed(readback, 0, 4, 2), subresource(resolved, 0))
+
+        self.transition(depth, DEPTH_WRITE, 0x40)
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(views))
+        method(commands, 35, None, U32, ADDRESS)(commands, 0, method(views, 10, ADDRESS)(views))
+        method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
+        self.transition(sampled, 8, COPY_SOURCE)
+        self.copy_texture(placed(readback, 512, 4, 1, R32_UINT), subresource(sampled, 0))
+        self.submit(1)
+        self.drop(color)
+        self.drop(depth)
+        self.finish(1)
+        actual = self.read(readback, 768)
+        for row in (0, 256):
+            self.assertEqual(actual[row:row + 16], bytes((64, 128, 191, 255)) * 4)
+        self.assertEqual(struct.unpack_from("<4f", actual, 512), (0.375,) * 4)
+
     def test_render_and_depth_views_clear_the_selected_texture_regions(self):
         device = self.device
         self.recorder()
