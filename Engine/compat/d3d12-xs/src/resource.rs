@@ -569,7 +569,7 @@ pub(super) unsafe extern "system" fn create_at_address(
     }
 }
 
-fn base_descriptor(desc: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+pub(super) fn base_descriptor(desc: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: desc.Dimension,
         Alignment: desc.Alignment,
