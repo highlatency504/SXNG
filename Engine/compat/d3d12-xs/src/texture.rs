@@ -73,31 +73,55 @@ pub(super) fn supports(
         && support.Support1.0 & required.0 == required.0
 }
 
+const TYPELESS: [i32; 18] = [
+    1, 9, 15, 23, 27, 33, 39, 48, 53, 60, 70, 73, 76, 79, 82, 90, 94, 97,
+];
+const DEPTH_ONLY: [i32; 2] = [40, 55];
+const BLOCK_COMPRESSED: [i32; 7] = [70, 73, 76, 79, 82, 94, 97];
+
+fn group(format: DXGI_FORMAT) -> i32 {
+    match format.0 {
+        2..=4 => 1,
+        10..=14 => 9,
+        16..=18 => 15,
+        24..=25 => 23,
+        28..=32 => 27,
+        34..=38 => 33,
+        40..=43 => 39,
+        49..=52 => 48,
+        54..=59 => 53,
+        61..=64 => 60,
+        71..=72 => 70,
+        74..=75 => 73,
+        77..=78 => 76,
+        80..=81 => 79,
+        83..=84 => 82,
+        87 | 91 => 90,
+        95..=96 => 94,
+        98..=99 => 97,
+        other => other,
+    }
+}
+
 pub(super) fn view_format(resource: DXGI_FORMAT, view: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
-    let family = match resource.0 {
-        1 => 2..=4,
-        9 => 10..=14,
-        15 => 16..=18,
-        23 => 24..=25,
-        27 => 28..=32,
-        33 => 34..=38,
-        39 => 41..=43,
-        48 => 49..=52,
-        53 => 54..=59,
-        60 => 61..=64,
-        70 => 71..=72,
-        73 => 74..=75,
-        76 => 77..=78,
-        79 => 80..=81,
-        82 => 83..=84,
-        94 => 95..=96,
-        97 => 98..=99,
-        90 if matches!(view.0, 87 | 91) => return Some(view),
-        90 => return None,
-        same if view.0 == 0 || view.0 == same => return Some(resource),
-        _ => return None,
-    };
-    family.contains(&view.0).then_some(view)
+    if TYPELESS.contains(&resource.0) {
+        (view != resource && group(view) == resource.0 && !DEPTH_ONLY.contains(&view.0))
+            .then_some(view)
+    } else {
+        (view.0 == 0 || view == resource).then_some(resource)
+    }
+}
+
+pub(super) fn copy_compatible(first: DXGI_FORMAT, second: DXGI_FORMAT) -> bool {
+    group(first) == group(second)
+}
+
+pub(super) fn block_size(format: DXGI_FORMAT) -> u32 {
+    if BLOCK_COMPRESSED.contains(&group(format)) {
+        4
+    } else {
+        1
+    }
 }
 
 pub(super) fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> u32 {
@@ -109,9 +133,10 @@ pub(super) fn extent(desc: &D3D12_RESOURCE_DESC, subresource: u32) -> Option<[u3
         return None;
     }
     let mip = subresource % u32::from(desc.MipLevels);
+    let block = block_size(desc.Format);
     Some([
-        (desc.Width as u32 >> mip).max(1),
-        (desc.Height >> mip).max(1),
+        (desc.Width as u32 >> mip).max(1).next_multiple_of(block),
+        (desc.Height >> mip).max(1).next_multiple_of(block),
     ])
 }
 
@@ -124,6 +149,10 @@ pub(super) fn footprint_bytes(
         || footprint.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || footprint.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || footprint.Depth != 1
+        || !footprint.Width.is_multiple_of(block_size(footprint.Format))
+        || !footprint
+            .Height
+            .is_multiple_of(block_size(footprint.Format))
         || !footprint
             .RowPitch
             .is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)

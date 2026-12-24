@@ -28,6 +28,20 @@ Descriptor heap creation validates the base 16-byte descriptor and any supported
 
 Slots 17, 18 and 19 register CBV, SRV and UAV buffer views. A view is associated with its buffer generation so a stale descriptor fails validation. Guest records are 32 bytes and external records require 8-byte alignment and valid memory. Slots 16 and 11 create root signatures and compute pipelines. The supported compute path accepts host DXBC, contiguous CBV/SRV/UAV tables with ALL visibility and explicit buffers. Active tables are materialized as compact native heaps; the allocator retains resources and bindings until reset.
 
+## Textures, copies and samplers
+
+`CreateCommittedResource` (slot 27) creates 2D textures and texture arrays in the DEFAULT heap as opaque host resources. The guest supplies no address, so Windows keeps subresource placement and state. Supported requests use one sample, `UNKNOWN` layout, a single-plane format, resource flags `NONE` or `ALLOW_UNORDERED_ACCESS`, no heap flags and no optimized clear value. A zero `MipLevels` publishes the full chain created by the host. `Map` rejects textures. Textures at XMem addresses depend on the XG layouts and return E_NOTIMPL.
+
+`CopyTextureRegion` (command list slot 16) accepts two 48-byte copy locations and records buffer to texture, texture to texture and texture to buffer copies. Before recording it validates ownership, the subresource index, 512-byte placement and 256-byte pitch alignment, footprint size, region bounds and format compatibility: both ends belong to the same DXGI typeless family. Block-compressed formats use 4x4 blocks. Origins, regions and footprint dimensions are block multiples, and a mip smaller than one block counts as a whole block. An XMem source is staged through an upload buffer refreshed when the list is submitted. `CopyBufferRegion` also accepts DEFAULT destinations. Transitions (slot 26) accept DEFAULT buffers and textures with all subresources or a valid subresource index.
+
+The allocator retains native resources referenced by copies, transitions and tables until a successful Reset. The guest may release its reference after recording, and must still complete the fence before resetting the allocator.
+
+SRV and UAV records with the `TEXTURE2D` dimension are materialized when a dispatch is prepared. Validation covers the mip range, plane slice, component mapping, the view format within the resource typeless family and adapter support for shader loads or typed UAV access.
+
+`CreateSampler` (device slot 22) validates the 52-byte `D3D12_SAMPLER_DESC`: filter, address modes, anisotropy, comparison function and non-NaN values. The device deduplicates each descriptor for its lifetime and writes a 16-byte record into a registered sampler heap. Root signatures accept sampler tables separately from CBV, SRV and UAV tables. `SetDescriptorHeaps` binds at most one view heap and one sampler heap. Each dispatch compacts its active samplers into a native heap of at most 2,048 entries.
+
+Copy locations and regions must be readable and aligned during the call. The sampler descriptor is read without an alignment requirement. A request outside the supported subset raises diagnostic 0xE0535801 with the corresponding slot.
+
 ## Frame timing
 
 | Slot | Contract |
@@ -39,6 +53,6 @@ Slots 17, 18 and 19 register CBV, SRV and UAV buffer views. A view is associated
 
 ## Validation and limitations
 
-Synthetic cases cover independent device lifetimes, feature queries, heap properties, queue and fence identity, resource ownership, list state, descriptor validation, buffer copies and exact compute readback. Guest pointers must remain live, aligned and accessible during each call and all retained resources must remain valid during in-flight work.
+Synthetic cases cover independent device lifetimes, feature queries, heap properties, queue and fence identity, resource ownership, list state, descriptor validation, buffer copies and exact compute readback. Texture cases compare every subresource of a mipmapped array released while its submission waits and after an allocator restart, DEFAULT buffer contents across submissions, copies across a typeless family, block-compressed mips, uploads from mapped XMem, and point and linear sampling of a selected mip with a typed texture UAV write. Guest pointers must remain live, aligned and accessible during each call and all retained resources must remain valid during in-flight work.
 
-Additional command paths, texture and sampler binding, shader translation, native queue selection guarantees and full presentation require further work. Run the [Graphics suite](VERIFICATION.md) and see the [roadmap](ROADMAP.md).
+Render target and depth views, 1D, 3D, multi-plane and multisample textures, placed resources, additional command paths, shader translation, native queue selection guarantees and full presentation require further work. The cost of building native descriptor heaps for each dispatch has not been measured. Run the [Graphics suite](VERIFICATION.md) and see the [roadmap](ROADMAP.md).

@@ -19,6 +19,7 @@ use windows::{
         D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
         ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12PipelineState, ID3D12Resource,
     },
+    Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     core::{Interface, PCWSTR},
 };
 use windows_sys::{
@@ -634,10 +635,16 @@ impl GuestCopyLocation {
 struct CopyEnd {
     location: D3D12_TEXTURE_COPY_LOCATION,
     extent: [u32; 2],
+    format: DXGI_FORMAT,
 }
 
 impl CopyEnd {
-    fn texture(host: &ID3D12Resource, subresource: u32, extent: [u32; 2]) -> Self {
+    fn texture(
+        host: &ID3D12Resource,
+        subresource: u32,
+        extent: [u32; 2],
+        format: DXGI_FORMAT,
+    ) -> Self {
         Self {
             location: D3D12_TEXTURE_COPY_LOCATION {
                 pResource: ManuallyDrop::new(Some(host.clone())),
@@ -647,6 +654,7 @@ impl CopyEnd {
                 },
             },
             extent,
+            format,
         }
     }
 
@@ -663,6 +671,7 @@ impl CopyEnd {
                 },
             },
             extent: guest.placed_extent(),
+            format: guest.placed.Footprint.Format,
         }
     }
 }
@@ -673,11 +682,14 @@ impl Drop for CopyEnd {
     }
 }
 
-fn copied_extent(source: [u32; 2], region: Option<&D3D12_BOX>) -> Option<[u32; 2]> {
+fn copied_extent(source: [u32; 2], region: Option<&D3D12_BOX>, block: u32) -> Option<[u32; 2]> {
     let Some(region) = region else {
         return Some(source);
     };
-    if region.left >= region.right
+    if [region.left, region.top, region.right, region.bottom]
+        .iter()
+        .any(|edge| !edge.is_multiple_of(block))
+        || region.left >= region.right
         || region.top >= region.bottom
         || (region.front, region.back) != (0, 1)
         || region.right > source[0]
@@ -703,7 +715,7 @@ unsafe fn record_texture_copy(
     let device = unsafe { &*parent };
     let to = if let Some(index) = destination.subresource() {
         let (host, desc) = unsafe { resource::copy_texture(destination.object, parent) }?;
-        CopyEnd::texture(host, index, texture::extent(desc, index)?)
+        CopyEnd::texture(host, index, texture::extent(desc, index)?, desc.Format)
     } else {
         let offset = destination.placed.Offset;
         let bytes = destination.footprint_bytes(device)?;
@@ -711,15 +723,19 @@ unsafe fn record_texture_copy(
             unsafe { resource::copy_destination(destination.object, parent, offset, bytes) }?;
         CopyEnd::buffer(host, offset, destination)
     };
-    let source_extent = if let Some(index) = source.subresource() {
-        texture::extent(
-            unsafe { resource::copy_texture(source.object, parent) }?.1,
-            index,
-        )?
+    let (source_extent, source_format) = if let Some(index) = source.subresource() {
+        let (_, desc) = unsafe { resource::copy_texture(source.object, parent) }?;
+        (texture::extent(desc, index)?, desc.Format)
     } else {
-        source.placed_extent()
+        (source.placed_extent(), source.placed.Footprint.Format)
     };
-    let copied = copied_extent(source_extent, region)?;
+    let block = texture::block_size(to.format);
+    if !texture::copy_compatible(to.format, source_format)
+        || origin.iter().any(|edge| !edge.is_multiple_of(block))
+    {
+        return None;
+    }
+    let copied = copied_extent(source_extent, region, block)?;
     if !fits(origin[0], copied[0], to.extent[0]) || !fits(origin[1], copied[1], to.extent[1]) {
         return None;
     }
@@ -730,7 +746,7 @@ unsafe fn record_texture_copy(
     let from = if let Some(index) = source.subresource() {
         let (host, _) = unsafe { resource::copy_texture(source.object, parent) }?;
         recording.allocator.hold_upload(host).ok()?;
-        CopyEnd::texture(host, index, source_extent)
+        CopyEnd::texture(host, index, source_extent, source_format)
     } else {
         destination.subresource()?;
         let offset = source.placed.Offset;
