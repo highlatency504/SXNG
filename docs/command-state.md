@@ -102,3 +102,7 @@ References:
 - [D3D12 queue synchronization](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization)
 - [D3D12 command list execution and synchronization](https://learn.microsoft.com/en-us/windows/win32/direct3d12/executing-and-synchronizing-command-lists)
 - [D3D12 command allocator reset](https://learn.microsoft.com/en-us/windows/desktop/api/d3d12/nf-d3d12-id3d12commandallocator-reset)
+
+## Indirect operands
+
+An indirect dispatch records potential shader work because its dispatch groups and optional counter are resolved by the GPU. The access plan retains the arguments and counter as indirect reads, along with any shader-visible ranges. Indexed draws add an index read. These reads use their corresponding native enhanced-barrier scopes when the resource is tracked through an XMem shadow. The queue retains the backing resources, refreshes CPU-visible ranges when needed, and preserves a preceding GPU writer's data across a fence dependency.
