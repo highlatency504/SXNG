@@ -6,21 +6,50 @@ use windows_sys::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
 
 use super::device::Device;
 
-const GUEST_STATES: [i32; 6] = [0, 0x8, 0x40, 0x400, 0x800, 0xac3];
+const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+const RENDER_TARGET: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0;
+const DEPTH_STENCIL: i32 = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
+const DENY_SHADER_RESOURCE: i32 = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0;
+const SUPPORTED_FLAGS: [i32; 6] = [
+    0,
+    UNORDERED,
+    RENDER_TARGET,
+    RENDER_TARGET | UNORDERED,
+    DEPTH_STENCIL,
+    DEPTH_STENCIL | DENY_SHADER_RESOURCE,
+];
+const INITIAL_STATES: [i32; 10] = [0, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x400, 0x800, 0xac3];
+
+pub(super) fn state_allowed(flags: D3D12_RESOURCE_FLAGS, state: i32) -> bool {
+    let flags = flags.0;
+    match state {
+        0 | 0x400 | 0x800 => true,
+        0x40 | 0x80 | 0xc0 => flags & DENY_SHADER_RESOURCE == 0,
+        0xac3 => flags & (DENY_SHADER_RESOURCE | DEPTH_STENCIL) == 0,
+        0x8 => flags & UNORDERED != 0,
+        0x4 => flags & RENDER_TARGET != 0,
+        0x10 | 0x20 => flags & DEPTH_STENCIL != 0,
+        _ => false,
+    }
+}
+
+pub(super) fn is_depth(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Flags.0 & DEPTH_STENCIL != 0
+}
 
 pub(super) fn validate(
     device: &Device,
     heap: D3D12_HEAP_TYPE,
     desc: &D3D12_RESOURCE_DESC,
     state: i32,
+    clear: Option<&D3D12_CLEAR_VALUE>,
 ) -> Result<(), i32> {
-    let writable = desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if heap != D3D12_HEAP_TYPE_DEFAULT
-        || !(writable || desc.Flags == D3D12_RESOURCE_FLAG_NONE)
+        || !SUPPORTED_FLAGS.contains(&desc.Flags.0)
         || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
         || desc.SampleDesc.Count != 1
         || desc.SampleDesc.Quality != 0
-        || !GUEST_STATES.contains(&state)
+        || !INITIAL_STATES.contains(&state)
         || plane_count(device, desc.Format) != Some(1)
     {
         return Err(E_NOTIMPL);
@@ -30,11 +59,27 @@ pub(super) fn validate(
         || desc.Height == 0
         || desc.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || desc.DepthOrArraySize == 0
-        || (state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 && !writable)
+        || !state_allowed(desc.Flags, state)
+        || clear.is_some_and(|clear| !valid_clear(desc, clear))
     {
         return Err(E_INVALIDARG);
     }
     Ok(())
+}
+
+fn valid_clear(desc: &D3D12_RESOURCE_DESC, clear: &D3D12_CLEAR_VALUE) -> bool {
+    if TYPELESS.contains(&clear.Format.0) || !copy_compatible(clear.Format, desc.Format) {
+        return false;
+    }
+    if is_depth(desc) {
+        let depth = unsafe { clear.Anonymous.DepthStencil }.Depth;
+        DEPTH_ONLY.contains(&clear.Format.0) && (0.0..=1.0).contains(&depth)
+    } else {
+        desc.Flags.0 & RENDER_TARGET != 0
+            && unsafe { clear.Anonymous.Color }
+                .iter()
+                .all(|value| !value.is_nan())
+    }
 }
 
 fn plane_count(device: &Device, format: DXGI_FORMAT) -> Option<u8> {
@@ -109,6 +154,14 @@ pub(super) fn view_format(resource: DXGI_FORMAT, view: DXGI_FORMAT) -> Option<DX
             .then_some(view)
     } else {
         (view.0 == 0 || view == resource).then_some(resource)
+    }
+}
+
+pub(super) fn depth_format(resource: DXGI_FORMAT, view: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    if TYPELESS.contains(&resource.0) {
+        (DEPTH_ONLY.contains(&view.0) && group(view) == resource.0).then_some(view)
+    } else {
+        (DEPTH_ONLY.contains(&resource.0) && (view.0 == 0 || view == resource)).then_some(resource)
     }
 }
 

@@ -7,6 +7,7 @@ use std::{
 };
 
 use windows::{
+    Win32::Foundation::RECT,
     Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
         D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BOX, D3D12_COMMAND_LIST_TYPE,
@@ -19,6 +20,7 @@ use windows::{
         D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
         ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12PipelineState, ID3D12Resource,
     },
+    Win32::Graphics::Direct3D12::{D3D12_CLEAR_FLAGS, ID3D12DescriptorHeap},
     Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     core::{Interface, PCWSTR},
 };
@@ -37,6 +39,7 @@ use super::{
     },
     resource, texture,
     upload::AddressRead,
+    views,
 };
 
 const COMMAND_LIST_IID: GUID = GUID::from_u128(0x7116d91c_e7e4_47ce_b8c6_ec8168f437e5);
@@ -50,6 +53,7 @@ const DIRECT_CACHE_SYNC_CONTROL: u32 = 0x8002_0000;
 const COMPUTE_CACHE_SYNC_FLAGS: u32 = 0x0000_c380;
 const COMPUTE_CACHE_SYNC_CONTROL: u32 = 0x0002_0000;
 const GLOBAL_PIPELINE_RANGE_SIZE: u64 = 0x0000_ffff_ffff_ff00;
+const DEPTH_CLEAR: u32 = 1;
 
 #[repr(C)]
 pub(super) struct ListDescX {
@@ -82,6 +86,7 @@ struct Recording {
     address_reads: Vec<AddressRead>,
     bindings: Bindings,
     dispatches: Vec<Arc<Dispatch>>,
+    targets: Vec<ID3D12DescriptorHeap>,
     pending_cache_sync: bool,
     closed: bool,
 }
@@ -123,6 +128,8 @@ static VTABLE: Vtable<160> = {
     slots[32] = set_heaps as *const ();
     slots[33] = set_compute_root as *const ();
     slots[35] = set_compute_table as *const ();
+    slots[51] = clear_depth as *const ();
+    slots[52] = clear_render as *const ();
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
@@ -220,6 +227,7 @@ pub(super) unsafe extern "system" fn create_x(
             address_reads: Vec::new(),
             bindings: Bindings::default(),
             dispatches: Vec::new(),
+            targets: Vec::new(),
             pending_cache_sync: false,
             closed: false,
         }),
@@ -309,6 +317,7 @@ unsafe extern "system" fn reset(
     recording.address_reads.clear();
     recording.bindings = Bindings::default();
     recording.dispatches.clear();
+    recording.targets.clear();
     recording.pending_cache_sync = false;
     recording.closed = false;
     S_OK
@@ -476,16 +485,16 @@ fn record_transitions(list: &List, barriers: &[GuestBarrier]) -> Option<()> {
     let mut resources = Vec::new();
     resources.try_reserve_exact(barriers.len()).ok()?;
     for barrier in barriers {
-        if barrier.kind != 0
-            || barrier.flags != 0
-            || ![0, 0x8, 0x400, 0x800, 0x40].contains(&barrier.before)
-            || ![0, 0x8, 0x400, 0x800, 0x40].contains(&barrier.after)
-            || barrier.before == barrier.after
-        {
+        if barrier.kind != 0 || barrier.flags != 0 || barrier.before == barrier.after {
             return None;
         }
         let host = unsafe {
-            resource::transition_target(barrier.object, list.parent.as_ptr(), barrier.subresource)
+            resource::transition_target(
+                barrier.object,
+                list.parent.as_ptr(),
+                barrier.subresource,
+                [barrier.before, barrier.after],
+            )
         }?;
         resources.push(host);
     }
@@ -636,6 +645,7 @@ struct CopyEnd {
     location: D3D12_TEXTURE_COPY_LOCATION,
     extent: [u32; 2],
     format: DXGI_FORMAT,
+    depth: bool,
 }
 
 impl CopyEnd {
@@ -644,6 +654,7 @@ impl CopyEnd {
         subresource: u32,
         extent: [u32; 2],
         format: DXGI_FORMAT,
+        depth: bool,
     ) -> Self {
         Self {
             location: D3D12_TEXTURE_COPY_LOCATION {
@@ -655,6 +666,7 @@ impl CopyEnd {
             },
             extent,
             format,
+            depth,
         }
     }
 
@@ -672,6 +684,7 @@ impl CopyEnd {
             },
             extent: guest.placed_extent(),
             format: guest.placed.Footprint.Format,
+            depth: false,
         }
     }
 }
@@ -715,7 +728,14 @@ unsafe fn record_texture_copy(
     let device = unsafe { &*parent };
     let to = if let Some(index) = destination.subresource() {
         let (host, desc) = unsafe { resource::copy_texture(destination.object, parent) }?;
-        CopyEnd::texture(host, index, texture::extent(desc, index)?, desc.Format)
+        let depth = texture::is_depth(desc);
+        CopyEnd::texture(
+            host,
+            index,
+            texture::extent(desc, index)?,
+            desc.Format,
+            depth,
+        )
     } else {
         let offset = destination.placed.Offset;
         let bytes = destination.footprint_bytes(device)?;
@@ -723,12 +743,23 @@ unsafe fn record_texture_copy(
             unsafe { resource::copy_destination(destination.object, parent, offset, bytes) }?;
         CopyEnd::buffer(host, offset, destination)
     };
-    let (source_extent, source_format) = if let Some(index) = source.subresource() {
+    let (source_extent, source_format, source_depth) = if let Some(index) = source.subresource() {
         let (_, desc) = unsafe { resource::copy_texture(source.object, parent) }?;
-        (texture::extent(desc, index)?, desc.Format)
+        (
+            texture::extent(desc, index)?,
+            desc.Format,
+            texture::is_depth(desc),
+        )
     } else {
-        (source.placed_extent(), source.placed.Footprint.Format)
+        (
+            source.placed_extent(),
+            source.placed.Footprint.Format,
+            false,
+        )
     };
+    if (source_depth || to.depth) && (region.is_some() || origin != [0, 0]) {
+        return None;
+    }
     let block = texture::block_size(to.format);
     if !texture::copy_compatible(to.format, source_format)
         || origin.iter().any(|edge| !edge.is_multiple_of(block))
@@ -746,7 +777,7 @@ unsafe fn record_texture_copy(
     let from = if let Some(index) = source.subresource() {
         let (host, _) = unsafe { resource::copy_texture(source.object, parent) }?;
         recording.allocator.hold_upload(host).ok()?;
-        CopyEnd::texture(host, index, source_extent, source_format)
+        CopyEnd::texture(host, index, source_extent, source_format, source_depth)
     } else {
         destination.subresource()?;
         let offset = source.placed.Offset;
@@ -873,5 +904,107 @@ unsafe extern "system" fn sync_cache(
         .is_ok_and(|mut recording| std::mem::take(&mut recording.pending_cache_sync));
     if !covered {
         unsupported_slot::<COMMAND_LIST, 131>();
+    }
+}
+
+unsafe fn read_rects(count: u32, rects: *const RECT, extent: [u32; 2]) -> Option<Vec<RECT>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if rects.is_null() || !rects.is_aligned() {
+        return None;
+    }
+    let rects = unsafe { std::slice::from_raw_parts(rects, count as usize) };
+    let [width, height] = extent.map(|edge| i32::try_from(edge).unwrap_or(i32::MAX));
+    rects
+        .iter()
+        .all(|rect| {
+            0 <= rect.left
+                && rect.left < rect.right
+                && rect.right <= width
+                && 0 <= rect.top
+                && rect.top < rect.bottom
+                && rect.bottom <= height
+        })
+        .then(|| rects.to_vec())
+}
+
+impl List {
+    fn record_clear(
+        &self,
+        handle: usize,
+        depth: bool,
+        count: u32,
+        rects: *const RECT,
+        clear: impl FnOnce(&ID3D12GraphicsCommandList, &views::HostTarget, Option<&[RECT]>) -> bool,
+    ) -> Option<()> {
+        if self.guest.kind != D3D12_COMMAND_LIST_TYPE_DIRECT {
+            return None;
+        }
+        let target = views::host_target(unsafe { &*self.parent.as_ptr() }, handle, depth)?;
+        let rects = unsafe { read_rects(count, rects, target.extent) }?;
+        let mut recording = self.recording.lock().ok()?;
+        if recording.closed {
+            return None;
+        }
+        recording.targets.try_reserve(1).ok()?;
+        recording.allocator.hold_upload(&target.resource).ok()?;
+        let rects = (!rects.is_empty()).then_some(rects.as_slice());
+        if !clear(&self.host, &target, rects) {
+            return None;
+        }
+        recording.targets.push(target.heap);
+        recording.pending_cache_sync = false;
+        Some(())
+    }
+}
+
+unsafe extern "system" fn clear_render(
+    this: *const List,
+    handle: usize,
+    color: *const [f32; 4],
+    count: u32,
+    rects: *const RECT,
+) {
+    let color = if color.is_aligned() {
+        unsafe { color.as_ref() }
+    } else {
+        None
+    };
+    let color = color.filter(|color| color.iter().all(|value| !value.is_nan()));
+    let recorded = color.and_then(|color| {
+        unsafe { &*this }.record_clear(handle, false, count, rects, |list, target, rects| {
+            unsafe { list.ClearRenderTargetView(target.handle, color, rects) };
+            true
+        })
+    });
+    if recorded.is_none() {
+        unsupported_slot::<COMMAND_LIST, 52>();
+    }
+}
+
+unsafe extern "system" fn clear_depth(
+    this: *const List,
+    handle: usize,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rects: *const RECT,
+) {
+    let recorded = (flags == DEPTH_CLEAR && (0.0..=1.0).contains(&depth))
+        .then(|| {
+            unsafe { &*this }.record_clear(handle, true, count, rects, |list, target, rects| {
+                if target.read_only & DEPTH_CLEAR != 0 {
+                    return false;
+                }
+                let flags = D3D12_CLEAR_FLAGS(DEPTH_CLEAR as i32);
+                unsafe { list.ClearDepthStencilView(target.handle, flags, depth, stencil, rects) };
+                true
+            })
+        })
+        .flatten();
+    if recorded.is_none() {
+        unsupported_slot::<COMMAND_LIST, 51>();
     }
 }

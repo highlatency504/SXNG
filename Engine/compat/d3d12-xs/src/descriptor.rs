@@ -32,6 +32,8 @@ use super::{
 const HEAP_IID: GUID = GUID::from_u128(0x8efb471d_616c_4f49_90f7_127bb763fa51);
 const STRIDES: [usize; 4] = [32, 16, 128, 128];
 pub(super) const SAMPLER: u32 = 1;
+pub(super) const RENDER_TARGETS: u32 = 2;
+pub(super) const DEPTH_STENCILS: u32 = 3;
 const SHADER_VISIBLE: u32 = 1;
 static HEAP_RANGES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
@@ -88,6 +90,23 @@ impl DescriptorHeaps {
         }
         unsafe { ptr::with_exposed_provenance_mut::<[u32; 4]>(start).write(record) };
         Some(())
+    }
+
+    pub(super) fn write_target(&self, start: usize, kind: u32, record: [u32; 8]) -> Option<()> {
+        let heaps = self.entries();
+        if !(Range { start, count: 1 }).valid(&heaps, kind, stride(kind)?) {
+            return None;
+        }
+        unsafe { ptr::with_exposed_provenance_mut::<[u32; 8]>(start).write_unaligned(record) };
+        Some(())
+    }
+
+    pub(super) fn read_target(&self, start: usize, kind: u32) -> Option<[u32; 8]> {
+        let heaps = self.entries();
+        if !(Range { start, count: 1 }).valid(&heaps, kind, stride(kind)?) {
+            return None;
+        }
+        Some(unsafe { ptr::with_exposed_provenance::<[u32; 8]>(start).read_unaligned() })
     }
 
     fn entries(&self) -> MutexGuard<'_, BTreeMap<usize, Backing>> {

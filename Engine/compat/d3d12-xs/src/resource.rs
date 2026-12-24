@@ -2,10 +2,10 @@ use std::{ffi::c_void, ptr};
 
 use windows::{
     Win32::Graphics::Direct3D12::{
-        D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_HEAP_FLAG_NONE,
-        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-        D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_CLEAR_VALUE,
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Resource,
@@ -66,6 +66,7 @@ pub(super) unsafe fn transition_target<'a>(
     object: *const c_void,
     parent: *mut Device,
     subresource: u32,
+    states: [i32; 2],
 ) -> Option<&'a ID3D12Resource> {
     let resource = unsafe { acquire(object, parent) }?;
     let count = if resource.is_buffer() {
@@ -75,6 +76,9 @@ pub(super) unsafe fn transition_target<'a>(
     };
     if resource.heap.Type != D3D12_HEAP_TYPE_DEFAULT
         || !(subresource == u32::MAX || subresource < count)
+        || !states
+            .iter()
+            .all(|state| texture::state_allowed(resource.desc.Flags, *state))
     {
         return None;
     }
@@ -160,15 +164,19 @@ pub(super) unsafe extern "system" fn create_committed(
         return E_INVALIDARG;
     }
     let (heap, desc) = unsafe { (&*heap, &*desc) };
-    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && heap_flags == D3D12_HEAP_FLAG_NONE.0
-        && clear.is_null()
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && heap_flags == D3D12_HEAP_FLAG_NONE.0
     {
+        let clear = clear.cast::<D3D12_CLEAR_VALUE>();
+        if !clear.is_aligned() {
+            return E_INVALIDARG;
+        }
+        let clear = unsafe { clear.as_ref() };
         let device = unsafe { &*parent };
-        if let Err(error) = texture::validate(device, heap.Type, desc, state) {
+        if let Err(error) = texture::validate(device, heap.Type, desc, state, clear) {
             return error;
         }
-        let host = match committed_native(device, heap, desc, D3D12_RESOURCE_STATES(state)) {
+        let state = D3D12_RESOURCE_STATES(state);
+        let host = match committed_native(device, heap, desc, state, clear) {
             Ok(host) => host,
             Err(error) => return error,
         };
@@ -194,7 +202,7 @@ pub(super) unsafe extern "system" fn create_committed(
     if state != required_state.0 || desc.Width == 0 {
         return E_INVALIDARG;
     }
-    let host = match committed_native(unsafe { &*parent }, heap, desc, required_state) {
+    let host = match committed_native(unsafe { &*parent }, heap, desc, required_state, None) {
         Ok(host) => host,
         Err(error) => return error,
     };
@@ -206,6 +214,7 @@ pub(super) fn committed_native(
     heap: &D3D12_HEAP_PROPERTIES,
     desc: &D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
 ) -> Result<ID3D12Resource, i32> {
     let mut native: Option<ID3D12Resource> = None;
     unsafe {
@@ -214,7 +223,7 @@ pub(super) fn committed_native(
             D3D12_HEAP_FLAG_NONE,
             desc,
             state,
-            None,
+            clear.map(std::ptr::from_ref),
             &mut native,
         )
     }

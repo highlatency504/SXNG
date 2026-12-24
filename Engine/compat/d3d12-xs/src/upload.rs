@@ -35,8 +35,13 @@ impl AddressRead {
             ..Default::default()
         };
         let heap = resource::heap_properties(D3D12_HEAP_TYPE_UPLOAD);
-        let resource =
-            resource::committed_native(device, &heap, &desc, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let resource = resource::committed_native(
+            device,
+            &heap,
+            &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+        )?;
         Ok(Self {
             resource,
             address,

@@ -1,4 +1,5 @@
 use super::{
+    descriptor::{DEPTH_STENCILS, RENDER_TARGETS},
     device::Device,
     object::{DEVICE, unsupported_slot},
     resource::{self, Backing},
@@ -13,19 +14,27 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
-use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT};
 
 const TAG: u32 = u32::from_le_bytes(*b"vVIE");
 const CONSTANT: u32 = u32::from_le_bytes(*b"sCBV");
 const BUFFER_VIEW: u32 = 1;
 const TEXTURE2D_VIEW: u32 = 4;
 type Words = [u32; 10];
+type TargetWords = [u32; 6];
 type Record = [u32; 8];
+const RENDER_TEXTURE2D: u32 = 4;
+const RENDER_TEXTURE2D_ARRAY: u32 = 5;
+const DEPTH_TEXTURE2D: u32 = 3;
+const DEPTH_TEXTURE2D_ARRAY: u32 = 4;
+const READ_ONLY_DEPTH: u32 = 1;
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 enum Shape {
     Shader(Option<Words>),
     Unordered(Option<Words>, u32),
+    Target(Option<TargetWords>),
+    Depth(Option<TargetWords>),
 }
 
 #[derive(Default)]
@@ -110,6 +119,10 @@ impl ViewBook {
             &mut book.buffers.get_mut(&id)?.1
         };
         Some([TAG, shapes.index(shape)?, id, 0, 0, 0, 0, 0])
+    }
+
+    fn source(&self, id: u32) -> Option<Source> {
+        Some(self.0.lock().ok()?.buffers.get(&id)?.0.clone())
     }
 
     fn resolve(&self, record: Record) -> Option<(Option<Source>, Shape)> {
@@ -528,4 +541,235 @@ fn write_texture(
 
 fn valid_mapping(mapping: u32) -> bool {
     mapping >> 12 == 1 && (0..4).all(|channel| (mapping >> (channel * 3)) & 7 <= 5)
+}
+
+const _: () = {
+    assert!(size_of::<D3D12_RENDER_TARGET_VIEW_DESC>() == size_of::<TargetWords>());
+    assert!(size_of::<D3D12_DEPTH_STENCIL_VIEW_DESC>() == size_of::<TargetWords>());
+    assert!(D3D12_RTV_DIMENSION_TEXTURE2D.0 as u32 == RENDER_TEXTURE2D);
+    assert!(D3D12_RTV_DIMENSION_TEXTURE2DARRAY.0 as u32 == RENDER_TEXTURE2D_ARRAY);
+    assert!(D3D12_DSV_DIMENSION_TEXTURE2D.0 as u32 == DEPTH_TEXTURE2D);
+    assert!(D3D12_DSV_DIMENSION_TEXTURE2DARRAY.0 as u32 == DEPTH_TEXTURE2D_ARRAY);
+};
+
+pub(super) struct HostTarget {
+    pub heap: ID3D12DescriptorHeap,
+    pub handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub resource: ID3D12Resource,
+    pub extent: [u32; 2],
+    pub read_only: u32,
+}
+
+struct TargetPlan {
+    mip: u32,
+    read_only: u32,
+}
+
+fn normalize_target(words: &mut TargetWords, depth: bool) {
+    let two_dimensional = if depth {
+        DEPTH_TEXTURE2D
+    } else {
+        RENDER_TEXTURE2D
+    };
+    if words[1] == two_dimensional {
+        words[4..].fill(0);
+    }
+}
+
+fn plan_target(
+    device: &Device,
+    source: &Source,
+    words: Option<TargetWords>,
+    depth: bool,
+) -> Option<TargetPlan> {
+    let desc = &source.desc;
+    let required = if depth {
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !desc.Flags.contains(required) {
+        return None;
+    }
+    let (format, mip, read_only) = match words {
+        None => {
+            let format = if depth {
+                texture::depth_format(desc.Format, DXGI_FORMAT(0))
+            } else {
+                texture::view_format(desc.Format, DXGI_FORMAT(0))
+            }?;
+            (format, 0, 0)
+        }
+        Some(words) => {
+            let [format, dimension, ..] = words;
+            let format = DXGI_FORMAT(format as i32);
+            let format = if depth {
+                texture::depth_format(desc.Format, format)
+            } else {
+                texture::view_format(desc.Format, format)
+            }?;
+            let (flags, slice) = if depth {
+                (words[2], &words[3..])
+            } else {
+                (0, &words[2..])
+            };
+            let layers = u32::from(desc.DepthOrArraySize);
+            let array = if depth {
+                DEPTH_TEXTURE2D_ARRAY
+            } else {
+                RENDER_TEXTURE2D_ARRAY
+            };
+            let plane = match (depth, dimension == array) {
+                (false, false) => slice[1],
+                (false, true) => slice[3],
+                (true, _) => 0,
+            };
+            let single = if depth {
+                DEPTH_TEXTURE2D
+            } else {
+                RENDER_TEXTURE2D
+            };
+            let slices_valid = if dimension == array {
+                let (first, count) = (slice[1], slice[2]);
+                count != 0 && first.checked_add(count).is_some_and(|end| end <= layers)
+            } else {
+                dimension == single
+            };
+            if !slices_valid
+                || slice[0] >= u32::from(desc.MipLevels)
+                || plane != 0
+                || flags & !READ_ONLY_DEPTH != 0
+            {
+                return None;
+            }
+            (format, slice[0], flags)
+        }
+    };
+    let support = if depth {
+        D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL
+    } else {
+        D3D12_FORMAT_SUPPORT1_RENDER_TARGET
+    };
+    texture::supports(device, format, support).then_some(TargetPlan { mip, read_only })
+}
+
+unsafe fn create_target(
+    parent: *mut Device,
+    object: *const c_void,
+    desc: *const TargetWords,
+    handle: usize,
+    depth: bool,
+) -> Option<()> {
+    let device = unsafe { &*parent };
+    let id = unsafe { resource::generation(object, parent) }?;
+    let mut words = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() });
+    if let Some(words) = &mut words {
+        normalize_target(words, depth);
+    }
+    if id == 0 {
+        words?;
+    } else {
+        plan_target(device, &device.views.source(id)?, words, depth)?;
+    }
+    let shape = if depth {
+        Shape::Depth(words)
+    } else {
+        Shape::Target(words)
+    };
+    let record = device.views.record(id, shape)?;
+    let kind = if depth {
+        DEPTH_STENCILS
+    } else {
+        RENDER_TARGETS
+    };
+    device.descriptors.write_target(handle, kind, record)
+}
+
+pub(super) unsafe extern "system" fn create_rtv(
+    parent: *mut Device,
+    object: *const c_void,
+    desc: *const TargetWords,
+    handle: usize,
+) {
+    if unsafe { create_target(parent, object, desc, handle, false) }.is_none() {
+        unsupported_slot::<DEVICE, 20>()
+    }
+}
+
+pub(super) unsafe extern "system" fn create_dsv(
+    parent: *mut Device,
+    object: *const c_void,
+    desc: *const TargetWords,
+    handle: usize,
+) {
+    if unsafe { create_target(parent, object, desc, handle, true) }.is_none() {
+        unsupported_slot::<DEVICE, 21>()
+    }
+}
+
+pub(super) fn host_target(device: &Device, handle: usize, depth: bool) -> Option<HostTarget> {
+    let kind = if depth {
+        DEPTH_STENCILS
+    } else {
+        RENDER_TARGETS
+    };
+    let record = device.descriptors.read_target(handle, kind)?;
+    let (source, shape) = device.views.resolve(record)?;
+    let words = match (shape, depth) {
+        (Shape::Target(words), false) | (Shape::Depth(words), true) => words,
+        _ => return None,
+    };
+    let source = source?;
+    let plan = plan_target(device, &source, words, depth)?;
+    let Backing::Committed(resource) = source.backing else {
+        return None;
+    };
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: if depth {
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV
+        } else {
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+        },
+        NumDescriptors: 1,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        NodeMask: 1,
+    };
+    let heap: ID3D12DescriptorHeap =
+        unsafe { device.host.CreateDescriptorHeap(&heap_desc) }.ok()?;
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    unsafe {
+        match (words, depth) {
+            (None, false) => device.host.CreateRenderTargetView(&resource, None, at),
+            (None, true) => device.host.CreateDepthStencilView(&resource, None, at),
+            (Some(words), false) => {
+                let mut view = (&raw const words)
+                    .cast::<D3D12_RENDER_TARGET_VIEW_DESC>()
+                    .read_unaligned();
+                view.Format = texture::view_format(source.desc.Format, view.Format)?;
+                device
+                    .host
+                    .CreateRenderTargetView(&resource, Some(&view), at)
+            }
+            (Some(words), true) => {
+                let mut view = (&raw const words)
+                    .cast::<D3D12_DEPTH_STENCIL_VIEW_DESC>()
+                    .read_unaligned();
+                view.Format = texture::depth_format(source.desc.Format, view.Format)?;
+                device
+                    .host
+                    .CreateDepthStencilView(&resource, Some(&view), at)
+            }
+        }
+    }
+    let extent = [
+        (source.desc.Width as u32 >> plan.mip).max(1),
+        (source.desc.Height >> plan.mip).max(1),
+    ];
+    Some(HostTarget {
+        heap,
+        handle: at,
+        resource,
+        extent,
+        read_only: plan.read_only,
+    })
 }
