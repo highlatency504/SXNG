@@ -5,6 +5,7 @@ use super::{
     resource::{self, Backing},
     texture,
     upload::AddressRead,
+    writeback::ShadowUse,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -263,6 +264,7 @@ fn buffer_span(format: i32, first: u64, count: u32, stride: u32, flags: i32) -> 
 pub(super) struct Table {
     pub heap: Option<ID3D12DescriptorHeap>,
     pub reads: Vec<AddressRead>,
+    pub shadow_uses: Vec<ShadowUse>,
     resources: Vec<ID3D12Resource>,
 }
 
@@ -279,6 +281,7 @@ impl Table {
             return Some(Self {
                 heap: None,
                 reads: Vec::new(),
+                shadow_uses: Vec::new(),
                 resources: Vec::new(),
             });
         }
@@ -293,6 +296,7 @@ impl Table {
         let mut table = Self {
             heap: Some(heap),
             reads: Vec::new(),
+            shadow_uses: Vec::new(),
             resources: Vec::new(),
         };
         let step = unsafe { device.host.GetDescriptorHandleIncrementSize(desc.Type) } as usize;
@@ -373,15 +377,26 @@ impl Table {
                         }
                         Some(match source.backing {
                             Backing::Committed(host) => host,
-                            Backing::Address(base) => {
-                                let read = AddressRead::new(
-                                    device,
-                                    base.checked_add(offset as usize)?,
-                                    len as usize,
-                                )
-                                .ok()?;
-                                buffer.FirstElement = 0;
-                                self.reads.push_mut(read).resource.clone()
+                            Backing::Address(address) => {
+                                if source
+                                    .desc
+                                    .Flags
+                                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                                    && device.supports_enhanced_barriers()
+                                {
+                                    let shadow = address.shadow(device).ok()?;
+                                    let usage = ShadowUse::new(shadow, offset, len, false)?;
+                                    self.shadow_uses.push_mut(usage).shadow.native.clone()
+                                } else {
+                                    let read = AddressRead::new(
+                                        device,
+                                        address.base().checked_add(offset as usize)?,
+                                        len as usize,
+                                    )
+                                    .ok()?;
+                                    buffer.FirstElement = 0;
+                                    self.reads.push_mut(read).resource.clone()
+                                }
                             }
                         })
                     }
@@ -424,10 +439,14 @@ impl Table {
                         {
                             return None;
                         }
-                        let Backing::Committed(host) = source.backing else {
-                            return None;
-                        };
-                        Some(host)
+                        Some(match source.backing {
+                            Backing::Committed(host) => host,
+                            Backing::Address(address) => {
+                                let shadow = address.shadow(device).ok()?;
+                                let usage = ShadowUse::new(shadow, offset, len, true)?;
+                                self.shadow_uses.push_mut(usage).shadow.native.clone()
+                            }
+                        })
                     }
                 };
                 unsafe {

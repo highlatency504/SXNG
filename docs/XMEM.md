@@ -14,7 +14,7 @@
 | XMemGetWorkingSetStatistics, XMemTransferMemory | Logical title allocation accounting and budget transfer when a session budget is configured. Otherwise both return ERROR_NOT_SUPPORTED and preserve caller buffers. |
 | SxngConfigureXMemBudget | Host-only configuration of standard and graphics memory limits. |
 | SxngQueryXMemStatistics | Host-only allocation, backing and readiness telemetry. |
-| SxngCaptureGraphicsWriteRange, SxngPublishGraphicsWriteRange, SxngCancelGraphicsWriteRange | Host-only single-use writeback tickets tied to mapped view generations and live physical pages. |
+| SxngCaptureGraphicsWriteRange, SxngValidateGraphicsWriteCapture, SxngPublishGraphicsWriteRange, SxngCancelGraphicsWriteRange | Host-only single-use writeback tickets tied to mapped view generations and live physical pages. |
 
 ## CPU allocation and graphics reservations
 
@@ -48,11 +48,14 @@ typedef struct SxngGraphicsWriteSpan {
 } SxngGraphicsWriteSpan;
 
 HRESULT SxngCaptureGraphicsWriteRange(size_t address, size_t bytes, uint64_t *token);
+HRESULT SxngValidateGraphicsWriteCapture(uint64_t token);
 HRESULT SxngPublishGraphicsWriteRange(uint64_t token, const SxngGraphicsWriteSpan *spans, size_t count);
 HRESULT SxngCancelGraphicsWriteRange(uint64_t token);
 ```
 
 Capture requires the entire nonempty range to be mapped, readable and writable, with live physical page identifiers. Each installed view has a unique generation, including reinstalls during recovery. The token records the exact view generations and backing page intervals. An equivalent mapping request that retains the same native view does not change its generation.
+
+Validation checks that a captured range still has the same installed view generations and live backing pages. It does not consume the token. The graphics adapter uses it before reusing pending GPU-written bytes in a subsequent submission. Publication checks the mapping again and consumes the token. A successful validation therefore establishes the mapping identity at the time of the check; it does not pin the mapping against later changes.
 
 The graphics backend captures before submitting GPU work, obtains the completed CPU-readable payload after the corresponding queue fence, and then publishes. Each nonempty span specifies an offset relative to the captured address, and spans must be sorted by offset and disjoint within the captured byte range. The source descriptors and payload must be valid and stable for the call. Publication stages source bytes before acquiring the registry mutex, then checks the entire capture again. If a mapping was reinstalled or removed, a covered physical identifier retired, or a covered page became inaccessible, publication fails before writing any destination bytes. The adapter writes only the listed spans, preserving unused row padding and other disjoint bytes. Existing physical aliases still share the resulting bytes.
 

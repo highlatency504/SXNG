@@ -267,6 +267,19 @@ extern "system" fn cancel_graphics_write(token: u64) -> i32 {
     }
 }
 
+#[unsafe(export_name = "SxngValidateGraphicsWriteCapture")]
+extern "system" fn validate_graphics_write_capture(token: u64) -> i32 {
+    let registry = &mut *registry();
+    let Some(capture) = registry.writes.get(&token) else {
+        return E_INVALIDARG;
+    };
+    if registry.capture_live(capture) && registry.mappings.matches_capture(capture) {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
+}
+
 #[unsafe(export_name = "SxngPublishGraphicsWriteRange")]
 unsafe extern "system" fn publish_graphics_write(
     token: u64,
