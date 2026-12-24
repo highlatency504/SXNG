@@ -39,6 +39,7 @@ const XBOX_BUFFER_FLAGS: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 | 0x
 #[link(name = "xmem", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SxngValidateGraphicsRange(address: usize, bytes: usize, mapped_only: i32) -> i32;
+    fn SxngValidateGraphicsReadRange(address: usize, bytes: usize) -> i32;
 }
 
 #[derive(Clone)]
@@ -79,6 +80,10 @@ pub(super) unsafe fn generation(object: *const c_void, parent: *mut Device) -> O
         return Some(0);
     }
     unsafe { acquire(object, parent) }.map(|resource| resource.generation)
+}
+
+pub(super) fn graphics_readable_range(address: usize, bytes: usize) -> bool {
+    unsafe { SxngValidateGraphicsReadRange(address, bytes) == S_OK }
 }
 
 pub(super) fn graphics_range(address: usize, bytes: usize) -> bool {

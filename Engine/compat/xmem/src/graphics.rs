@@ -167,7 +167,8 @@ pub(super) fn allocate(
         let registered = if placeholder {
             super::physical::register_reservation(address.addr(), size)
         } else {
-            super::virtual_allocations::register(address.addr(), size)
+            let shared = flags & SHARED_GRAPHICS == SHARED_GRAPHICS;
+            super::virtual_allocations::register(address.addr(), size, shared)
         };
         if let Err(code) = registered {
             unsafe { VirtualFree(address, 0, MEM_RELEASE) };

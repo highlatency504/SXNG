@@ -146,7 +146,7 @@ pub extern "system" fn virtual_alloc(
     }
     let address = unsafe { VirtualAlloc(ptr::null(), size, kind, protection) };
     if !address.is_null()
-        && let Err(code) = virtual_allocations::register(address.addr(), size)
+        && let Err(code) = virtual_allocations::register(address.addr(), size, false)
     {
         unsafe { VirtualFree(address, 0, MEM_RELEASE) };
         return error(code);

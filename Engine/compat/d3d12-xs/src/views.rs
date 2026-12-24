@@ -323,7 +323,7 @@ unsafe fn placed_buffer_srv(resource: *const u32, view: *const u32) -> Option<Re
     if base == 0
         || !address.is_multiple_of(alignment)
         || offset.checked_add(bytes)? > width
-        || !resource::graphics_range(address.try_into().ok()?, bytes.try_into().ok()?)
+        || !resource::graphics_readable_range(address.try_into().ok()?, bytes.try_into().ok()?)
     {
         return None;
     }
@@ -669,7 +669,7 @@ impl Table {
             srv_span(DXGI_FORMAT(format as i32), 0, count, stride, flags as i32)?;
         if address == 0
             || !address.is_multiple_of(alignment)
-            || !resource::graphics_range(address.try_into().ok()?, bytes.try_into().ok()?)
+            || !resource::graphics_readable_range(address.try_into().ok()?, bytes.try_into().ok()?)
         {
             return None;
         }
