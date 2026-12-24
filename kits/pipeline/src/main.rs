@@ -1,0 +1,1017 @@
+mod api;
+mod gpu;
+mod stream;
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use windows::{
+    Win32::Graphics::{
+        Direct3D12::*,
+        Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32_FLOAT},
+    },
+    core::PCSTR,
+};
+
+use api::{
+    Api, BIND_CONSTANTS, BIND_TABLE, BIND_VIEW, Binding, Blob, CACHE_DAMAGED, CACHE_DISABLED,
+    CACHE_HIT, CACHE_REJECTED, CACHE_STORED, Diagnostic, Factory, GraphicsRequest, NONE,
+    PHASE_BINDING, PHASE_CREATE, PHASE_ROOT, PHASE_SHADER, PHASE_STATE, PHASE_STREAM, S_OK,
+};
+use gpu::{Gpu, TARGET};
+use stream::Stream;
+
+const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+const E_BOUNDS: i32 = 0x8000_000B_u32 as i32;
+const HEAP: u32 = 16;
+const ELEMENTS: u32 = 4096;
+const CONSTANTS: [u32; 2] = [3, 7];
+const TINT: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
+const CLEAR: [f32; 4] = [0.0, 0.0, 64.0 / 255.0, 0.0];
+
+type Variant<'a> = (&'a str, Vec<u8>, Vec<u8>, Vec<u8>, Stream);
+
+struct Programs {
+    compute: Vec<u8>,
+    vertex: Vec<u8>,
+    pixel: Vec<u8>,
+    compute_root: Vec<u8>,
+    narrow_root: Vec<u8>,
+    draw_root: Vec<u8>,
+}
+
+fn constants(
+    register: u32,
+    count: u32,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: register,
+                RegisterSpace: 0,
+                Num32BitValues: count,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+fn table(
+    ranges: &[D3D12_DESCRIPTOR_RANGE1],
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: ranges.len() as u32,
+                pDescriptorRanges: ranges.as_ptr(),
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+fn range(
+    kind: D3D12_DESCRIPTOR_RANGE_TYPE,
+    count: u32,
+    register: u32,
+    space: u32,
+    offset: u32,
+) -> D3D12_DESCRIPTOR_RANGE1 {
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: register,
+        RegisterSpace: space,
+        Flags: if count == u32::MAX {
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+        } else {
+            D3D12_DESCRIPTOR_RANGE_FLAG_NONE
+        },
+        OffsetInDescriptorsFromTableStart: offset,
+    }
+}
+
+fn root(
+    parameters: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> Result<Vec<u8>> {
+    gpu::serialize(&D3D12_ROOT_SIGNATURE_DESC1 {
+        NumParameters: parameters.len() as u32,
+        pParameters: parameters.as_ptr(),
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: if samplers.is_empty() {
+            std::ptr::null()
+        } else {
+            samplers.as_ptr()
+        },
+        Flags: flags,
+    })
+}
+
+impl Programs {
+    fn build() -> Result<Self> {
+        let compute_source = include_str!("compute.hlsl");
+        let draw_source = include_str!("draw.hlsl");
+        let all = D3D12_SHADER_VISIBILITY_ALL;
+        let append = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        let views = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, append),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, u32::MAX, 0, 1, append),
+        ];
+        let root_view = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 1,
+                    RegisterSpace: 0,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: all,
+        };
+        let compute_root = root(
+            &[constants(0, 2, all), table(&views, all), root_view],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        )?;
+        let narrow_root = root(
+            &[constants(0, 2, all), table(&views[..1], all)],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        )?;
+        let pixel = D3D12_SHADER_VISIBILITY_PIXEL;
+        let texture = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0)];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: D3D12_FLOAT32_MAX,
+            ShaderVisibility: pixel,
+            ..Default::default()
+        };
+        let draw_root = root(
+            &[constants(0, 4, pixel), table(&texture, pixel)],
+            &[sampler],
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        )?;
+        Ok(Self {
+            compute: gpu::compile(compute_source, "main", "cs_5_1")?,
+            vertex: gpu::compile(draw_source, "vs_main", "vs_5_1")?,
+            pixel: gpu::compile(draw_source, "ps_main", "ps_5_1")?,
+            compute_root,
+            narrow_root,
+            draw_root,
+        })
+    }
+}
+
+fn elements() -> [D3D12_INPUT_ELEMENT_DESC; 2] {
+    let element = |name: &'static [u8], offset| D3D12_INPUT_ELEMENT_DESC {
+        SemanticName: PCSTR(name.as_ptr()),
+        SemanticIndex: 0,
+        Format: DXGI_FORMAT_R32G32_FLOAT,
+        InputSlot: 0,
+        AlignedByteOffset: offset,
+        InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+        InstanceDataStepRate: 0,
+    };
+    [element(b"POSITION\0", 0), element(b"TEXCOORD\0", 8)]
+}
+
+fn texels() -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(64);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            pixels.extend_from_slice(&[
+                (x * 85) as u8,
+                (y * 85) as u8,
+                (((x + y) % 4) * 85) as u8,
+                255,
+            ]);
+        }
+    }
+    pixels
+}
+
+fn verify_draw(pixels: &[u8], blue: u8) -> Result<()> {
+    let texels = texels();
+    for y in 0..TARGET {
+        for x in 0..TARGET {
+            let texel = (((y / 16) * 4 + x / 16) * 4) as usize;
+            let expected = [texels[texel], texels[texel + 1], blue, 255];
+            let at = ((y * TARGET + x) * 4) as usize;
+            ensure!(
+                pixels[at..at + 4] == expected,
+                "pixel ({x},{y}) {:?} expected {expected:?}",
+                &pixels[at..at + 4]
+            );
+        }
+    }
+    Ok(())
+}
+
+fn expect(code: i32, diagnostic: Diagnostic, hresult: i32, phase: u32, what: &str) -> Result<()> {
+    ensure!(
+        code == hresult && diagnostic.phase == phase && diagnostic.hresult == hresult,
+        "{what}: expected {hresult:#010x} phase {phase}, observed {code:#010x} {diagnostic:?}"
+    );
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn compute_case(api: &Api, gpu: &mut Gpu, programs: &Programs) -> Result<()> {
+    let factory = api.factory(&gpu.device, None)?;
+    let outcome = factory.compute(&programs.compute_root, &programs.compute);
+    let pipeline = match outcome.pipeline {
+        Some(pipeline) if outcome.code == S_OK => pipeline,
+        _ => bail!(
+            "compute create {:#010x} {:?}",
+            outcome.code,
+            outcome.diagnostic
+        ),
+    };
+    ensure!(
+        outcome.result.kind == 2 && outcome.result.cache == CACHE_DISABLED,
+        "compute result {:?}",
+        outcome.result
+    );
+    let view = gpu.upload(&[0u32; 64])?;
+    let address = unsafe { view.GetGPUVirtualAddress() };
+    let bindings = [
+        Binding::new(0, BIND_CONSTANTS, 2, 0),
+        Binding::new(1, BIND_TABLE, 3, 0),
+        Binding::new(2, BIND_VIEW, 0, address),
+    ];
+    let (code, diagnostic) = pipeline.check(&bindings, HEAP, 0);
+    ensure!(code == S_OK, "bindings {code:#010x} {diagnostic:?}");
+    let input: Vec<u32> = (0..ELEMENTS)
+        .map(|index| index.wrapping_mul(2_654_435_761))
+        .collect();
+    let output = gpu.dispatch(
+        &pipeline.state()?,
+        &pipeline.root()?,
+        CONSTANTS,
+        &input,
+        3,
+        address,
+    )?;
+    for (index, (value, source)) in output.iter().zip(&input).enumerate() {
+        let expected = source.wrapping_mul(CONSTANTS[0]).wrapping_add(CONSTANTS[1]);
+        ensure!(
+            *value == expected,
+            "element {index} {value:#x} expected {expected:#x}"
+        );
+    }
+    let sum = output
+        .iter()
+        .fold(0u64, |sum, value| sum + u64::from(*value));
+    println!("K01 compute=pass elements={ELEMENTS} bindings=pass checksum={sum}");
+    Ok(())
+}
+
+fn draw_case(api: &Api, gpu: &mut Gpu, programs: &Programs) -> Result<()> {
+    let factory = api.factory(&gpu.device, None)?;
+    let elements = elements();
+    let layout = gpu::input_layout(&elements);
+    let texture = gpu.texture(4, 4, &texels())?;
+    let quad: [[f32; 4]; 6] = [
+        [-1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0],
+        [1.0, -1.0, 1.0, 1.0],
+        [-1.0, 1.0, 0.0, 0.0],
+        [1.0, -1.0, 1.0, 1.0],
+        [-1.0, -1.0, 0.0, 1.0],
+    ];
+    let vertices = gpu.upload(&quad)?;
+    let bindings = [
+        Binding::new(0, BIND_CONSTANTS, 4, 0),
+        Binding::new(1, BIND_TABLE, 7, 0),
+    ];
+    let cases = [
+        (
+            "explicit",
+            stream::draw_state(&layout, stream::default_blend()),
+            0u8,
+        ),
+        (
+            "additive",
+            stream::draw_state(&layout, stream::additive_blend()),
+            64u8,
+        ),
+        ("implicit-defaults", stream::implicit_defaults(&layout), 0u8),
+    ];
+    for (name, state, blue) in cases {
+        let request = GraphicsRequest::new(
+            &programs.draw_root,
+            &programs.vertex,
+            &programs.pixel,
+            &state.words,
+        );
+        let outcome = factory.graphics(&request);
+        let pipeline = match outcome.pipeline {
+            Some(pipeline) if outcome.code == S_OK => pipeline,
+            _ => bail!(
+                "{name} create {:#010x} {:?}",
+                outcome.code,
+                outcome.diagnostic
+            ),
+        };
+        ensure!(outcome.result.kind == 1, "{name} kind {:?}", outcome.result);
+        let (code, diagnostic) = pipeline.check(&bindings, HEAP, 0);
+        ensure!(code == S_OK, "{name} bindings {code:#010x} {diagnostic:?}");
+        let pixels = gpu.draw(
+            &pipeline.state()?,
+            &pipeline.root()?,
+            TINT,
+            &texture,
+            &vertices,
+            16,
+            CLEAR,
+            7,
+        )?;
+        verify_draw(&pixels, blue).with_context(|| name.to_string())?;
+    }
+    println!("K02 draw=pass target={TARGET}x{TARGET} blend=default,additive defaults=implicit");
+    Ok(())
+}
+
+fn identity_case(api: &Api, gpu: &Gpu, programs: &Programs) -> Result<()> {
+    let first = api.factory(&gpu.device, None)?;
+    let second = api.factory(&gpu.device, None)?;
+    let module = first.adapter();
+    let queried = gpu.adapter_identity()?;
+    ensure!(
+        (
+            module.vendor,
+            module.device,
+            module.subsystem,
+            module.revision,
+            module.driver,
+            module.luid
+        ) == (
+            queried.vendor,
+            queried.device,
+            queried.subsystem,
+            queried.revision,
+            queried.driver,
+            queried.luid
+        ),
+        "adapter identity {module:?} {queried:?}"
+    );
+    let elements = elements();
+    let layout = gpu::input_layout(&elements);
+    let identify = |factory: &Factory, root: &[u8], vs: &[u8], ps: &[u8], state: &Stream| {
+        let request = GraphicsRequest::new(root, vs, ps, &state.words);
+        let (code, result, diagnostic) = factory.identify(&request);
+        ensure!(code == S_OK, "identify {code:#010x} {diagnostic:?}");
+        Ok::<_, anyhow::Error>(result)
+    };
+    let base_state = stream::draw_state(&layout, stream::default_blend());
+    let base = identify(
+        &first,
+        &programs.draw_root,
+        &programs.vertex,
+        &programs.pixel,
+        &base_state,
+    )?;
+    ensure!(
+        identify(
+            &second,
+            &programs.draw_root,
+            &programs.vertex,
+            &programs.pixel,
+            &base_state
+        )? == base,
+        "identity differs between factories"
+    );
+    let request = GraphicsRequest::new(
+        &programs.draw_root,
+        &programs.vertex,
+        &programs.pixel,
+        &base_state.words,
+    );
+    let created = first.graphics(&request);
+    ensure!(
+        created.code == S_OK && created.result.identity == base.identity,
+        "create identity {:?}",
+        created.result
+    );
+
+    let mut prefix = b"SXNGPSO\0".to_vec();
+    for value in [
+        1,
+        queried.vendor,
+        queried.device,
+        queried.subsystem,
+        queried.revision,
+    ] {
+        prefix.extend_from_slice(&u32::to_le_bytes(value));
+    }
+    prefix.extend_from_slice(&queried.driver.to_le_bytes());
+    prefix.extend_from_slice(&base.content);
+    ensure!(
+        gpu::sha256(&prefix)? == base.identity,
+        "identity is not SHA-256 of adapter, driver and content"
+    );
+
+    let explicit = identify(
+        &first,
+        &programs.draw_root,
+        &programs.vertex,
+        &programs.pixel,
+        &stream::explicit_defaults(&layout),
+    )?;
+    let implicit = identify(
+        &first,
+        &programs.draw_root,
+        &programs.vertex,
+        &programs.pixel,
+        &stream::implicit_defaults(&layout),
+    )?;
+    ensure!(
+        explicit == implicit,
+        "explicit defaults differ from omitted subobjects"
+    );
+
+    let mut vertex = programs.vertex.clone();
+    let middle = vertex.len() / 2;
+    vertex[middle] ^= 1;
+    let mut pixel = programs.pixel.clone();
+    let last = pixel.len() - 1;
+    pixel[last] ^= 1;
+    let mut cull = stream::default_rasterizer();
+    cull.CullMode = D3D12_CULL_MODE_NONE;
+    let mut depth = stream::no_depth();
+    depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+    let renamed = {
+        let mut list = elements;
+        list[1].SemanticName = PCSTR(c"COLOR".as_ptr().cast());
+        list
+    };
+    let renamed_layout = gpu::input_layout(&renamed);
+    let variants: Vec<Variant> = vec![
+        (
+            "vertex",
+            programs.draw_root.clone(),
+            vertex,
+            programs.pixel.clone(),
+            stream::draw_state(&layout, stream::default_blend()),
+        ),
+        (
+            "pixel",
+            programs.draw_root.clone(),
+            programs.vertex.clone(),
+            pixel,
+            stream::draw_state(&layout, stream::default_blend()),
+        ),
+        (
+            "root",
+            programs.compute_root.clone(),
+            programs.vertex.clone(),
+            programs.pixel.clone(),
+            stream::draw_state(&layout, stream::default_blend()),
+        ),
+        (
+            "blend",
+            programs.draw_root.clone(),
+            programs.vertex.clone(),
+            programs.pixel.clone(),
+            stream::draw_state(&layout, stream::additive_blend()),
+        ),
+        (
+            "rasterizer",
+            programs.draw_root.clone(),
+            programs.vertex.clone(),
+            programs.pixel.clone(),
+            stream::draw_state(&layout, stream::default_blend()).with(stream::RASTERIZER, cull),
+        ),
+        (
+            "depth",
+            programs.draw_root.clone(),
+            programs.vertex.clone(),
+            programs.pixel.clone(),
+            Stream::default()
+                .with(stream::DEPTH_STENCIL1, depth)
+                .with(stream::INPUT_LAYOUT, layout)
+                .with(stream::TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+                .with(stream::TARGETS, stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM)),
+        ),
+        (
+            "sample-mask",
+            programs.draw_root.clone(),
+            programs.vertex.clone(),
+            programs.pixel.clone(),
+            stream::draw_state(&layout, stream::default_blend()).with(stream::SAMPLE_MASK, 0xffu32),
+        ),
+        (
+            "target-format",
+            programs.draw_root.clone(),
+            programs.vertex.clone(),
+            programs.pixel.clone(),
+            Stream::default()
+                .with(stream::BLEND, stream::default_blend())
+                .with(stream::DEPTH_STENCIL1, stream::no_depth())
+                .with(stream::INPUT_LAYOUT, layout)
+                .with(stream::TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+                .with(
+                    stream::TARGETS,
+                    stream::targets(
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ),
+                ),
+        ),
+        (
+            "input-layout",
+            programs.draw_root.clone(),
+            programs.vertex.clone(),
+            programs.pixel.clone(),
+            stream::draw_state(&renamed_layout, stream::default_blend()),
+        ),
+        (
+            "topology",
+            programs.draw_root.clone(),
+            programs.vertex.clone(),
+            programs.pixel.clone(),
+            Stream::default()
+                .with(stream::BLEND, stream::default_blend())
+                .with(stream::DEPTH_STENCIL1, stream::no_depth())
+                .with(stream::INPUT_LAYOUT, layout)
+                .with(stream::TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE)
+                .with(stream::TARGETS, stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM)),
+        ),
+    ];
+    let mut seen = vec![base.identity];
+    for (name, root, vs, ps, state) in &variants {
+        let result = identify(&first, root, vs, ps, state).with_context(|| name.to_string())?;
+        ensure!(
+            !seen.contains(&result.identity),
+            "{name} did not change the identity"
+        );
+        seen.push(result.identity);
+    }
+    let compute = first.compute(&programs.compute_root, &programs.compute);
+    ensure!(
+        compute.code == S_OK && !seen.contains(&compute.result.identity),
+        "compute identity"
+    );
+    println!(
+        "K03 identity=pass adapter={:04x}:{:04x} driver={:#018x} variants={} defaults=equal sample={}",
+        queried.vendor,
+        queried.device,
+        queried.driver,
+        variants.len() + 1,
+        &hex(&base.identity)[..16]
+    );
+    Ok(())
+}
+
+fn rewrite_blob(path: &Path, blob: &[u8]) -> Result<()> {
+    let mut bytes = fs::read(path)?;
+    ensure!(bytes.len() > 88, "cache entry too short");
+    bytes.truncate(88);
+    bytes[48..56].copy_from_slice(&(blob.len() as u64).to_le_bytes());
+    bytes[56..88].copy_from_slice(&gpu::sha256(blob)?);
+    bytes.extend_from_slice(blob);
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn cache_case(api: &Api, gpu: &Gpu, programs: &Programs, directory: &Path) -> Result<()> {
+    let create = |expected: u32, what: &str| -> Result<[u8; 32]> {
+        let factory = api.factory(&gpu.device, Some(directory))?;
+        let outcome = factory.compute(&programs.compute_root, &programs.compute);
+        ensure!(
+            outcome.code == S_OK && outcome.pipeline.is_some() && outcome.result.cache == expected,
+            "{what}: {:#010x} cache {} expected {expected} {:?}",
+            outcome.code,
+            outcome.result.cache,
+            outcome.diagnostic
+        );
+        Ok(outcome.result.identity)
+    };
+    let identity = create(CACHE_STORED, "first")?;
+    let entry = directory.join(format!("{}.pso", hex(&identity)));
+    let stored = fs::read(&entry).context("cache entry")?;
+    ensure!(
+        &stored[..8] == b"SXNGPSOC" && stored[16..48] == identity,
+        "cache header"
+    );
+    create(CACHE_HIT, "second")?;
+
+    let mut damaged = stored.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0xff;
+    fs::write(&entry, &damaged)?;
+    create(CACHE_DAMAGED, "flipped")?;
+    create(CACHE_HIT, "after flip")?;
+
+    fs::write(&entry, &stored[..stored.len() / 2])?;
+    create(CACHE_DAMAGED, "truncated")?;
+    create(CACHE_HIT, "after truncation")?;
+
+    let garbage: Vec<u8> = (0..stored.len() - 88)
+        .map(|index| (index * 31 + 7) as u8)
+        .collect();
+    rewrite_blob(&entry, &garbage)?;
+    create(CACHE_REJECTED, "rejected")?;
+    create(CACHE_HIT, "after rejection")?;
+    let leftovers = fs::read_dir(directory)?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "tmp")
+        })
+        .count();
+    ensure!(leftovers == 0, "temporary cache files remain");
+    println!(
+        "K04 cache=pass stored hit damaged=flip,truncate rejected=rewritten entry={}B",
+        stored.len()
+    );
+    Ok(())
+}
+
+fn errors_case(api: &Api, gpu: &Gpu, programs: &Programs) -> Result<()> {
+    let factory = api.factory(&gpu.device, None)?;
+    let elements = elements();
+    let layout = gpu::input_layout(&elements);
+    let draw = |stream: &Stream| {
+        GraphicsRequest::new(
+            &programs.draw_root,
+            &programs.vertex,
+            &programs.pixel,
+            &stream.words,
+        )
+    };
+    let fail = |request: &GraphicsRequest,
+                hresult: i32,
+                phase: u32,
+                subobject: u32,
+                what: &str|
+     -> Result<Diagnostic> {
+        let outcome = factory.graphics(request);
+        ensure!(outcome.pipeline.is_none(), "{what}: pipeline created");
+        expect(outcome.code, outcome.diagnostic, hresult, phase, what)?;
+        ensure!(
+            subobject == NONE || outcome.diagnostic.subobject == subobject,
+            "{what}: subobject {} expected {subobject}",
+            outcome.diagnostic.subobject
+        );
+        Ok(outcome.diagnostic)
+    };
+
+    let diagnostic = fail(
+        &draw(&Stream::default().with(23, 0u32)),
+        E_INVALIDARG,
+        PHASE_STREAM,
+        23,
+        "unknown subobject",
+    )?;
+    ensure!(
+        diagnostic.offset == 0,
+        "unknown offset {}",
+        diagnostic.offset
+    );
+    let duplicate = stream::draw_state(&layout, stream::default_blend())
+        .with(stream::BLEND, stream::default_blend());
+    fail(
+        &draw(&duplicate),
+        E_INVALIDARG,
+        PHASE_STREAM,
+        stream::BLEND,
+        "duplicate blend",
+    )?;
+    let both = stream::draw_state(&layout, stream::default_blend())
+        .with(stream::DEPTH_STENCIL, stream::default_depth());
+    fail(
+        &draw(&both),
+        E_INVALIDARG,
+        PHASE_STREAM,
+        stream::DEPTH_STENCIL,
+        "depth and depth1",
+    )?;
+    let whole = stream::draw_state(&layout, stream::default_blend());
+    let mut truncated = draw(&whole);
+    truncated.stream = Blob {
+        data: whole.words.as_ptr().cast(),
+        size: whole.words.len() * 8 - 12,
+    };
+    fail(
+        &truncated,
+        E_INVALIDARG,
+        PHASE_STREAM,
+        stream::TARGETS,
+        "truncated",
+    )?;
+    let declaration = D3D12_SO_DECLARATION_ENTRY {
+        SemanticName: PCSTR(c"POSITION".as_ptr().cast()),
+        ComponentCount: 4,
+        ..Default::default()
+    };
+    let output = D3D12_STREAM_OUTPUT_DESC {
+        pSODeclaration: &declaration,
+        NumEntries: 1,
+        ..Default::default()
+    };
+    fail(
+        &draw(
+            &stream::draw_state(&layout, stream::default_blend())
+                .with(stream::STREAM_OUTPUT, output),
+        ),
+        E_NOTIMPL,
+        PHASE_STREAM,
+        stream::STREAM_OUTPUT,
+        "stream output",
+    )?;
+
+    let mut nine = stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM);
+    nine.NumRenderTargets = 9;
+    let overflow = Stream::default()
+        .with(stream::INPUT_LAYOUT, layout)
+        .with(stream::TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+        .with(stream::TARGETS, nine);
+    fail(
+        &draw(&overflow),
+        E_INVALIDARG,
+        PHASE_STATE,
+        stream::TARGETS,
+        "nine targets",
+    )?;
+    let untyped = Stream::default()
+        .with(stream::INPUT_LAYOUT, layout)
+        .with(stream::TARGETS, stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM));
+    fail(
+        &draw(&untyped),
+        E_INVALIDARG,
+        PHASE_STATE,
+        stream::TOPOLOGY,
+        "undefined topology",
+    )?;
+
+    let valid = stream::draw_state(&layout, stream::default_blend());
+    let mut hull = draw(&valid);
+    hull.hs = Blob::of(&programs.vertex);
+    fail(&hull, E_INVALIDARG, PHASE_SHADER, 3, "hull without domain")?;
+    let mut mixed = draw(&valid);
+    mixed.mesh = Blob::of(&programs.pixel);
+    fail(&mixed, E_INVALIDARG, PHASE_SHADER, 25, "vertex and mesh")?;
+    let foreign = vec![0x5au8; 64];
+    let mut container = draw(&valid);
+    container.vs = Blob::of(&foreign);
+    fail(
+        &container,
+        E_INVALIDARG,
+        PHASE_SHADER,
+        1,
+        "foreign container",
+    )?;
+
+    let mut rootless = draw(&valid);
+    rootless.root_signature = Blob::EMPTY;
+    fail(
+        &rootless,
+        E_INVALIDARG,
+        PHASE_ROOT,
+        NONE,
+        "missing root signature",
+    )?;
+    let mut corrupt = draw(&valid);
+    corrupt.root_signature = Blob::of(&foreign);
+    let outcome = factory.graphics(&corrupt);
+    ensure!(
+        outcome.pipeline.is_none() && outcome.code < 0 && outcome.diagnostic.phase == PHASE_ROOT,
+        "corrupt root {:?}",
+        outcome.diagnostic
+    );
+
+    let partial = [elements[0]];
+    let mismatch = stream::draw_state(&gpu::input_layout(&partial), stream::default_blend());
+    let outcome = factory.graphics(&draw(&mismatch));
+    ensure!(
+        outcome.pipeline.is_none() && outcome.code < 0 && outcome.diagnostic.phase == PHASE_CREATE,
+        "input mismatch {:#010x} {:?}",
+        outcome.code,
+        outcome.diagnostic
+    );
+    let input_code = outcome.code;
+    let outcome = factory.compute(&programs.narrow_root, &programs.compute);
+    ensure!(
+        outcome.pipeline.is_none() && outcome.code < 0 && outcome.diagnostic.phase == PHASE_CREATE,
+        "root mismatch {:#010x} {:?}",
+        outcome.code,
+        outcome.diagnostic
+    );
+
+    let valid = factory.graphics(&draw(&stream::draw_state(&layout, stream::default_blend())));
+    ensure!(
+        valid.code == S_OK,
+        "factory unusable after errors {:?}",
+        valid.diagnostic
+    );
+    println!(
+        "K05 errors=pass stream=5 state=2 shader=3 root=2 create={input_code:#010x},{:#010x}",
+        outcome.code
+    );
+    Ok(())
+}
+
+fn bindings_case(api: &Api, gpu: &Gpu, programs: &Programs) -> Result<()> {
+    let factory = api.factory(&gpu.device, None)?;
+    let outcome = factory.compute(&programs.compute_root, &programs.compute);
+    let pipeline = outcome.pipeline.context("compute pipeline")?;
+    let address = 0x1_0000u64;
+    let set = |table: u32, constants: u32, view: u64| {
+        [
+            Binding::new(0, BIND_CONSTANTS, constants, 0),
+            Binding::new(1, BIND_TABLE, table, 0),
+            Binding::new(2, BIND_VIEW, 0, view),
+        ]
+    };
+    let (code, diagnostic) = pipeline.check(&set(HEAP - 3, 2, address), HEAP, 0);
+    ensure!(code == S_OK, "unbounded tail {code:#010x} {diagnostic:?}");
+    let cases: Vec<(&str, Vec<Binding>, i32, u32, u32)> = vec![
+        (
+            "unbounded at end",
+            set(HEAP - 2, 2, address).to_vec(),
+            E_BOUNDS,
+            1,
+            2,
+        ),
+        (
+            "view past end",
+            set(HEAP - 1, 2, address).to_vec(),
+            E_BOUNDS,
+            1,
+            1,
+        ),
+        (
+            "constant count",
+            set(0, 3, address).to_vec(),
+            E_INVALIDARG,
+            0,
+            NONE,
+        ),
+        (
+            "misaligned view",
+            set(0, 2, address + 4).to_vec(),
+            E_INVALIDARG,
+            2,
+            NONE,
+        ),
+        (
+            "missing view",
+            set(0, 2, address)[..2].to_vec(),
+            E_INVALIDARG,
+            2,
+            NONE,
+        ),
+        (
+            "duplicate",
+            [
+                set(0, 2, address).to_vec(),
+                vec![Binding::new(0, BIND_CONSTANTS, 2, 0)],
+            ]
+            .concat(),
+            E_INVALIDARG,
+            0,
+            NONE,
+        ),
+        (
+            "kind",
+            vec![
+                Binding::new(0, BIND_CONSTANTS, 2, 0),
+                Binding::new(1, BIND_CONSTANTS, 2, 0),
+                Binding::new(2, BIND_VIEW, 0, address),
+            ],
+            E_INVALIDARG,
+            1,
+            NONE,
+        ),
+        (
+            "parameter",
+            [
+                set(0, 2, address).to_vec(),
+                vec![Binding::new(9, BIND_TABLE, 0, 0)],
+            ]
+            .concat(),
+            E_INVALIDARG,
+            9,
+            NONE,
+        ),
+    ];
+    for (name, bindings, hresult, parameter, range) in &cases {
+        let (code, diagnostic) = pipeline.check(bindings, HEAP, 0);
+        expect(code, diagnostic, *hresult, PHASE_BINDING, name)?;
+        ensure!(
+            diagnostic.parameter == *parameter && diagnostic.range == *range,
+            "{name}: parameter {} range {} expected {parameter} {range}",
+            diagnostic.parameter,
+            diagnostic.range
+        );
+    }
+    println!(
+        "K06 bindings=pass cases={} bounds=0x8000000b",
+        cases.len() + 1
+    );
+    Ok(())
+}
+
+fn cost_case(api: &Api, gpu: &Gpu, programs: &Programs, directory: &Path) -> Result<()> {
+    let elements = elements();
+    let layout = gpu::input_layout(&elements);
+    let state = stream::draw_state(&layout, stream::default_blend());
+    let request = GraphicsRequest::new(
+        &programs.draw_root,
+        &programs.vertex,
+        &programs.pixel,
+        &state.words,
+    );
+    let measure = |cache: Option<&Path>, expected: u32| -> Result<Vec<Duration>> {
+        let factory = api.factory(&gpu.device, cache)?;
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let started = Instant::now();
+            let outcome = factory.graphics(&request);
+            samples.push(started.elapsed());
+            ensure!(
+                outcome.code == S_OK && outcome.result.cache == expected,
+                "timed create {:?}",
+                outcome.result
+            );
+        }
+        samples.sort();
+        Ok(samples)
+    };
+    let uncached = measure(None, CACHE_DISABLED)?;
+    let warm = api
+        .factory(&gpu.device, Some(directory))?
+        .graphics(&request);
+    ensure!(warm.code == S_OK, "warm create");
+    let cached = measure(Some(directory), CACHE_HIT)?;
+    let median = |samples: &[Duration]| samples[samples.len().div_ceil(2) - 1].as_micros();
+    println!(
+        "COST create-graphics samples=20 uncached-p50={}us cache-hit-p50={}us",
+        median(&uncached),
+        median(&cached)
+    );
+    Ok(())
+}
+
+fn run(directory: PathBuf, warp: bool) -> Result<()> {
+    let api = Api::load(&directory)?;
+    let mut gpu = Gpu::open(warp)?;
+    println!("adapter={} warp={warp}", gpu.name);
+    let programs = Programs::build()?;
+    let cache = env::current_dir()?.join("pipeline-cache");
+    let timing = env::current_dir()?.join("pipeline-timing");
+    compute_case(&api, &mut gpu, &programs)?;
+    draw_case(&api, &mut gpu, &programs)?;
+    identity_case(&api, &gpu, &programs)?;
+    cache_case(&api, &gpu, &programs, &cache)?;
+    errors_case(&api, &gpu, &programs)?;
+    bindings_case(&api, &gpu, &programs)?;
+    cost_case(&api, &gpu, &programs, &timing)
+}
+
+fn main() -> ExitCode {
+    let mut arguments = env::args().skip(1);
+    let mut directory = None;
+    let mut warp = false;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--bin" => directory = arguments.next().map(PathBuf::from),
+            "--warp" => warp = true,
+            other => {
+                eprintln!("unknown argument {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let result = directory
+        .context("--bin <directory containing sxng_pipeline.dll> is required")
+        .and_then(|directory| run(directory, warp));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("FAIL {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
