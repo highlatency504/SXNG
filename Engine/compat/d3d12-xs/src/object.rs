@@ -17,6 +17,7 @@ pub(super) const COMMAND_LIST: usize = 4;
 pub(super) const RESOURCE: usize = 5;
 pub(super) const DESCRIPTOR_HEAP: usize = 6;
 pub(super) const BVH: usize = 8;
+pub(super) const QUERY_HEAP: usize = 9;
 const UNSUPPORTED_SLOT_EXCEPTION: u32 = 0xe053_5801;
 
 #[repr(transparent)]

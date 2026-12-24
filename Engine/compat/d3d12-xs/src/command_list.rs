@@ -1,4 +1,5 @@
 mod draw;
+mod queries;
 
 use std::{
     cell::UnsafeCell,
@@ -98,6 +99,7 @@ struct Recording {
     program: Option<Arc<Program>>,
     shader_work: Vec<Arc<ShaderWork>>,
     targets: Vec<ID3D12DescriptorHeap>,
+    queries: queries::Queries,
     pending_cache_sync: bool,
     closed: bool,
     generation: u64,
@@ -111,6 +113,7 @@ pub(super) struct SubmissionList {
     shader_work: Vec<Arc<ShaderWork>>,
     _allocator: RetainedAllocator,
     _targets: Vec<ID3D12DescriptorHeap>,
+    _queries: queries::RetainedQueries,
 }
 
 impl SubmissionList {
@@ -185,6 +188,9 @@ static VTABLE: Vtable<160> = {
     slots[24] = draw::stencil_ref as *const ();
     slots[25] = set_pipeline as *const ();
     slots[26] = resource_barrier as *const ();
+    slots[28] = queries::begin as *const ();
+    slots[29] = queries::end as *const ();
+    slots[30] = queries::resolve as *const ();
     slots[32] = set_heaps as *const ();
     slots[33] = set_compute_root as *const ();
     slots[34] = draw::set_root as *const ();
@@ -319,6 +325,7 @@ pub(super) unsafe extern "system" fn create_x(
             program: None,
             shader_work: Vec::new(),
             targets: Vec::new(),
+            queries: queries::Queries::default(),
             pending_cache_sync: false,
             closed: false,
             generation: 1,
@@ -390,6 +397,9 @@ unsafe extern "system" fn close(this: *const List) -> i32 {
     } else {
         None
     };
+    if !recording.queries.balanced() {
+        return E_INVALIDARG;
+    }
     if let Err(error) = unsafe { list.host.Close() } {
         return error.code().0;
     }
@@ -453,6 +463,7 @@ unsafe extern "system" fn reset(
     recording.program = None;
     recording.shader_work.clear();
     recording.targets.clear();
+    recording.queries = queries::Queries::default();
     recording.pending_cache_sync = false;
     recording.closed = false;
     recording.generation = generation;
@@ -560,6 +571,7 @@ pub(super) unsafe fn native_for_execution(
         shader_work: recording.shader_work.clone(),
         _allocator: recording.allocator.snapshot(),
         _targets: recording.targets.clone(),
+        _queries: recording.queries.snapshot(),
     })
 }
 
