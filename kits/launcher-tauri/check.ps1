@@ -45,15 +45,19 @@ try {
             $variant = $env:SXNG_LAB_VARIANT
             try {
                 $env:SXNG_LAB_VARIANT = 'stall'
-                $cancelData = Join-Path $run 'cancel-data'
-                & $engineCheck $actualRunner (Join-Path $run 'fixture/sample.exe') $cancelData cancel
-                if ($LASTEXITCODE) { throw 'Engine cancellation check failed.' }
-                $pidFile = Get-ChildItem (Join-Path $cancelData 'installations') -Filter 'pid.bin' -Recurse -File | Select-Object -First 1
-                if (!$pidFile) { throw 'Guest process identity was not recorded.' }
-                $guestPid = [BitConverter]::ToUInt32([IO.File]::ReadAllBytes($pidFile.FullName), 0)
-                $guestProcess = Get-Process -Id $guestPid -ErrorAction SilentlyContinue
-                if ($guestProcess -and !$guestProcess.WaitForExit(3000)) { throw 'Guest process survived cancellation.' }
-                Write-Output 'Actual engine runner: guest process reaped after cancellation.'
+                foreach ($mode in 'cancel', 'abandon') {
+                    $modeData = Join-Path $run "$mode-data"
+                    & $engineCheck $actualRunner (Join-Path $run 'fixture/sample.exe') $modeData $mode
+                    if ($LASTEXITCODE) { throw "Engine $mode check failed." }
+                    $pidFile = Get-ChildItem (Join-Path $modeData 'installations') -Filter 'pid.bin' -Recurse -File | Select-Object -First 1
+                    if (!$pidFile) { throw 'Guest process identity was not recorded.' }
+                    $guestPid = [BitConverter]::ToUInt32([IO.File]::ReadAllBytes($pidFile.FullName), 0)
+                    $guestProcess = Get-Process -Id $guestPid -ErrorAction SilentlyContinue
+                    if ($guestProcess -and !$guestProcess.WaitForExit(3000)) { throw "Guest process survived $mode." }
+                    $sessionLock = Get-ChildItem (Join-Path $modeData 'installations') -Filter 'session.lock' -Recurse -File | Select-Object -First 1
+                    [IO.File]::Open($sessionLock.FullName, 'Open', 'ReadWrite', 'None').Dispose()
+                    Write-Output "Actual engine runner: guest process reaped and installation released after $mode."
+                }
             }
             finally { $env:SXNG_LAB_VARIANT = $variant }
         }

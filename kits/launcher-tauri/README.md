@@ -6,9 +6,9 @@ Run the Windows x64 checks against the matching product checkout with Rust 1.98.
 ./kits/launcher-tauri/check.ps1 -ProductRoot <product-checkout>
 ```
 
-The check uses temporary catalogs and copies of its own synthetic executable. It validates manifest discovery, stable catalog identities and favorites, removal and identity recovery, legacy schema and settings, library view preferences, isolated title profiles, control and engine presets with their assignment, resolution order and file exchange, watched library folders, play totals that outlive a cleared history, the host system report, malformed data preservation, concurrent writers, runner inspection response validation, success, failure, cancellation, shutdown and history recovery. The synthetic runner exercises the launcher process contract without loading any external software.
+The check uses temporary catalogs and copies of its own synthetic executable. It validates manifest discovery, stable catalog identities and favorites, removal and identity recovery, legacy schema and settings, library view preferences, isolated title profiles, control and engine presets with their assignment, resolution order and file exchange, the control preset passed to each session, watched library folders, play totals that outlive a cleared history, the host system report, malformed data preservation, concurrent writers, runner inspection response validation, success, failure, cancellation, shutdown and history recovery. The synthetic runner exercises the launcher process contract without loading any external software.
 
-Pass the actual runner from the matching product build to exercise the inspection response, installation preparation, synthetic native guest protocol, identified terminal event, saved output, cancellation and guest process teardown as well.
+Pass the actual runner from the matching product build to exercise the inspection response, installation preparation, synthetic native guest protocol, identified terminal event, saved output, the input profile accepted by the engine, cancellation, and guest process teardown after cancellation and after the launcher process ends as well.
 
 ```powershell
 ./kits/launcher-tauri/check.ps1 -ProductRoot <product-checkout> -EngineRunner <sxng-runner.exe>
