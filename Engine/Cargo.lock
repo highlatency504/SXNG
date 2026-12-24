@@ -135,6 +135,7 @@ name = "sxng-d3d12-xs"
 version = "0.1.0"
 dependencies = [
  "sxng-command-state",
+ "sxng-pipeline",
  "windows",
  "windows-sys",
 ]

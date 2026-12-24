@@ -19,7 +19,7 @@ use windows_sys::{
 };
 
 use super::{
-    compute::Dispatch,
+    compute::ShaderWork,
     device::{Device, DeviceRef},
     object::{ALLOCATOR, Header, Vtable, pageable_interface, unsupported_slots},
     submission,
@@ -40,7 +40,7 @@ struct Allocator {
 #[derive(Default)]
 struct Resources {
     uploads: Vec<ID3D12Resource>,
-    dispatches: Vec<Arc<Dispatch>>,
+    shader_work: Vec<Arc<ShaderWork>>,
 }
 
 pub(super) struct AllocatorRef(*mut Allocator);
@@ -105,13 +105,13 @@ impl AllocatorRef {
         Ok(())
     }
 
-    pub(super) fn hold_dispatch(&self, dispatch: Arc<Dispatch>) -> Result<(), i32> {
+    pub(super) fn hold_shader_work(&self, work: Arc<ShaderWork>) -> Result<(), i32> {
         let mut resources = unsafe { &(*self.0).resources }.lock().map_err(|_| E_FAIL)?;
         resources
-            .dispatches
+            .shader_work
             .try_reserve(1)
             .map_err(|_| E_OUTOFMEMORY)?;
-        resources.dispatches.push(dispatch);
+        resources.shader_work.push(work);
         Ok(())
     }
 }
@@ -273,6 +273,6 @@ unsafe extern "system" fn reset(this: *const Allocator) -> i32 {
         return submission::hresult(error);
     }
     resources.uploads.clear();
-    resources.dispatches.clear();
+    resources.shader_work.clear();
     S_OK
 }

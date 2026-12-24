@@ -232,9 +232,11 @@ pub unsafe fn build(desc: &InterfaceDesc) -> Result<Vec<u8>, Failure> {
         },
     };
     let mut blob: Option<ID3DBlob> = None;
-    let serialized = unsafe { D3D12SerializeVersionedRootSignature(&versioned, &mut blob, None) };
+    let serialized = unsafe {
+        super::native::serialize_versioned(&versioned, (&raw mut blob).cast(), ptr::null_mut())
+    };
     let failure = |code: HRESULT| Failure::new(Phase::RootSignature, code);
-    serialized.map_err(|error| failure(error.code()))?;
+    serialized.ok().map_err(|error| failure(error.code()))?;
     let blob = blob.ok_or_else(|| failure(E_INVALIDARG))?;
     let bytes = unsafe {
         std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
