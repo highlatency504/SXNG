@@ -68,6 +68,14 @@ class AllocationInfo(c.Structure):
     _fields_ = [("size", U64), ("alignment", U64)]
 
 
+class AllocationDesc(c.Structure):
+    _fields_ = TextureDesc._fields_ + [("feedback", U32 * 3)]
+
+
+class AllocationPlacement(c.Structure):
+    _fields_ = [("offset", U64), ("alignment", U64), ("size", U64)]
+
+
 class QueueDesc(c.Structure):
     _fields_ = [("kind", U32), ("priority", c.c_int32), ("flags", U32), ("nodes", U32)]
 
@@ -293,6 +301,54 @@ class XboxDeviceCheck(unittest.TestCase):
                 texture_start = (65536 + native.alignment - 1) & -native.alignment
                 last_start = (texture_start + placed_size + (1 << 22) - 1) & -(1 << 22)
                 self.assertEqual(list(guarded), [0xA9, last_start + 65536, 1 << 22, 0xB7])
+
+    def test_resource_allocation_accounts_for_multisampled_color_and_depth(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 25, PTR, PTR, U32, U32, PTR)
+        out = AllocationInfo()
+        small = TextureDesc(3, 0, 1, 1, 1, 1, 28, 4, 0, 0, 1)
+        query(c.byref(out), device, 1, 1, c.byref(small))
+        self.assertEqual((out.size, out.alignment), (65536, 65536))
+        for texture_format, flags, bytes_per_pixel in ((28, 1, 4), (45, 2, 5)):
+            for samples in (2, 4, 8):
+                with self.subTest(format=texture_format, samples=samples):
+                    texture = TextureDesc(3, 0, 1024, 1024, 1, 1, texture_format, samples, 0, 0, flags)
+                    query(c.byref(out), device, 1, 1, c.byref(texture))
+                    self.assertEqual((out.size, out.alignment),
+                                     (1024 * 1024 * samples * bytes_per_pixel, 65536))
+        for field, value in (("samples", 3), ("mips", 2), ("quality", 1), ("dimension", 4)):
+            with self.subTest(field=field):
+                texture = TextureDesc(3, 0, 64, 64, 1, 1, 28, 4, 0, 0, 1)
+                setattr(texture, field, value)
+                query(c.byref(out), device, 1, 1, c.byref(texture))
+                self.assertEqual((out.size, out.alignment), ((1 << 64) - 1, 0))
+
+    def test_extended_allocation_reports_all_offsets_before_publishing(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 108, PTR, PTR, U32, U32, PTR, PTR)
+        total = AllocationInfo()
+        details = (AllocationPlacement * 3)()
+        aligned = 1 << 22
+        requests = (AllocationDesc * 3)(
+            AllocationDesc(1, 0, 65, 1, 1, 1, 0, 1, 0, 1, 0),
+            AllocationDesc(3, 0, 1, 1, 1, 1, 28, 4, 0, 0, 1),
+            AllocationDesc(1, aligned, 111, 1, 1, 1, 0, 1, 0, 1, 0),
+        )
+        self.assertEqual((c.sizeof(AllocationDesc), c.sizeof(AllocationPlacement)), (64, 24))
+        self.assertEqual(query(c.byref(total), device, 1, 3, requests, details), c.addressof(total))
+        self.assertEqual((total.size, total.alignment), (aligned + 65536, aligned))
+        self.assertEqual(
+            [(entry.offset, entry.alignment, entry.size) for entry in details],
+            [(0, 65536, 65536), (65536, 65536, 65536), (aligned, aligned, 65536)],
+        )
+        query(c.byref(total), device, 1, 3, requests, None)
+        self.assertEqual((total.size, total.alignment), (aligned + 65536, aligned))
+
+        guard = bytes(details)
+        requests[2].width = 0
+        query(c.byref(total), device, 1, 3, requests, details)
+        self.assertEqual((total.size, total.alignment), ((1 << 64) - 1, 0))
+        self.assertEqual(bytes(details), guard)
 
     def test_resource_allocation_handles_empty_invalid_and_overflowing_inputs(self):
         device = self.own(make_device(self.create))
