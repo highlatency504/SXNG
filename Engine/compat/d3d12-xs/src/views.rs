@@ -27,6 +27,8 @@ const PLACED_BUFFER_SRV: u32 = u32::from_le_bytes(*b"pSRV");
 const BUFFER_VIEW: u32 = 1;
 const ACCELERATION_STRUCTURE_VIEW: u32 = 11;
 const TEXTURE2D_VIEW: u32 = 4;
+const TEXTURE2D_MS_VIEW: u32 = D3D12_SRV_DIMENSION_TEXTURE2DMS.0 as u32;
+const TEXTURE2D_MS_ARRAY_VIEW: u32 = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY.0 as u32;
 type Words = [u32; 10];
 type TargetWords = [u32; 6];
 type Record = [u32; 8];
@@ -278,6 +280,8 @@ unsafe fn read_view_words(
         (BUFFER_VIEW, false) => (4, 9),
         (BUFFER_VIEW, true) => (2, 9),
         (TEXTURE2D_VIEW, false) => (4, 8),
+        (TEXTURE2D_MS_VIEW, false) => (4, 4),
+        (TEXTURE2D_MS_ARRAY_VIEW, false) => (4, 6),
         (TEXTURE2D_VIEW, true) => (2, 4),
         (ACCELERATION_STRUCTURE_VIEW, false) if null_resource => (4, 6),
         (dimension, false)
@@ -934,21 +938,34 @@ fn write_texture(
                             .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
                             .read_unaligned()
                     };
-                    if view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D
-                        || !valid_mapping(view.Shader4ComponentMapping)
-                        || desc.is_some_and(|desc| desc.DepthOrArraySize != 1)
-                    {
+                    if !valid_mapping(view.Shader4ComponentMapping) {
                         return None;
                     }
-                    let range = unsafe { view.Anonymous.Texture2D };
-                    let available = mips.checked_sub(range.MostDetailedMip)?;
-                    if available == 0
-                        || range.MipLevels == 0
-                        || (range.MipLevels != u32::MAX && range.MipLevels > available)
-                        || range.PlaneSlice != 0
-                        || range.ResourceMinLODClamp.is_nan()
-                    {
-                        return None;
+                    let samples = desc.map_or(1, |desc| desc.SampleDesc.Count);
+                    let layers = desc.map_or(1, |desc| u32::from(desc.DepthOrArraySize));
+                    match view.ViewDimension {
+                        D3D12_SRV_DIMENSION_TEXTURE2D if samples == 1 && layers == 1 => {
+                            let range = unsafe { view.Anonymous.Texture2D };
+                            let available = mips.checked_sub(range.MostDetailedMip)?;
+                            if available == 0
+                                || range.MipLevels == 0
+                                || (range.MipLevels != u32::MAX && range.MipLevels > available)
+                                || range.PlaneSlice != 0
+                                || range.ResourceMinLODClamp.is_nan()
+                            {
+                                return None;
+                            }
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURE2DMS if samples > 1 && layers == 1 => {}
+                        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY if samples > 1 => {
+                            let range = unsafe { view.Anonymous.Texture2DMSArray };
+                            if range.ArraySize == 0
+                                || range.FirstArraySlice.checked_add(range.ArraySize)? > layers
+                            {
+                                return None;
+                            }
+                        }
+                        _ => return None,
                     }
                     view.Format = format(view.Format)?;
                     Some(view)
@@ -959,7 +976,12 @@ fn write_texture(
                 Some(view) => view.Format,
                 None => desc?.Format,
             };
-            if !texture::supports(device, format, D3D12_FORMAT_SUPPORT1_SHADER_LOAD) {
+            let support = if desc.is_some_and(|desc| desc.SampleDesc.Count > 1) {
+                D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
+            } else {
+                D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+            };
+            if !texture::supports(device, format, support) {
                 return None;
             }
             unsafe {
@@ -1051,27 +1073,44 @@ struct TargetPlan {
     read_only: u32,
 }
 
+enum TargetDimension {
+    Single,
+    Array,
+    Multisample,
+    MultisampleArray,
+}
+
+fn target_dimension(value: u32, depth: bool) -> Option<TargetDimension> {
+    use TargetDimension::*;
+    if depth {
+        match D3D12_DSV_DIMENSION(value as i32) {
+            D3D12_DSV_DIMENSION_TEXTURE2D => Some(Single),
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => Some(Array),
+            D3D12_DSV_DIMENSION_TEXTURE2DMS => Some(Multisample),
+            D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => Some(MultisampleArray),
+            _ => None,
+        }
+    } else {
+        match D3D12_RTV_DIMENSION(value as i32) {
+            D3D12_RTV_DIMENSION_TEXTURE2D => Some(Single),
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY => Some(Array),
+            D3D12_RTV_DIMENSION_TEXTURE2DMS => Some(Multisample),
+            D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => Some(MultisampleArray),
+            _ => None,
+        }
+    }
+}
+
 unsafe fn read_target_words(desc: *const TargetWords, depth: bool) -> Option<TargetWords> {
     let input = desc.cast::<u32>();
     let mut words = [0; 6];
     words[0] = unsafe { input.read_unaligned() };
     words[1] = unsafe { input.add(1).read_unaligned() };
-    let two_dimensional = if depth {
-        DEPTH_TEXTURE2D
-    } else {
-        RENDER_TEXTURE2D
-    };
-    let array = if depth {
-        DEPTH_TEXTURE2D_ARRAY
-    } else {
-        RENDER_TEXTURE2D_ARRAY
-    };
-    let count = if words[1] == two_dimensional {
-        4
-    } else if words[1] == array {
-        6
-    } else {
-        return None;
+    let count = match target_dimension(words[1], depth)? {
+        TargetDimension::Single => 4,
+        TargetDimension::Array => 6,
+        TargetDimension::Multisample => 2 + usize::from(depth),
+        TargetDimension::MultisampleArray => 4 + usize::from(depth),
     };
     for (index, word) in words.iter_mut().enumerate().take(count).skip(2) {
         *word = unsafe { input.add(index).read_unaligned() };
@@ -1117,36 +1156,32 @@ fn plan_target(
                 (0, &words[2..])
             };
             let layers = u32::from(desc.DepthOrArraySize);
-            let array = if depth {
-                DEPTH_TEXTURE2D_ARRAY
-            } else {
-                RENDER_TEXTURE2D_ARRAY
-            };
-            let plane = match (depth, dimension == array) {
-                (false, false) => slice[1],
-                (false, true) => slice[3],
-                (true, _) => 0,
-            };
-            let single = if depth {
-                DEPTH_TEXTURE2D
-            } else {
-                RENDER_TEXTURE2D
-            };
-            let slices_valid = if dimension == array {
-                let (first, count) = (slice[1], slice[2]);
+            let within = |first: u32, count: u32| {
                 count != 0 && first.checked_add(count).is_some_and(|end| end <= layers)
-            } else {
-                dimension == single && layers == 1
             };
-            if !slices_valid
-                || slice[0] >= u32::from(desc.MipLevels)
-                || plane != 0
+            let (mip, valid) = match (
+                desc.SampleDesc.Count > 1,
+                target_dimension(dimension, depth)?,
+            ) {
+                (false, TargetDimension::Single) => {
+                    (slice[0], layers == 1 && (depth || slice[1] == 0))
+                }
+                (false, TargetDimension::Array) => (
+                    slice[0],
+                    within(slice[1], slice[2]) && (depth || slice[3] == 0),
+                ),
+                (true, TargetDimension::Multisample) => (0, layers == 1),
+                (true, TargetDimension::MultisampleArray) => (0, within(slice[0], slice[1])),
+                _ => return None,
+            };
+            if !valid
+                || mip >= u32::from(desc.MipLevels)
                 || flags & !(READ_ONLY_DEPTH | READ_ONLY_STENCIL) != 0
                 || (flags & READ_ONLY_STENCIL != 0 && !texture::has_stencil(format))
             {
                 return None;
             }
-            (format, slice[0], flags)
+            (format, mip, flags)
         }
     };
     let support = if depth {
