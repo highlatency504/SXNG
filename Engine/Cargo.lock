@@ -163,6 +163,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxng-shader-compiler"
+version = "0.1.0"
+
+[[package]]
 name = "sxng-shader-ir"
 version = "0.1.0"
 
