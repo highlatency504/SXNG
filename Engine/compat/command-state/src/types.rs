@@ -93,6 +93,11 @@ pub enum Error {
         previous: CompletionPoint,
     },
     InvalidCompletion,
+    InvalidPublication,
+    PublicationInFlight {
+        resource: ResourceId,
+        previous: CompletionPoint,
+    },
     QueueInFlight,
     Overflow,
     AllocationFailed,
@@ -725,6 +730,19 @@ pub enum ReadbackStatus {
     Pending,
     Ready,
     Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationOutcome {
+    Published,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalVisibility {
+    Pending,
+    Ready,
+    PublicationFailed(CompletionPoint),
 }
 
 #[derive(Debug)]

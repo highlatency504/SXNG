@@ -125,12 +125,22 @@ struct QueueRecord<P> {
     completed: u64,
     frontier: Frontier,
     flights: VecDeque<Flight<P>>,
+    pending_publications: VecDeque<u64>,
+    first_failed_publication: Option<u64>,
 }
 
 #[derive(Clone)]
 pub struct SignalPoint {
     device: u64,
     frontier: Arc<Frontier>,
+}
+
+impl SignalPoint {
+    pub fn points(&self) -> impl Iterator<Item = CompletionPoint> + '_ {
+        self.frontier
+            .iter()
+            .map(|(&queue, &serial)| CompletionPoint { queue, serial })
+    }
 }
 
 pub struct DeviceState<P> {
@@ -153,6 +163,7 @@ pub struct PreparedSubmission<'a, P> {
     allocators: BTreeMap<AllocatorId, Frontier>,
     readback_plan: Vec<PlannedReadback>,
     readbacks: Vec<ReadbackTicket>,
+    publication_required: bool,
 }
 
 impl<P> DeviceState<P> {
@@ -340,6 +351,8 @@ impl<P> DeviceState<P> {
                 completed: 0,
                 frontier: Frontier::new(),
                 flights: VecDeque::new(),
+                pending_publications: VecDeque::new(),
+                first_failed_publication: None,
             },
         );
         Ok(id)
@@ -354,7 +367,8 @@ impl<P> DeviceState<P> {
     }
 
     pub fn release_queue(&mut self, id: QueueId) -> Result<(), Error> {
-        if !self.queue(id)?.flights.is_empty() {
+        let queue = self.queue(id)?;
+        if !queue.flights.is_empty() || !queue.pending_publications.is_empty() {
             return Err(Error::QueueInFlight);
         }
         self.queues.get_mut(&id).unwrap().live = false;
@@ -774,10 +788,42 @@ impl<P> DeviceState<P> {
         Ok(())
     }
 
+    pub fn signal_visibility(&self, signal: &SignalPoint) -> Result<SignalVisibility, Error> {
+        self.check_device(signal.device)?;
+        let mut failure = None;
+        for point in signal.points() {
+            let queue = self.queues.get(&point.queue).ok_or(Error::UnknownQueue)?;
+            if queue.completed < point.serial
+                || queue
+                    .pending_publications
+                    .front()
+                    .is_some_and(|&serial| serial <= point.serial)
+            {
+                return Ok(SignalVisibility::Pending);
+            }
+            if let Some(serial) = queue
+                .first_failed_publication
+                .filter(|&serial| serial <= point.serial)
+            {
+                failure.get_or_insert(CompletionPoint {
+                    queue: point.queue,
+                    serial,
+                });
+            }
+        }
+        Ok(failure.map_or(SignalVisibility::Ready, SignalVisibility::PublicationFailed))
+    }
+
     pub fn is_complete(&self, point: CompletionPoint) -> bool {
         self.queues
             .get(&point.queue)
             .is_some_and(|queue| queue.completed >= point.serial)
+    }
+
+    pub(crate) fn publication_pending(&self, point: CompletionPoint) -> bool {
+        self.queues
+            .get(&point.queue)
+            .is_some_and(|queue| queue.pending_publications.contains(&point.serial))
     }
 
     pub(crate) fn ordered(
@@ -891,6 +937,7 @@ impl<P> DeviceState<P> {
             allocators: allocator_updates,
             readback_plan,
             readbacks,
+            publication_required: false,
         })
     }
 
@@ -934,6 +981,29 @@ impl<P> DeviceState<P> {
         })
     }
 
+    pub fn finish_publication(
+        &mut self,
+        point: CompletionPoint,
+        outcome: PublicationOutcome,
+    ) -> Result<(), Error> {
+        self.queue(point.queue)?;
+        let queue = self.queues.get_mut(&point.queue).unwrap();
+        if point.serial > queue.completed {
+            return Err(Error::InvalidCompletion);
+        }
+        let index = queue
+            .pending_publications
+            .iter()
+            .position(|&serial| serial == point.serial)
+            .ok_or(Error::InvalidPublication)?;
+        queue.pending_publications.remove(index);
+        if outcome == PublicationOutcome::Failed {
+            let earliest = queue.first_failed_publication.get_or_insert(point.serial);
+            *earliest = (*earliest).min(point.serial);
+        }
+        Ok(())
+    }
+
     pub fn pending_submissions(&self, queue: QueueId) -> Result<usize, Error> {
         Ok(self.queue(queue)?.flights.len())
     }
@@ -946,6 +1016,23 @@ impl<P> PreparedSubmission<'_, P> {
 
     pub fn readback_plan(&self) -> &[PlannedReadback] {
         &self.readback_plan
+    }
+
+    pub fn require_publication(&mut self) -> Result<(), Error> {
+        if self.readbacks.is_empty() {
+            return Err(Error::InvalidPublication);
+        }
+        if !self.publication_required {
+            self.device
+                .queues
+                .get_mut(&self.point.queue)
+                .unwrap()
+                .pending_publications
+                .try_reserve(1)
+                .map_err(|_| Error::AllocationFailed)?;
+            self.publication_required = true;
+        }
+        Ok(())
     }
 
     pub fn commit(self, retained: P) -> CompletionPoint {
@@ -965,6 +1052,9 @@ impl<P> PreparedSubmission<'_, P> {
         let queue = self.device.queues.get_mut(&self.point.queue).unwrap();
         queue.submitted = self.point.serial;
         queue.frontier = self.frontier;
+        if self.publication_required {
+            queue.pending_publications.push_back(self.point.serial);
+        }
         queue.flights.push_back(Flight {
             serial: self.point.serial,
             retained,

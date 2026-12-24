@@ -156,6 +156,16 @@ impl<'a, P> Batch<'a, P> {
     ) -> Result<(), Error> {
         let record = self.view(id)?;
         if mode.writes()
+            && let Some(ticket) = record.readback_versions.iter().find(|ticket| {
+                ticket.range.overlaps(range) && self.device.publication_pending(ticket.point)
+            })
+        {
+            return Err(Error::PublicationInFlight {
+                resource: id,
+                previous: ticket.point,
+            });
+        }
+        if mode.writes()
             && let Some(previous) = record.usage.writer
             && !self
                 .device
