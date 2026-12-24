@@ -151,6 +151,7 @@ static VTABLE: Vtable<24> = {
     slots[6] = set_name as *const ();
     slots[7] = get_device as *const ();
     slots[8] = reset as *const ();
+    slots[9] = set_allocation_callback as *const ();
     Vtable(slots)
 };
 
@@ -289,5 +290,13 @@ unsafe extern "system" fn reset(this: *const Allocator) -> i32 {
     resources.uploads.clear();
     resources.shader_work.clear();
     resources.bvh_inactive.clear();
+    S_OK
+}
+
+extern "system" fn set_allocation_callback(
+    _this: *const Allocator,
+    _callback: *const c_void,
+    _context: *mut c_void,
+) -> i32 {
     S_OK
 }
