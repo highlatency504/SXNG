@@ -10,28 +10,29 @@ Without acceleration structure support, `host::prebuild` reports zero result and
 
 ## Build descriptions
 
-A `Build` holds build flags and either bottom-level geometries or a top-level instance count and address. Geometries are triangles or boxes with geometry flags. `host::read_inputs` reads a `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS` in the Windows x64 layout, including array and pointer-array geometry layouts.
+A `Build` holds build flags and either bottom-level geometries or a top-level instance count and address. Geometries are triangles or boxes with geometry flags. `host::read_inputs` reads a `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS` in the Windows x64 layout, including array and pointer-array geometry layouts. Vertex and box strides use the low 32 bits of their field, as in Windows D3D12. A stride may be zero or smaller than the element.
 
 | Rule | Result |
 | --- | --- |
 | Build flags other than allow update, allow compaction, fast trace, fast build, minimize memory and perform update | `Unsupported` |
-| Fast trace together with fast build; perform update without allow update | `Invalid` |
+| Fast trace together with fast build | `Invalid` |
 | Geometry flags other than opaque and no duplicate any-hit | `Unsupported` |
 | A bottom level mixing triangles and boxes | `Invalid` |
 | Vertex formats: R32G32, R32G32B32, R16G16 and R16G16B16A16 float, R16G16 and R16G16B16A16 snorm; with tier 1.1 also R16G16B16A16 and R16G16 unorm, R10G10B10A2 unorm, R8G8B8A8 and R8G8 unorm and snorm | Other formats are `Invalid`; tier 1.1 formats on tier 1.0 are `Unsupported` |
 | Index formats: none, R16_UINT, R32_UINT | Others are `Invalid` |
 | Non-indexed vertex counts and index counts are multiples of 3; index data requires an index format; indexed geometry requires vertices | `Invalid` |
 | Vertex address and stride aligned to the component size, index address to the index size, transform to 16 bytes, boxes and box stride to 8 bytes, instance descriptions to 16 bytes | `Misaligned` |
-| Box stride at least 24 bytes when there is more than one box | `Invalid` |
 | At most 2²⁴ instances, 2²⁴ geometries and 2²⁹ primitives | `Limit` |
 
-`Build::resolve` translates every guest address through an `AddressSpace` with the exact extent the build reads: 48 bytes of transform, `count × size` bytes of indices, `(count − 1) × stride + element` bytes of vertices and `(count − 1) × stride + 24` bytes of boxes. An untranslated range returns `Unmapped` with its field. Top-level builds are resolved through instance rewriting.
+`Build::resolve` translates every guest address through an `AddressSpace` with the exact extent the build reads: 48 bytes of transform, `count × size` bytes of indices, `(count − 1) × stride + element` bytes of vertices, where formats with an ignored fourth component read 6 or 3 bytes per vertex and `(count − 1) × stride + 24` bytes of boxes. An untranslated range returns `Unmapped` with its field. Top-level builds are resolved through instance rewriting.
 
 ## Structure memory
 
 Structure memory consists of blocks: guest address ranges backed by host buffers in the acceleration structure state, both 256-byte aligned and not overlapping. `host::structure_buffer` creates such a buffer. A structure is placed at a 256-byte aligned guest address inside a block, with at least the host prebuild result size before the block ends; otherwise placement returns `Misaligned`, `Unmapped` or `TooSmall`. Guests size their structures with the host prebuild sizes.
 
-`Registry::record` places a build and returns the host destination. A new structure replaces every structure whose range it overlaps. An update needs a source structure of the same level that was built with allow update and has the same flags apart from perform update; otherwise it returns `NoStructure` or `Invalid`. `Registry::copy` places a clone of a structure, keeping its level, flags and held blocks. `Registry::compact` does the same for a compaction and requires a structure built with allow compaction and a nonzero compacted size; `Registry::compactable` returns the host address to query.
+A size query happens before the guest has placed its data, so `host::prebuild` applies only the rules that do not depend on addresses. It gives the host a fixed nonzero address for every buffer the build will read. A transform is present when its address is not zero.
+
+`Registry::record` places a build and returns the host destination. A new structure replaces every structure whose range it overlaps. An update needs a source structure of the same level that was built with allow update and has the same flags apart from allow update and perform update; otherwise it returns `NoStructure` or `Invalid`. An update without allow update is the last one. An updated structure keeps the size of its source, which can be a compacted size, and replaces its source in place or lies outside it. Any other overlap returns `Overlap`, also for copies and compactions. `Registry::copy` places a clone of a structure, keeping its level, flags and held blocks. `Registry::compact` does the same for a compaction and requires a structure built with allow compaction and a nonzero compacted size; `Registry::compactable` returns the host address to query.
 
 ## Instances
 

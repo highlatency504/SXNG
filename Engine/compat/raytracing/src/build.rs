@@ -11,6 +11,7 @@ pub const TRANSFORM_ALIGNMENT: u64 = 16;
 pub const TRANSFORM_SIZE: u64 = 48;
 pub const BOX_SIZE: u64 = 24;
 pub const BOX_ALIGNMENT: u64 = 8;
+pub const PLACEHOLDER: u64 = 0x1_0000;
 pub const MAX_INSTANCES: u64 = 1 << 24;
 pub const MAX_GEOMETRIES: u64 = 1 << 24;
 pub const MAX_PRIMITIVES: u64 = 1 << 29;
@@ -115,11 +116,11 @@ fn vertex_format(format: u32) -> Option<VertexFormat> {
         format::R32G32_FLOAT => (4, 8, Feature::Structures),
         format::R32G32B32_FLOAT => (4, 12, Feature::Structures),
         format::R16G16_FLOAT | format::R16G16_SNORM => (2, 4, Feature::Structures),
-        format::R16G16B16A16_FLOAT | format::R16G16B16A16_SNORM => (2, 8, Feature::Structures),
-        format::R16G16B16A16_UNORM => (2, 8, Feature::ExtendedVertexFormats),
+        format::R16G16B16A16_FLOAT | format::R16G16B16A16_SNORM => (2, 6, Feature::Structures),
+        format::R16G16B16A16_UNORM => (2, 6, Feature::ExtendedVertexFormats),
         format::R16G16_UNORM => (2, 4, Feature::ExtendedVertexFormats),
         format::R10G10B10A2_UNORM => (4, 4, Feature::ExtendedVertexFormats),
-        format::R8G8B8A8_UNORM | format::R8G8B8A8_SNORM => (1, 4, Feature::ExtendedVertexFormats),
+        format::R8G8B8A8_UNORM | format::R8G8B8A8_SNORM => (1, 3, Feature::ExtendedVertexFormats),
         format::R8G8_UNORM | format::R8G8_SNORM => (1, 2, Feature::ExtendedVertexFormats),
         _ => return None,
     };
@@ -155,6 +156,10 @@ fn span(count: u64, stride: u64, element: u64) -> Result<u64, Error> {
         .ok_or(Error::Invalid("geometry extent"))
 }
 
+fn placeholder(present: bool) -> u64 {
+    if present { PLACEHOLDER } else { 0 }
+}
+
 impl Triangles {
     fn primitives(&self) -> u64 {
         if self.index_format == format::UNKNOWN {
@@ -164,7 +169,7 @@ impl Triangles {
         }
     }
 
-    fn validate(&self, support: &Support) -> Result<(), Error> {
+    fn validate_layout(&self, support: &Support) -> Result<(), Error> {
         let vertex = vertex_format(self.vertex_format).ok_or(Error::Invalid("vertex format"))?;
         support.require(vertex.feature)?;
         match index_size(self.index_format)? {
@@ -176,24 +181,43 @@ impl Triangles {
                     return Err(Error::Invalid("vertex count that is not a multiple of 3"));
                 }
             }
-            Some(size) => {
+            Some(_) => {
                 if !self.index_count.is_multiple_of(3) {
                     return Err(Error::Invalid("index count that is not a multiple of 3"));
                 }
-                if self.index_count > 0 && (self.indices == 0 || self.vertex_count == 0) {
+                if self.index_count > 0 && self.vertex_count == 0 {
                     return Err(Error::Invalid(
                         "indexed geometry without index or vertex data",
                     ));
                 }
-                aligned("index buffer", self.indices, size)?;
             }
+        }
+        aligned("vertex stride", self.vertices.stride, vertex.component)
+    }
+
+    fn validate_addresses(&self) -> Result<(), Error> {
+        let vertex = vertex_format(self.vertex_format).ok_or(Error::Invalid("vertex format"))?;
+        if let Some(size) = index_size(self.index_format)? {
+            if self.index_count > 0 && self.indices == 0 {
+                return Err(Error::Invalid(
+                    "indexed geometry without index or vertex data",
+                ));
+            }
+            aligned("index buffer", self.indices, size)?;
         }
         if self.vertex_count > 0 && self.vertices.address == 0 {
             return Err(Error::Invalid("vertex buffer address"));
         }
         aligned("vertex buffer", self.vertices.address, vertex.component)?;
-        aligned("vertex stride", self.vertices.stride, vertex.component)?;
         aligned("transform", self.transform, TRANSFORM_ALIGNMENT)
+    }
+
+    fn with_placeholders(&self) -> Self {
+        let mut sized = *self;
+        sized.transform = placeholder(self.transform != 0);
+        sized.indices = placeholder(self.index_format != format::UNKNOWN);
+        sized.vertices.address = placeholder(self.vertex_count > 0);
+        sized
     }
 
     fn resolve(&self, space: &dyn AddressSpace) -> Result<Self, Error> {
@@ -224,21 +248,27 @@ impl Triangles {
 }
 
 impl Boxes {
-    fn validate(&self) -> Result<(), Error> {
+    fn validate_layout(&self) -> Result<(), Error> {
         if self.count > MAX_PRIMITIVES {
             return Err(Error::Limit {
                 field: "box count",
                 maximum: MAX_PRIMITIVES,
             });
         }
+        aligned("box stride", self.boxes.stride, BOX_ALIGNMENT)
+    }
+
+    fn validate_addresses(&self) -> Result<(), Error> {
         if self.count > 0 && self.boxes.address == 0 {
             return Err(Error::Invalid("box buffer address"));
         }
-        if self.count > 1 && self.boxes.stride < BOX_SIZE {
-            return Err(Error::Invalid("box stride smaller than a box"));
-        }
-        aligned("box buffer", self.boxes.address, BOX_ALIGNMENT)?;
-        aligned("box stride", self.boxes.stride, BOX_ALIGNMENT)
+        aligned("box buffer", self.boxes.address, BOX_ALIGNMENT)
+    }
+
+    fn with_placeholders(&self) -> Self {
+        let mut sized = *self;
+        sized.boxes.address = placeholder(self.count > 0);
+        sized
     }
 
     fn resolve(&self, space: &dyn AddressSpace) -> Result<Self, Error> {
@@ -288,6 +318,24 @@ impl Build {
     }
 
     pub fn validate(&self, support: &Support) -> Result<(), Error> {
+        self.validate_layout(support)?;
+        match &self.level {
+            Level::Top { count, instances } => {
+                if *count > 0 && *instances == 0 {
+                    return Err(Error::Invalid("instance description address"));
+                }
+                aligned("instance descriptions", *instances, INSTANCE_ALIGNMENT)
+            }
+            Level::Bottom(geometries) => geometries.iter().try_for_each(|geometry| match &geometry
+                .shape
+            {
+                Shape::Triangles(triangles) => triangles.validate_addresses(),
+                Shape::Boxes(boxes) => boxes.validate_addresses(),
+            }),
+        }
+    }
+
+    pub fn validate_layout(&self, support: &Support) -> Result<(), Error> {
         support.require(Feature::Structures)?;
         if self.flags & !flags::BUILD != 0 {
             return Err(Error::Unsupported("build flags"));
@@ -298,21 +346,15 @@ impl Build {
                 "build flags preferring both fast trace and fast build",
             ));
         }
-        if self.is_update() && self.flags & flags::ALLOW_UPDATE == 0 {
-            return Err(Error::Invalid("update without ALLOW_UPDATE"));
-        }
         match &self.level {
-            Level::Top { count, instances } => {
+            Level::Top { count, .. } => {
                 if *count as u64 > MAX_INSTANCES {
                     return Err(Error::Limit {
                         field: "instance count",
                         maximum: MAX_INSTANCES,
                     });
                 }
-                if *count > 0 && *instances == 0 {
-                    return Err(Error::Invalid("instance description address"));
-                }
-                aligned("instance descriptions", *instances, INSTANCE_ALIGNMENT)
+                Ok(())
             }
             Level::Bottom(geometries) => {
                 if geometries.len() as u64 > MAX_GEOMETRIES {
@@ -333,8 +375,8 @@ impl Build {
                         return Err(Error::Unsupported("geometry flags"));
                     }
                     match &geometry.shape {
-                        Shape::Triangles(triangles) => triangles.validate(support)?,
-                        Shape::Boxes(boxes) => boxes.validate()?,
+                        Shape::Triangles(triangles) => triangles.validate_layout(support)?,
+                        Shape::Boxes(boxes) => boxes.validate_layout()?,
                     }
                 }
                 if self.primitives() > MAX_PRIMITIVES {
@@ -369,6 +411,33 @@ impl Build {
             flags: self.flags,
             level: Level::Bottom(geometries),
         })
+    }
+
+    pub fn with_placeholders(&self) -> Self {
+        let level = match &self.level {
+            Level::Top { count, .. } => Level::Top {
+                count: *count,
+                instances: placeholder(*count > 0),
+            },
+            Level::Bottom(geometries) => Level::Bottom(
+                geometries
+                    .iter()
+                    .map(|geometry| Geometry {
+                        flags: geometry.flags,
+                        shape: match &geometry.shape {
+                            Shape::Triangles(triangles) => {
+                                Shape::Triangles(triangles.with_placeholders())
+                            }
+                            Shape::Boxes(boxes) => Shape::Boxes(boxes.with_placeholders()),
+                        },
+                    })
+                    .collect(),
+            ),
+        };
+        Self {
+            flags: self.flags,
+            level,
+        }
     }
 
     pub fn with_instances(&self, instances: u64) -> Self {

@@ -73,6 +73,10 @@ fn push_unique<B>(holds: &mut Holds<B>, allocation: &Arc<Allocation<B>>) {
     }
 }
 
+fn overlaps(first: u64, first_size: u64, second: u64, second_size: u64) -> bool {
+    first < second.saturating_add(second_size) && second < first.saturating_add(first_size)
+}
+
 impl<B> Registry<B> {
     pub fn add_block(
         &mut self,
@@ -159,13 +163,13 @@ impl<B> Registry<B> {
         source: Option<u64>,
         holds: Holds<B>,
     ) -> Result<u64, Error> {
-        if build_flags & flags::PERFORM_UPDATE != 0 {
+        let size = if build_flags & flags::PERFORM_UPDATE != 0 {
             let source = source.ok_or(Error::Invalid("update without a source structure"))?;
             let previous = self
                 .structures
                 .get(&source)
                 .ok_or(Error::NoStructure { address: source })?;
-            let unchanged = flags::BUILD & !flags::PERFORM_UPDATE;
+            let unchanged = flags::BUILD & !(flags::PERFORM_UPDATE | flags::ALLOW_UPDATE);
             if previous.kind != kind
                 || previous.flags & flags::ALLOW_UPDATE == 0
                 || previous.flags & unchanged != build_flags & unchanged
@@ -174,7 +178,13 @@ impl<B> Registry<B> {
                     "update that does not match its source structure",
                 ));
             }
-        }
+            if address != source && overlaps(source, previous.size, address, previous.size) {
+                return Err(Error::Overlap { address });
+            }
+            previous.size
+        } else {
+            size
+        };
         let (block, host) = self.place(address, size)?;
         let structure = Structure {
             kind,
@@ -220,6 +230,11 @@ impl<B> Registry<B> {
             .get(&source)
             .cloned()
             .ok_or(Error::NoStructure { address: source })?;
+        if overlaps(source, previous.size, destination, size) {
+            return Err(Error::Overlap {
+                address: destination,
+            });
+        }
         let (block, host) = self.place(destination, size)?;
         let source_host = previous.host;
         self.insert(

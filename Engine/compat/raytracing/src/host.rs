@@ -109,8 +109,8 @@ pub fn prebuild(
     if !support.allows(Feature::Structures) {
         return Ok(Prebuild::NONE);
     }
-    build.validate(support)?;
-    let inputs = inputs(build);
+    build.validate_layout(support)?;
+    let inputs = inputs(&build.with_placeholders());
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs.inputs, &mut info) };
     Ok(Prebuild {
@@ -362,6 +362,10 @@ pub fn inactive_structure(
     })
 }
 
+fn used_stride(value: u64) -> u64 {
+    value & u32::MAX as u64
+}
+
 unsafe fn read_geometry(desc: *const D3D12_RAYTRACING_GEOMETRY_DESC) -> Result<Geometry, Error> {
     if desc.is_null() || !desc.is_aligned() {
         return Err(Error::Invalid("geometry description pointer"));
@@ -380,7 +384,7 @@ unsafe fn read_geometry(desc: *const D3D12_RAYTRACING_GEOMETRY_DESC) -> Result<G
                 vertex_count: triangles.VertexCount,
                 vertices: Strided {
                     address: triangles.VertexBuffer.StartAddress,
-                    stride: triangles.VertexBuffer.StrideInBytes,
+                    stride: used_stride(triangles.VertexBuffer.StrideInBytes),
                 },
             })
         }
@@ -390,7 +394,7 @@ unsafe fn read_geometry(desc: *const D3D12_RAYTRACING_GEOMETRY_DESC) -> Result<G
                 count: boxes.AABBCount,
                 boxes: Strided {
                     address: boxes.AABBs.StartAddress,
-                    stride: boxes.AABBs.StrideInBytes,
+                    stride: used_stride(boxes.AABBs.StrideInBytes),
                 },
             })
         }
