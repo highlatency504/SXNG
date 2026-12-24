@@ -164,6 +164,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxng-raytracing"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "sxng-shader-compiler"
 version = "0.1.0"
 
