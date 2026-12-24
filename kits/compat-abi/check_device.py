@@ -9,7 +9,8 @@ from time import sleep
 import unittest
 import uuid
 
-from check_abi import HR, INVALID_ARGUMENT, NO_INTERFACE, NOT_IMPLEMENTED, OK, OUT, PTR, U32, bind
+from check_abi import HR, INVALID_ARGUMENT, NO_INTERFACE, NOT_IMPLEMENTED, OK, OUT, PTR, TextureDesc, U32, U64, bind
+from check_xg import LayoutOut
 
 
 DIRECTORY = None
@@ -60,6 +61,10 @@ class FeatureLevels(c.Structure):
 class HeapProperties(c.Structure):
     _fields_ = [("kind", U32), ("cpu_pages", U32), ("pool", U32),
                 ("creation_nodes", U32), ("visible_nodes", U32)]
+
+
+class AllocationInfo(c.Structure):
+    _fields_ = [("size", U64), ("alignment", U64)]
 
 
 class QueueDesc(c.Structure):
@@ -191,6 +196,55 @@ class XboxDeviceCheck(unittest.TestCase):
                               rejected.creation_nodes, rejected.visible_nodes), (4, 0, 0, 0, 0))
         finally:
             self.assertEqual(method(device, 2, U32)(device), 0)
+
+    def test_resource_allocation_uses_xg_layout_and_ordered_alignment(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 25, PTR, PTR, U32, U32, PTR)
+        xg = c.WinDLL(str(DIRECTORY / "xg_xs.dll"))
+        create = bind(xg, "XGCreateTextureComputer", HR, c.POINTER(TextureDesc), OUT)
+        first = TextureDesc(1, 0, 65, 1, 1, 1, 0, 1, 0, 1, 0)
+        last = TextureDesc(1, 1 << 22, 111, 1, 1, 1, 0, 1, 0, 1, 0)
+        self.assertEqual(c.sizeof(TextureDesc), 56)
+        self.assertEqual(c.sizeof(AllocationInfo), 16)
+        for layout, flags in ((0, 0x100005), (0x105, 0)):
+            with self.subTest(layout=layout, flags=flags):
+                texture = TextureDesc(3, 0, 1600, 900, 1, 1, 28, 1, 0, layout, flags)
+                xg_input = TextureDesc.from_buffer_copy(texture)
+                xg_input.flags &= 3
+                computer = PTR()
+                self.assertEqual(create(c.byref(xg_input), c.byref(computer)), OK)
+                try:
+                    native = LayoutOut()
+                    self.assertEqual(method(computer, 2, HR, PTR)(computer, c.byref(native)), OK)
+                finally:
+                    method(computer, 1, U32)(computer)
+                self.assertGreater(native.size, 0)
+                placed_size = (native.size + native.alignment - 1) & -native.alignment
+                single = AllocationInfo()
+                self.assertEqual(query(c.byref(single), device, 1, 1, c.byref(texture)), c.addressof(single))
+                self.assertEqual((single.size, single.alignment), (placed_size, max(native.alignment, 65536)))
+                items = (TextureDesc * 3)(first, texture, last)
+                unaligned = c.create_string_buffer(c.sizeof(items) + 1)
+                c.memmove(c.addressof(unaligned) + 1, items, c.sizeof(items))
+                guarded = (U64 * 4)(0xA9, 0, 0, 0xB7)
+                result = c.byref(guarded, 8)
+                self.assertEqual(query(result, device, 0, 3, c.byref(unaligned, 1)), c.cast(result, PTR).value)
+                texture_start = (65536 + native.alignment - 1) & -native.alignment
+                last_start = (texture_start + placed_size + (1 << 22) - 1) & -(1 << 22)
+                self.assertEqual(list(guarded), [0xA9, last_start + 65536, 1 << 22, 0xB7])
+
+    def test_resource_allocation_handles_empty_invalid_and_overflowing_inputs(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 25, PTR, PTR, U32, U32, PTR)
+        result = AllocationInfo()
+        query(c.byref(result), device, 0, 0, None)
+        self.assertEqual((result.size, result.alignment), (0, 65536))
+        limit = (1 << 64) - 1
+        desc = TextureDesc(1, 0, limit, 1, 1, 1, 0, 1, 0, 1, 0)
+        for mask, item in ((0, None), (0, c.byref(desc)), (2, c.byref(desc))):
+            query(c.byref(result), device, mask, 1, item)
+            self.assertEqual((result.size, result.alignment), (limit, 0))
+        self.assertIsNone(query(None, device, 0, 1, c.byref(desc)))
 
     def test_command_queue_rejects_bad_requests_and_clears_the_output(self):
         device = make_device(self.create)
