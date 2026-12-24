@@ -3,6 +3,7 @@ param(
     [string]$SxngRoot,
     [string]$ToolsPath,
     [string]$Case,
+    [string]$Inspect,
     [switch]$Warp
 )
 
@@ -56,6 +57,7 @@ $release = Join-Path $buildTarget "$target/release"
 $arguments = @('--tools', $ToolsPath, '--rustc', $rustc, '--bin', $release)
 if ($Warp) { $arguments += '--warp' }
 if ($Case) { $arguments += '--case', $Case }
+if ($Inspect) { $arguments += '--inspect', (Resolve-Path -LiteralPath $Inspect).ProviderPath }
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = Join-Path $release 'sxng-guest-shader-lab.exe'
 $start.UseShellExecute = $false

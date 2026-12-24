@@ -13,6 +13,7 @@ mod fixture;
 #[path = "../../pipeline/src/gpu.rs"]
 mod gpu;
 mod host;
+mod inspect;
 mod native;
 #[allow(dead_code)]
 #[path = "../../pipeline/src/stream.rs"]
@@ -45,7 +46,7 @@ const CASES: [(&str, Case); 3] = [
 
 fn main() -> Result<()> {
     let mut warp = false;
-    let mut paths: [Option<PathBuf>; 3] = [None, None, None];
+    let mut paths: [Option<PathBuf>; 4] = Default::default();
     let mut filter = None;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
@@ -61,14 +62,19 @@ fn main() -> Result<()> {
             Some("--bin") => 0,
             Some("--tools") => 1,
             Some("--rustc") => 2,
+            Some("--inspect") => 3,
             _ => bail!("unknown argument {}", argument.display()),
         };
         paths[slot] = arguments.next().map(PathBuf::from);
     }
-    let [bin, tools, rustc] = paths;
+    let [bin, tools, rustc, containers] = paths;
+    let validator = Validator::open(&tools.context("--tools <directory with dxil.dll>")?)?;
+    if let Some(containers) = containers {
+        return inspect::run(&containers, &validator);
+    }
     let mut lab = Lab {
         assembler: Assembler::new(rustc.unwrap_or_else(|| "rustc".into())),
-        validator: Validator::open(&tools.context("--tools <directory with dxil.dll>")?)?,
+        validator,
         api: Api::load(&bin.context("--bin <directory with sxng_pipeline.dll>")?)?,
         gpu: Gpu::open(warp)?,
     };

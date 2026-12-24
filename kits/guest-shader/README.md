@@ -8,7 +8,9 @@ Run from the lab checkout with the corresponding product checkout, the pinned Ru
 
 The kit checks formatting, treats Clippy warnings as errors, builds the product crates and the pipeline module, and runs every case on the hardware adapter. Pass `-Warp` for the software adapter, `-Case <name>` for one case and `-ToolsPath` to select another directory with `dxcompiler.dll` and `dxil.dll`.
 
-All containers are synthetic. The kit assembles the programs with the LLVM assembler of the pinned Rust toolchain, packs them with their root layout and signatures, and passes them through `guest-shader`, `shader-translator`, `shader-compiler` and `sxng_pipeline.dll`. Every shader passes the SDK validator before it executes.
+`-Inspect <directory>` runs no case. It links, translates and validates every container file in a local directory and prints how many programs of each stage reached each outcome. Keep such files and reports outside Git.
+
+All containers of the cases are synthetic. The kit assembles the programs with the LLVM assembler of the pinned Rust toolchain, packs them with their root layout and signatures, and passes them through `guest-shader`, `shader-translator`, `shader-compiler` and `sxng_pipeline.dll`. Every shader passes the SDK validator before it executes.
 
 | Case | Evidence |
 | --- | --- |
