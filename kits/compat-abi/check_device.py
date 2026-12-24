@@ -89,6 +89,16 @@ class XboxDeviceCheck(unittest.TestCase):
         self.addCleanup(method(obj, 2, U32), obj)
         return obj
 
+    def test_optional_pipeline_queries_allow_guest_fallback(self):
+        device = self.own(make_device(self.create))
+        for slot in (57, 67):
+            with self.subTest(slot=slot):
+                query = method(device, slot, HR, PTR, PTR, OUT)
+                out = PTR(1)
+                self.assertEqual(query(device, None, None, c.byref(out)), NOT_IMPLEMENTED)
+                self.assertIsNone(out.value)
+                self.assertEqual(query(device, None, None, None), NOT_IMPLEMENTED)
+
     def test_graphics_page_pool_requires_contiguous_mapped_backing(self):
         xmem = self.modules[0]
         count_ptr = c.POINTER(c.c_size_t)

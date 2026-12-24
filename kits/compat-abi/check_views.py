@@ -417,12 +417,26 @@ class DescriptorCompute(unittest.TestCase):
                          (0x12345678,) + (0,) * (result_words - 1))
 
     def test_shader_reads_copied_cbv_and_srv_and_writes_uav(self):
+        self.check_copied_buffer_views(False)
+
+    def test_create_compute_pipeline_x_executes_the_same_shader(self):
+        self.check_copied_buffer_views(True)
+
+    def check_copied_buffer_views(self, extended):
         self.assertEqual(c.sizeof(Transition), 32)
         device = self.device
         root = self.root_signature()
         shader = compile_shader()
         desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
-        program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
+        if extended:
+            create = method(device, 62, HR, PTR, U32, PTR, PTR, OUT)
+            rejected = PTR(1)
+            self.assertEqual(create(device, c.byref(desc), 1, None, guid(PIPELINE), c.byref(rejected)),
+                             NOT_IMPLEMENTED)
+            self.assertIsNone(rejected.value)
+            program = self.create_object(62, PIPELINE, (PTR, U32, PTR), c.byref(desc), 0, None)
+        else:
+            program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
         byte_count = ARRAY_LENGTH * c.sizeof(U32)
         input_start, output_start = 17, 5
         constants = self.buffer(512, 2, 0xAC3)
