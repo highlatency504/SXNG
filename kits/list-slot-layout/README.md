@@ -5,9 +5,12 @@ This kit is a CPU-only check of the method positions that a guest uses on D3D12.
 ```powershell
 python -B kits/list-slot-layout/check.py
 python -B kits/list-slot-layout/check.py --sxng-root ../SXNG --calls <file>
+python -B kits/list-slot-layout/check.py --sxng-root ../SXNG --expect-layout 2
 ```
 
 The unit tests check that the table follows the insertion rule, that the classifier recognises each layout, a mixed table and a misplaced method, and that each synthetic caller reaches the intended methods through a table of its own layout. `--sxng-root` reads the `static VTABLE` blocks of the adapter's command list and queue and reports, for every assigned slot from the insertion point on, which layout it agrees with. It then runs the caller of each layout through the adapter table. `--calls` writes both callers as JSON: method, slot, byte offset and argument shape of every call from the insertion point on, for a native caller or a trace comparison. The kit does not change the adapter.
+
+`--expect-layout` fails when either table uses a different, mixed or misplaced layout. Lab CI requires layout 2 for both interfaces.
 
 ## Baseline before the indirect execution fix
 

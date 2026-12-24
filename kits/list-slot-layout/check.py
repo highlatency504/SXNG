@@ -246,13 +246,17 @@ class SyntheticCaller(unittest.TestCase):
                 parse_adapter(source_text.replace("EXECUTE_SLOT", "UNKNOWN_SLOT"), source)
 
 
-def report(root):
+def report(root, expected_layout):
     """Print the classification and both callers for the adapter tables under `root`."""
+    matches = True
     for interface in INTERFACES:
         source = root / SOURCES[interface]
         table = parse_adapter(source.read_text(encoding="utf-8"), source)
         verdict, rows, unmapped = classify(interface, table)
         print(f"{interface}: {len(table)} slots, {verdict}")
+        if expected_layout is not None and verdict != f"layout {expected_layout}":
+            print(f"{interface}: expected layout {expected_layout}", file=sys.stderr)
+            matches = False
         insertion = LAYOUTS[interface]["insertion"]
         for slot, method, agrees in rows:
             if slot >= insertion:
@@ -265,13 +269,23 @@ def report(root):
             failed = {m: o for m, o in outcomes.items() if o[1] != "intended"}
             print(f"  layout {layout} caller: {len(outcomes) - len(failed)} intended"
                   + "".join(f"; {m} at {s}: {o}" for m, (s, o) in failed.items()))
+            if layout == expected_layout:
+                missing = set(failed).intersection(adapter_methods(interface).values())
+                if missing:
+                    print(f"{interface}: missing required methods: {', '.join(sorted(missing))}",
+                          file=sys.stderr)
+                    matches = False
+    return matches
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--sxng-root", type=Path, help="product checkout whose adapter tables are classified")
+    parser.add_argument("--expect-layout", type=int, choices=(1, 2), help="required adapter layout in both tables")
     parser.add_argument("--calls", type=Path, help="write the synthetic caller of each layout as JSON")
     args, rest = parser.parse_known_args()
+    if args.expect_layout is not None and args.sxng_root is None:
+        parser.error("--expect-layout requires --sxng-root")
     result = unittest.main(argv=[sys.argv[0], "-v", *rest], exit=False).result
     if not result.wasSuccessful():
         return 1
@@ -280,8 +294,8 @@ def main():
                   for interface in INTERFACES}
         args.calls.write_text(json.dumps(script, indent=1) + "\n", encoding="utf-8")
         print(f"caller written to {args.calls}")
-    if args.sxng_root:
-        report(args.sxng_root)
+    if args.sxng_root and not report(args.sxng_root, args.expect_layout):
+        return 1
     return 0
 
 
