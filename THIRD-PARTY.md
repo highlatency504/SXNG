@@ -16,8 +16,14 @@ SXNG's own code is under [MIT](LICENSE). Third-party components retain their lic
 | windows and windows-core 0.62.2; windows-sys 0.61.2; windows-collections 0.3.2; windows-future 0.3.2 | MIT OR Apache-2.0 |
 | windows-implement 0.60.2; windows-interface 0.59.3; windows-link 0.2.1; windows-numerics 0.3.1; windows-result 0.4.1; windows-strings 0.5.1; windows-threading 0.2.1 | MIT OR Apache-2.0 |
 | cc 1.15.0; find-msvc-tools 0.1.18; shlex 2.0.1 | MIT OR Apache-2.0 |
+| [miniz_oxide 0.9.1](https://github.com/Frommi/miniz_oxide) | MIT OR Zlib OR Apache-2.0 |
+| [adler2 2.0.1](https://github.com/oyvindln/adler2) | 0BSD OR MIT OR Apache-2.0 |
 
 The lockfile includes procedural macros and build dependencies. Exact license texts are available from the source packages at their locked versions.
+
+## Shader instruction tables
+
+Operation names and opcode numbers in `Engine/compat/shader-ir` are extracted from LLVM 22.1.8 under Apache-2.0 WITH LLVM-exception. The crate includes its [provenance record](Engine/compat/shader-ir/PROVENANCE.md) and [license](Engine/compat/shader-ir/LICENSE-LLVM.txt).
 
 ## Native graphics memory backend
 

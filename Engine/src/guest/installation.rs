@@ -1,5 +1,5 @@
 use std::{
-    io,
+    env, io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -9,8 +9,8 @@ use sxng_engine::{
     cache::{self, Cache},
     hle,
     session::{
-        Build, BuildChange, CacheMode, EffectiveConfig, InstallationId, InstallationSpace,
-        Overrides, SettingsError, SpaceError,
+        Build, BuildChange, CacheMode, EffectiveConfig, INPUT_PROFILE_VARIABLE, InputProfile,
+        InputProfileError, InstallationId, InstallationSpace, Overrides, SettingsError, SpaceError,
     },
 };
 
@@ -21,12 +21,14 @@ pub(crate) enum PrepareError {
     Image(io::Error),
     Space(SpaceError),
     Settings(SettingsError),
+    Input(InputProfileError),
 }
 
 pub(crate) struct Request {
     data_dir: PathBuf,
     id: InstallationId,
     overrides: Overrides,
+    input_profile: Option<PathBuf>,
 }
 
 impl Request {
@@ -38,10 +40,17 @@ impl Request {
             data_dir: installation.data_dir,
             id,
             overrides,
+            input_profile: installation.input_profile,
         })
     }
 
     pub(crate) fn prepare(self, image: &mut GuestImage) -> Result<Prepared, PrepareError> {
+        let input = self
+            .input_profile
+            .as_deref()
+            .map(InputProfile::load)
+            .transpose()
+            .map_err(PrepareError::Input)?;
         let build = Build::of(&mut image.file).map_err(PrepareError::Image)?;
         let pending = InstallationSpace::prepare(&self.data_dir, self.id, build)
             .map_err(PrepareError::Space)?;
@@ -58,6 +67,7 @@ impl Request {
             space,
             config,
             cache,
+            input,
         })
     }
 }
@@ -66,6 +76,7 @@ pub(crate) struct Prepared {
     space: InstallationSpace,
     config: EffectiveConfig,
     cache: io::Result<Cache>,
+    input: Option<InputProfile>,
 }
 
 impl Prepared {
@@ -75,6 +86,14 @@ impl Prepared {
 
     pub(crate) fn time_limit(&self) -> Duration {
         self.config.session_timeout.value
+    }
+
+    pub(crate) unsafe fn publish_input(&self) -> io::Result<()> {
+        if let Some(profile) = &self.input {
+            let profile = serde_json::to_string(profile)?;
+            unsafe { env::set_var(INPUT_PROFILE_VARIABLE, profile) };
+        }
+        Ok(())
     }
 
     pub(crate) fn report(&self) -> SessionReport<'_> {
@@ -93,6 +112,14 @@ impl Prepared {
                 Ok(cache) => cache.staging_failure().map(ToString::to_string),
                 Err(error) => Some(error.to_string()),
             },
+            input: InputReport {
+                profile: self.input.as_ref(),
+                ignored_keys: self
+                    .input
+                    .as_ref()
+                    .map(InputProfile::ignored_keys)
+                    .unwrap_or_default(),
+            },
             services: &hle::CATALOG,
         }
     }
@@ -108,7 +135,15 @@ pub(crate) struct SessionReport<'a> {
     config: &'a EffectiveConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_error: Option<String>,
+    input: InputReport<'a>,
     services: &'static [hle::Service],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InputReport<'a> {
+    profile: Option<&'a InputProfile>,
+    ignored_keys: Vec<&'a str>,
 }
 
 #[derive(Serialize)]

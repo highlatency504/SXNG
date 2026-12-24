@@ -79,18 +79,20 @@ Publication relies on `SetFileInformationByHandle`. The expected data volume is 
 ## Runner commands
 
 ```text
-sxng-runner session <image> --data-dir <dir> --installation <guid> [--set key=value]...
-sxng-runner run <image> --data-dir <dir> --installation <guid> [--set key=value]... [--trace]
+sxng-runner session <image> --data-dir <dir> --installation <guid> [--set key=value]... [--input-profile <file>]
+sxng-runner run <image> --data-dir <dir> --installation <guid> [--set key=value]... [--input-profile <file>] [--trace]
 sxng-runner run <image> --state-dir <dir> [--trace]
+sxng-runner link <image>
 ```
 
-`session` prepares the space and reports identity, build, paths, configuration and catalog without executing the image. `run` with an installation uses `saves/` as the guest file root and adds the same `session` object to its report. Reported paths are canonical Windows filesystem paths and can include an extended path prefix. The report schema remains 1 because the field is optional. The image stays open without write sharing from hashing until the guest ends, so the recorded build is the one that runs.
+`link` reports [module resolution](GUEST-PROTOCOL.md#module-resolution) and touches no state. `session` prepares the space and reports identity, build, paths, configuration and catalog without executing the image. `run` with an installation uses `saves/` as the guest file root and adds the same `session` object to its report. Reported paths are canonical Windows filesystem paths and can include an extended path prefix. `session.input` reports the effective [input profile](INPUT.md#input-profile), or null, and the key names it ignores. The report schema remains 1 because the fields are optional. The image stays open without write sharing from hashing until the guest ends, so the recorded build is the one that runs.
 
 | Code | Phase | Cause |
 | --- | --- | --- |
 | 2 | `arguments` | Invalid GUID, key or value |
 | 6 | `state` | Inaccessible data directory or rejected installation record |
 | 6 | `settings` | Rejected `settings.json` |
+| 6 | `input` | Unreadable or invalid input profile, reported before the data directory is touched |
 | 13 | `busy` | The installation already has an open session |
 
 See [verification](VERIFICATION.md#sessions-and-cache) for the acceptance cases. State case S13 covers configuration rejection before first publication and during an update. The cache and space cases also verify managed directory containment, preservation of unrelated staging files and lock ownership during pending preparation.
