@@ -65,3 +65,8 @@ jobs:
         env:
           SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State
+      - name: Verify audio adapters
+        if: ${{ hashFiles('Engine/compat/acphal/src/memory.rs') != '' }}
+        env:
+          SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
+        run: ./dev.ps1 verify -Area Engine -Profile Release -Suite Audio
