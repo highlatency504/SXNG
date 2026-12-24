@@ -47,6 +47,7 @@ TEXTURE2D_VIEW = 4
 R8G8B8A8_TYPELESS, R8G8B8A8_UNORM = 27, 28
 BC1_UNORM = 71
 R16_TYPELESS, D16_UNORM, D32_FLOAT = 53, 55, 40
+R24G8_TYPELESS, D24_UNORM_S8_UINT = 44, 45
 RENDER_TARGET, DEPTH_WRITE, COPY_SOURCE = 0x4, 0x10, 0x800
 TARGET_STRIDE = 128
 
@@ -85,6 +86,10 @@ def console_sampler(magnify, minify, mip, address=3, minimum=0.0, maximum=100.0,
 
 class ClearValue(c.Structure):
     _fields_ = [("format", U32), ("values", c.c_float * 4)]
+
+
+class Footprint(c.Structure):
+    _fields_ = [("offset", U64), ("format", U32), ("width", U32), ("height", U32), ("depth", U32), ("pitch", U32)]
 
 
 class Rect(c.Structure):
@@ -521,7 +526,7 @@ class DescriptorCompute(unittest.TestCase):
 
         create = method(self.device, 27, HR, PTR, U32, PTR, U32, PTR, PTR, OUT)
         for desc, heap, state, expected in (
-            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, 45, 1, 0, 0, 2), 1, 0x10, NOT_IMPLEMENTED),
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, 45, 1, 0, 0, 0), 1, 0x400, NOT_IMPLEMENTED),
             (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 2, 0xAC3, NOT_IMPLEMENTED),
             (BufferDesc(TEXTURE2D, 0, 0, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 1, 0, INVALID_ARGUMENT),
             (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 1, 8, INVALID_ARGUMENT),
@@ -866,6 +871,85 @@ class DescriptorCompute(unittest.TestCase):
         self.submit(1)
         self.finish(1)
         self.assertEqual(struct.unpack("<4I", self.read(readback, 16)), (20, 200, 40, 220))
+
+    def test_stencil_planes_clear_and_copy_through_reported_footprints(self):
+        device = self.device
+        self.recorder()
+        create = method(device, 27, HR, PTR, U32, PTR, U32, PTR, PTR, OUT)
+        footprints = method(device, 38, None, PTR, U32, U32, U64, PTR, PTR, PTR, PTR)
+
+        def committed(desc, state=DEPTH_WRITE):
+            texture = PTR()
+            self.assertEqual(create(device, c.byref(HeapProperties(1, 0, 0, 1, 1)), 0, c.byref(desc), state,
+                                    None, guid(RESOURCE), c.byref(texture)), 0)
+            return self.own(texture)
+
+        stencil_desc = BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R24G8_TYPELESS, 1, 0, 0, 10)
+        stencil = committed(stencil_desc)
+        depth = committed(BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, D32_FLOAT, 1, 0, 0, 2))
+        self.assertEqual(create(device, c.byref(HeapProperties(1, 0, 0, 1, 1)), 0,
+                                c.byref(BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, D24_UNORM_S8_UINT, 1, 0, 0, 1)),
+                                RENDER_TARGET, None, guid(RESOURCE), c.byref(PTR())), NOT_IMPLEMENTED)
+
+        layouts, rows, sizes, total = (Footprint * 3)(), (U32 * 3)(), (U64 * 3)(), U64()
+        footprints(device, c.byref(stencil_desc), 0, 2, 1024, layouts, rows, sizes, c.byref(total))
+        self.assertNotEqual(total.value, 0xFFFFFFFFFFFFFFFF)
+        for layout in layouts[:2]:
+            self.assertEqual((layout.offset % 512, layout.pitch % 256, layout.width, layout.height), (0, 0, 8, 4))
+        self.assertGreaterEqual(layouts[0].offset, 1024)
+        self.assertNotEqual(layouts[0].format, layouts[1].format)
+        self.assertEqual(list(rows[:2]), [4, 4])
+        footprints(device, c.byref(stencil_desc), 0, 3, 0, layouts, rows, sizes, c.byref(total))
+        self.assertEqual(total.value, 0xFFFFFFFFFFFFFFFF)
+        footprints(device, None, 0, 1, 0, None, None, None, c.byref(total))
+        self.assertEqual(total.value, 0xFFFFFFFFFFFFFFFF)
+        self.assert_diagnostic(footprints, device, c.byref(stencil_desc), 0, 1, 0, None, None, None,
+                               c.addressof(total) + 1)
+        footprints(device, c.byref(stencil_desc), 0, 2, 0, layouts, rows, sizes, c.byref(total))
+
+        depths = self.heap(4, False, 3)
+        start = method(depths, 9, ADDRESS)(depths)
+        create_dsv = method(device, 21, None, PTR, PTR, ADDRESS)
+        create_dsv(device, stencil, c.byref((U32 * 6)(D24_UNORM_S8_UINT, 3, 0, 0)), start)
+        create_dsv(device, stencil, c.byref((U32 * 6)(D24_UNORM_S8_UINT, 3, 2, 0)), start + TARGET_STRIDE)
+        create_dsv(device, depth, None, start + 2 * TARGET_STRIDE)
+        self.assert_diagnostic(create_dsv, device, depth, c.byref((U32 * 6)(D32_FLOAT, 3, 2, 0)), start)
+        self.assert_diagnostic(create_dsv, device, stencil, None, start)
+        clear_dsv = method(self.commands, 51, None, ADDRESS, U32, c.c_float, c.c_uint8, U32, PTR)
+        clear_dsv(self.commands, start, 3, 0.25, 0x5A, 0, None)
+        clear_dsv(self.commands, start, 2, 0.0, 0xC3, 1, c.byref(Rect(2, 1, 5, 3)))
+        clear_dsv(self.commands, start + TARGET_STRIDE, 1, 0.75, 0, 1, c.byref(Rect(0, 3, 8, 4)))
+        for args in (
+            (start + TARGET_STRIDE, 2, 0.0, 1, 0, None),
+            (start + 2 * TARGET_STRIDE, 2, 0.0, 1, 0, None),
+            (start, 0, 0.0, 0, 0, None),
+            (start, 4, 0.0, 0, 0, None),
+        ):
+            with self.subTest(handle=args[0] - start, flags=args[1]):
+                self.assert_diagnostic(clear_dsv, self.commands, *args)
+
+        readback = self.buffer(total.value, 3, 0x400)
+        self.transition(stencil, DEPTH_WRITE, COPY_SOURCE)
+        self.assert_diagnostic(self.transition, stencil, COPY_SOURCE, 0x40)
+        for index, layout in enumerate(layouts[:2]):
+            target = CopyLocation(readback, 1, 0, layout.offset, layout.format, layout.width, layout.height,
+                                  layout.depth, layout.pitch)
+            self.copy_texture(target, subresource(stencil, index))
+        swapped = CopyLocation(readback, 1, 0, layouts[1].offset, layouts[0].format, 8, 4, 1, layouts[1].pitch)
+        self.assert_diagnostic(self.copy_texture, swapped, subresource(stencil, 1))
+        self.assert_diagnostic(self.copy_texture, placed(readback, 0, 8, 4), subresource(stencil, 2))
+        self.submit(1)
+        self.drop(stencil)
+        self.finish(1)
+        actual = self.read(readback, total.value)
+        depth_rows = [struct.unpack("<8I", actual[layouts[0].offset + row * layouts[0].pitch:][:32]) for row in range(4)]
+        for y, row in enumerate(depth_rows):
+            expected = round((0.75 if y == 3 else 0.25) * 0xFFFFFF)
+            for value in row:
+                self.assertLessEqual(abs((value & 0xFFFFFF) - expected), 1, f"depth row {y}")
+        stencil_rows = [actual[layouts[1].offset + row * layouts[1].pitch:][:8] for row in range(4)]
+        expected_stencil = [bytes(0xC3 if 2 <= x < 5 and 1 <= y < 3 else 0x5A for x in range(8)) for y in range(4)]
+        self.assertEqual(stencil_rows, expected_stencil)
 
 
 if __name__ == "__main__":
