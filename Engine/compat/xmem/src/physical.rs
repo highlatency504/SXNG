@@ -28,6 +28,7 @@ const FIRST_FRAME: usize = 0x10_0000;
 const FRAME_LIMIT: usize = 1 << 25;
 const MAX_PAGES: usize = (FRAME_LIMIT - FIRST_FRAME) / FRAMES_PER_PAGE;
 const WRITE_COMBINED_HEAP: u64 = 0x280;
+const GRAPHICS_POOL_FLAGS: u64 = 0x380;
 const WORD_BITS: usize = u64::BITS as usize;
 
 struct Batch {
@@ -521,7 +522,7 @@ impl Registry {
 }
 
 pub(super) unsafe fn allocate(flags: u64, count: *mut usize, pages: *mut usize) -> i32 {
-    if !matches!(flags, 0 | WRITE_COMBINED_HEAP) {
+    if !matches!(flags, 0 | WRITE_COMBINED_HEAP | GRAPHICS_POOL_FLAGS) {
         return super::error(ERROR_NOT_SUPPORTED);
     }
     if count.is_null() || !count.is_aligned() || pages.is_null() || !pages.is_aligned() {

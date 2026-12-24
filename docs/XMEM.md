@@ -33,7 +33,7 @@ The private virtual allocation registry captures the owning range and its native
 
 ## Physical pages and aliasing
 
-A page identifier is a frame number increasing in steps of 16 for 64 KiB pages. Batches use host sections with deferred backing via SEC_RESERVE for supported flags. Allocation registers a batch before publishing identifiers; failures preserve input/output data. A bitmap tracks retired pages. Duplicate free requests are tolerated. An existing view retains its backing after its identifier is retired.
+A page identifier is a frame number increasing in steps of 16 for 64 KiB pages. Batches use host sections with deferred backing via SEC_RESERVE for flags zero, 0x280 and 0x380. Allocation of a graphics pool reserves identifiers and section address capacity. Mapping a subset commits the selected pages, including offsets above 4 GiB. Allocation registers a batch before publishing identifiers; failures preserve input/output data. A bitmap tracks retired pages. Duplicate free requests are tolerated. An existing view retains its backing after its identifier is retired.
 
 Arrays passed to map and scatter calls must remain readable and aligned for the call. A null page array unmaps. In a scatter operation, a zero identifier also unmaps that destination. Mappings validate identifiers and destinations before modification, retain existing equivalent views and coalesce up to 64 contiguous pages from one section. Each view retains an independent backing reference. On host failure the adapter removes newly installed views and attempts to restore affected neighbors.
 
