@@ -31,8 +31,12 @@
       label: ["Gráficos", "Graphics"],
       fields: [
         [
-          "Perfil de consola y adaptador D3D12",
-          "Console profile and D3D12 adapter",
+          "Perfil Xbox Series S / X y adaptador D3D12",
+          "Xbox Series S / X profile and D3D12 adapter",
+        ],
+        [
+          "Objetivo gráfico y de rendimiento PS5 Pro",
+          "PS5 Pro-class graphics and performance target",
         ],
         [
           "Resolución interna, escalado y antialiasing",
