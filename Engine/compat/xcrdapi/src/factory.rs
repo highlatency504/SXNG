@@ -1,56 +1,51 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr,
-    sync::{
-        Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+    ffi::c_char,
+    sync::{Mutex, atomic::AtomicU32},
 };
 
 use windows_sys::{
-    Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, E_UNEXPECTED, S_OK},
+    Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_UNEXPECTED, S_OK},
     core::GUID,
 };
 
-const XBOX_FACTORY: GUID = GUID::from_u128(0x62959d11_d45f_4884_a0a3_f7862ea243ae);
-pub(super) const IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
-const DEFAULT_STAGING_BYTES: u32 = 32 << 20;
+use super::{
+    abi::{QueueDesc, QueueDesc1, Stats},
+    lock,
+    metrics::METRICS,
+    object::{
+        IUNKNOWN, Out, Reserved, add_reference, prepare_output, remove_reference, same_interface,
+        unsupported,
+    },
+    queue_object,
+    staging::{self, STAGING},
+    status_array, storage_file,
+};
 
-pub(super) type Out = *mut *mut c_void;
-pub(super) type Reserved = extern "system" fn() -> i32;
+const XBOX_FACTORY: GUID = GUID::from_u128(0x62959d11_d45f_4884_a0a3_f7862ea243ae);
 
 #[repr(C)]
 struct Factory {
     vtable: &'static Vtable,
     references: AtomicU32,
-    config: Mutex<Config>,
+    live_objects: Mutex<usize>,
 }
 
-struct Config {
-    staging_bytes: u32,
-    live_files: usize,
-}
+pub(super) struct Registration(());
 
-pub(super) struct FileRegistration;
-
-impl FileRegistration {
+impl Registration {
     pub(super) fn acquire() -> Self {
-        let mut config = FACTORY
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        config.live_files += 1;
-        Self
+        *lock(&FACTORY.live_objects) += 1;
+        Self(())
     }
 }
 
-impl Drop for FileRegistration {
+impl Drop for Registration {
     fn drop(&mut self) {
-        let mut config = FACTORY
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        config.live_files -= 1;
+        let mut live_objects = lock(&FACTORY.live_objects);
+        *live_objects -= 1;
+        if *live_objects == 0 {
+            STAGING.release_idle();
+        }
     }
 }
 
@@ -59,21 +54,23 @@ struct Vtable {
     query: unsafe extern "system" fn(*const Factory, *const GUID, Out) -> i32,
     retain: unsafe extern "system" fn(*const Factory) -> u32,
     release: unsafe extern "system" fn(*const Factory) -> u32,
-    legacy_queue: Reserved,
+    create_queue:
+        unsafe extern "system" fn(*const Factory, *const QueueDesc, *const GUID, Out) -> i32,
     open_file: unsafe extern "system" fn(*const Factory, *const u16, *const GUID, Out) -> i32,
-    status_array:
+    create_status_array:
         unsafe extern "system" fn(*const Factory, u32, *const c_char, *const GUID, Out) -> i32,
-    reserved: [Reserved; 2],
+    accept_hint: [extern "system" fn(*const Factory, u64) -> i32; 2],
     set_staging: unsafe extern "system" fn(*const Factory, u32) -> i32,
-    reserved_after_staging: Reserved,
-    queue: unsafe extern "system" fn(*const Factory, *const c_void, *const GUID, Out) -> i32,
+    get_stats: unsafe extern "system" fn(*const Factory, *mut Stats),
+    create_queue1:
+        unsafe extern "system" fn(*const Factory, *const QueueDesc1, *const GUID, Out) -> i32,
     trailing: [Reserved; 5],
 }
 
 const _: () = {
     assert!(std::mem::offset_of!(Factory, vtable) == 0);
     assert!(std::mem::offset_of!(Vtable, set_staging) == 0x40);
-    assert!(std::mem::offset_of!(Vtable, queue) == 0x50);
+    assert!(std::mem::offset_of!(Vtable, create_queue1) == 0x50);
     assert!(size_of::<Vtable>() == 0x80);
 };
 
@@ -82,42 +79,31 @@ static FACTORY: Factory = Factory {
         query,
         retain,
         release,
-        legacy_queue: unsupported,
+        create_queue,
         open_file,
-        status_array,
-        reserved: [unsupported; 2],
+        create_status_array,
+        accept_hint: [accept_hint; 2],
         set_staging,
-        reserved_after_staging: unsupported,
-        queue,
+        get_stats,
+        create_queue1,
         trailing: [unsupported; 5],
     },
     references: AtomicU32::new(0),
-    config: Mutex::new(Config {
-        staging_bytes: DEFAULT_STAGING_BYTES,
-        live_files: 0,
-    }),
+    live_objects: Mutex::new(0),
 };
-
-pub(super) fn same_interface(actual: &GUID, expected: &GUID) -> bool {
-    actual.data1 == expected.data1
-        && actual.data2 == expected.data2
-        && actual.data3 == expected.data3
-        && actual.data4 == expected.data4
-}
 
 pub(super) unsafe fn open(iid: *const GUID, out: Out) -> i32 {
     unsafe { get_interface(&FACTORY, iid, out, false) }
 }
 
 unsafe fn get_interface(this: *const Factory, iid: *const GUID, out: Out, identity: bool) -> i32 {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    unsafe { out.write(ptr::null_mut()) };
-    let Some(iid) = (unsafe { iid.as_ref() }) else {
-        return E_INVALIDARG;
+    let requested = match unsafe { prepare_output(iid, out) } {
+        Ok(requested) => requested,
+        Err(error) => return error,
     };
-    if !(same_interface(iid, &XBOX_FACTORY) || identity && same_interface(iid, &IUNKNOWN)) {
+    if !same_interface(&requested, &XBOX_FACTORY)
+        && !(identity && same_interface(&requested, &IUNKNOWN))
+    {
         return E_NOINTERFACE;
     }
     unsafe {
@@ -131,55 +117,52 @@ unsafe extern "system" fn query(this: *const Factory, iid: *const GUID, out: Out
     unsafe { get_interface(this, iid, out, true) }
 }
 
-pub(super) fn add_reference(references: &AtomicU32) -> u32 {
-    references
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-            count.checked_add(1)
-        })
-        .map_or(u32::MAX, |previous| previous + 1)
-}
-
-pub(super) fn remove_reference(references: &AtomicU32) -> u32 {
-    references
-        .try_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
-            count.checked_sub(1)
-        })
-        .map_or(0, |previous| previous - 1)
-}
-
 unsafe extern "system" fn retain(this: *const Factory) -> u32 {
-    add_reference(&unsafe { &*this }.references)
+    add_reference(unsafe { &(*this).references })
 }
 
 unsafe extern "system" fn release(this: *const Factory) -> u32 {
-    remove_reference(&unsafe { &*this }.references)
+    remove_reference(unsafe { &(*this).references })
 }
 
-unsafe extern "system" fn set_staging(this: *const Factory, size: u32) -> i32 {
-    if size != DEFAULT_STAGING_BYTES && size != 0 {
-        return E_INVALIDARG;
-    }
-    let mut config = unsafe { &*this }
-        .config
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if config.live_files != 0 {
-        return E_UNEXPECTED;
-    }
-    config.staging_bytes = size;
+extern "system" fn accept_hint(_: *const Factory, _: u64) -> i32 {
     S_OK
 }
 
-pub(super) extern "system" fn unsupported() -> i32 {
-    E_NOTIMPL
+unsafe extern "system" fn set_staging(this: *const Factory, size: u32) -> i32 {
+    if !staging::supported(size as usize) {
+        return E_INVALIDARG;
+    }
+    let live_objects = lock(unsafe { &(*this).live_objects });
+    if *live_objects != 0 {
+        return E_UNEXPECTED;
+    }
+    STAGING.configure(size as usize);
+    S_OK
 }
 
-unsafe fn unsupported_output(out: Out) -> i32 {
-    if out.is_null() {
-        return E_POINTER;
+unsafe extern "system" fn get_stats(_: *const Factory, stats: *mut Stats) {
+    if !stats.is_null() && stats.is_aligned() {
+        unsafe { stats.write(METRICS.snapshot()) };
     }
-    unsafe { out.write(ptr::null_mut()) };
-    E_NOTIMPL
+}
+
+unsafe extern "system" fn create_queue(
+    _: *const Factory,
+    desc: *const QueueDesc,
+    iid: *const GUID,
+    out: Out,
+) -> i32 {
+    unsafe { queue_object::create(desc, iid, out) }
+}
+
+unsafe extern "system" fn create_queue1(
+    _: *const Factory,
+    desc: *const QueueDesc1,
+    iid: *const GUID,
+    out: Out,
+) -> i32 {
+    unsafe { queue_object::create1(desc, iid, out) }
 }
 
 unsafe extern "system" fn open_file(
@@ -188,24 +171,15 @@ unsafe extern "system" fn open_file(
     iid: *const GUID,
     out: Out,
 ) -> i32 {
-    unsafe { super::storage_file::open(path, iid, out) }
+    unsafe { storage_file::open(path, iid, out) }
 }
 
-unsafe extern "system" fn status_array(
+unsafe extern "system" fn create_status_array(
     _: *const Factory,
-    _: u32,
-    _: *const c_char,
-    _: *const GUID,
+    capacity: u32,
+    name: *const c_char,
+    iid: *const GUID,
     out: Out,
 ) -> i32 {
-    unsafe { unsupported_output(out) }
-}
-
-unsafe extern "system" fn queue(
-    _: *const Factory,
-    _: *const c_void,
-    _: *const GUID,
-    out: Out,
-) -> i32 {
-    unsafe { unsupported_output(out) }
+    unsafe { status_array::create(capacity, name, iid, out) }
 }
