@@ -12,7 +12,11 @@ const FILTER_BITS: i32 = 0x1d5;
 const ANISOTROPIC: i32 = 0x40;
 const REDUCTION: i32 = 0x180;
 const COMPARISON: i32 = 0x80;
+const POINT_ANISOTROPIC: u32 = 2;
+const MIP_NONE: u32 = 0;
+const MIP_LINEAR: u32 = 2;
 type Words = [u32; 13];
+type ConsoleWords = [u32; 27];
 pub(super) type SamplerRecord = [u32; 4];
 
 const _: () = assert!(size_of::<D3D12_SAMPLER_DESC>() == size_of::<Words>());
@@ -76,19 +80,77 @@ fn valid(desc: &D3D12_SAMPLER_DESC) -> bool {
             .any(|value| value.is_nan())
 }
 
+fn encode(desc: &D3D12_SAMPLER_DESC) -> Words {
+    unsafe { (&raw const *desc).cast::<Words>().read_unaligned() }
+}
+
+fn console_desc(words: &ConsoleWords) -> Option<D3D12_SAMPLER_DESC> {
+    let float = |index: usize| f32::from_bits(words[index]);
+    let (magnify, minify, mip, reduction) = (words[1], words[2], words[3], words[5]);
+    let (anisotropy, compare) = (words[13], words[16]);
+    if magnify > 3 || minify > 3 || mip > MIP_LINEAR || reduction > 2 || compare > 8 {
+        return None;
+    }
+    let single_tap = magnify == POINT_ANISOTROPIC && minify == POINT_ANISOTROPIC && anisotropy <= 1;
+    let anisotropic = !single_tap && (magnify >= POINT_ANISOTROPIC || minify >= POINT_ANISOTROPIC);
+    let linear = |filter: u32| u32::from(filter == 1 || filter == 3);
+    let filter = if anisotropic {
+        D3D12_FILTER_ANISOTROPIC.0 as u32
+    } else {
+        linear(minify) << 4 | linear(magnify) << 2 | u32::from(mip == MIP_LINEAR)
+    };
+    let reduction = match reduction {
+        1 => D3D12_FILTER_REDUCTION_TYPE_MINIMUM.0 as u32,
+        2 => D3D12_FILTER_REDUCTION_TYPE_MAXIMUM.0 as u32,
+        _ => u32::from((2..=7).contains(&compare)),
+    };
+    let minimum = float(9);
+    Some(D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(words[6] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(words[7] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(words[8] as i32),
+        MipLODBias: (float(11) + float(12)).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX),
+        MaxAnisotropy: if anisotropic {
+            anisotropy.clamp(1, 16)
+        } else {
+            1
+        },
+        ComparisonFunc: D3D12_COMPARISON_FUNC(compare.max(1) as i32),
+        BorderColor: [float(17), float(18), float(19), float(20)],
+        MinLOD: minimum,
+        MaxLOD: if mip == MIP_NONE { minimum } else { float(10) },
+    })
+}
+
+fn write(device: &Device, words: Option<Words>, handle: usize) -> Option<()> {
+    let words = words.filter(|words| valid(&decode(words)))?;
+    let record = device.samplers.record(words)?;
+    device.descriptors.write_sampler(handle, record)
+}
+
 pub(super) unsafe extern "system" fn create(
     parent: *mut Device,
     desc: *const Words,
     handle: usize,
 ) {
-    let device = unsafe { &*parent };
-    let written = (!desc.is_null())
-        .then(|| unsafe { desc.read_unaligned() })
-        .filter(|words| valid(&decode(words)))
-        .and_then(|words| device.samplers.record(words))
-        .and_then(|record| device.descriptors.write_sampler(handle, record));
-    if written.is_none() {
+    let words = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() });
+    if write(unsafe { &*parent }, words, handle).is_none() {
         unsupported_slot::<DEVICE, 22>()
+    }
+}
+
+pub(super) unsafe extern "system" fn create_x(
+    parent: *mut Device,
+    desc: *const ConsoleWords,
+    handle: usize,
+) {
+    let words = (!desc.is_null())
+        .then(|| unsafe { desc.read_unaligned() })
+        .and_then(|words| console_desc(&words))
+        .map(|desc| encode(&desc));
+    if write(unsafe { &*parent }, words, handle).is_none() {
+        unsupported_slot::<DEVICE, 61>()
     }
 }
 

@@ -152,6 +152,7 @@ static VTABLE: Vtable<160> = {
     slots[37] = removed_reason as *const ();
     slots[43] = adapter_luid as *const ();
     slots[48] = queue::create_x as *const ();
+    slots[61] = samplers::create_x as *const ();
     slots[73] = command_list::create_x as *const ();
     slots[78] = frame::set_interval as *const ();
     slots[79] = frame::schedule as *const ();
