@@ -50,9 +50,18 @@ jobs:
       - name: Verify synthetic guest
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Suite Guest
+      - name: Verify end-to-end guest sessions
+        if: ${{ hashFiles('sxng/Engine/src/guest/modules.rs') != '' }}
+        run: python -B sxng-lab/kits/end-to-end/check.py sxng/Engine/target/x86_64-pc-windows-msvc/debug/sxng-runner.exe
+      - name: Verify DirectStorage queues and CPU transfers
+        if: ${{ hashFiles('sxng/Engine/compat/xcrdapi/src/queue.rs') != '' }}
+        run: python -B sxng-lab/kits/storage/check.py sxng/Engine/target/x86_64-pc-windows-msvc/debug
       - name: Verify sessions and cache
         if: ${{ hashFiles('sxng/Engine/src/session.rs') != '' }}
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State
       - name: Verify library catalogue
         run: dotnet run --project sxng-lab/kits/library-catalog/LibraryCatalogCheck.csproj -c Release "-p:SxngRoot=$env:SXNG_ROOT"
+      - name: Verify ray tracing structures on WARP
+        if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
+        run: ./sxng-lab/kits/raytracing/check.ps1 -SxngRoot ./sxng -Warp
