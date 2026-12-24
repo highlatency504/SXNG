@@ -562,6 +562,85 @@ class GpuReadback(views.DescriptorCompute):
         self.assertEqual(guest.contents(), expected)
         self.assertEqual(self.read(download, HALF_BYTES), reference_values(result_lanes, consumer_iterations, consumer_salt))
 
+    def test_address_buffer_copies_publish_and_feed_later_copies_on_a_copy_queue(self):
+        guest, output = self.address_output()
+        guest.expected = guest.contents()
+        first, second = guest.OFFSETS
+        pattern = bytes((index * 47 + 13) & 255 for index in range(HALF_BYTES))
+        upload = self.buffer(HALF_BYTES, 2, 0xAC3)
+        download = self.buffer(HALF_BYTES, 3, 0x400)
+        queue, _, commands = self.queue_and_list(COPY)
+        self.write_upload(upload, 0, pattern)
+        copy = method(commands, 15, None, PTR, U64, PTR, U64, U64)
+        copy(commands, output, first, upload, 0, HALF_BYTES)
+        copy(commands, output, second, output, first, HALF_BYTES)
+        copy(commands, download, 0, output, second, HALF_BYTES)
+        self.assertEqual(method(commands, 9, HR)(commands), 0)
+        done = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        event, wait_event = self.completion_event()
+        method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(commands))
+        self.signal(queue, done, 1)
+        self.assertEqual(method(done, 9, HR, U64, PTR)(done, 1, event), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(method(done, 8, U64)(done), 1)
+        expected = bytearray(guest.expected)
+        for offset in (first, second):
+            start = guest.GUARD + offset
+            expected[start:start + HALF_BYTES] = pattern
+        self.assertEqual(guest.contents(), expected)
+        self.assertEqual(self.read(download, HALF_BYTES), pattern)
+
+    def test_copy_queue_consumes_pending_shader_bytes_and_publishes_to_another_buffer(self):
+        producer_memory, source = self.address_output()
+        consumer_memory, output = self.address_output()
+        for guest in (producer_memory, consumer_memory):
+            guest.expected = guest.contents()
+        source_offset = producer_memory.OFFSETS[0]
+        output_offset = consumer_memory.OFFSETS[1]
+        seeds = [(index * 641 + 819) & MASK for index in range(LANES)]
+        seeds_buffer = self.buffer(HALF_BYTES, 2, 0xAC3)
+        self.write_upload(seeds_buffer, 0, struct.pack(f"<{LANES}I", *seeds))
+        download = self.buffer(HALF_BYTES, 3, 0x400)
+        root = self.root_signature()
+        pipeline = self.pipeline_for(root, SHADER)
+        producer_queue, _, producer = self.queue_and_list(COMPUTE)
+        consumer_queue, _, consumer = self.queue_and_list(COPY)
+        iterations, salt = 3201, 0x3E7A8F12
+        self.record_address_dispatch(producer, root, pipeline, seeds_buffer, 0, source,
+                                     source_offset // 4, iterations, salt)
+        self.assertEqual(method(producer, 9, HR)(producer), 0)
+        copy = method(consumer, 15, None, PTR, U64, PTR, U64, U64)
+        copy(consumer, output, output_offset, source, source_offset, HALF_BYTES)
+        copy(consumer, download, 0, output, output_offset, HALF_BYTES)
+        self.assertEqual(method(consumer, 9, HR)(consumer), 0)
+
+        gate = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        written = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        done = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        event, wait_event = self.completion_event()
+        self.assertEqual(method(producer_queue, 17, HR, PTR, U64)(producer_queue, gate, 1), 0)
+        try:
+            method(producer_queue, 10, None, U32, PTR)(producer_queue, 1, (PTR * 1)(producer))
+            self.signal(producer_queue, written, 1)
+            self.assertEqual(method(consumer_queue, 17, HR, PTR, U64)(consumer_queue, written, 1), 0)
+            method(consumer_queue, 10, None, U32, PTR)(consumer_queue, 1, (PTR * 1)(consumer))
+            self.signal(consumer_queue, done, 1)
+            self.assertEqual(method(done, 9, HR, U64, PTR)(done, 1, event), 0)
+            self.assertEqual(wait_event(event, 10), 258)
+            producer_memory.assert_unchanged()
+            consumer_memory.assert_unchanged()
+        finally:
+            self.assertEqual(method(gate, 10, HR, U64)(gate, 1), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(method(done, 8, U64)(done), 1)
+        pattern = reference_values(seeds, iterations, salt)
+        for guest, offset in ((producer_memory, source_offset), (consumer_memory, output_offset)):
+            expected = bytearray(guest.expected)
+            start = guest.GUARD + offset
+            expected[start:start + HALF_BYTES] = pattern
+            self.assertEqual(guest.contents(), expected)
+        self.assertEqual(self.read(download, HALF_BYTES), pattern)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -578,6 +657,8 @@ if __name__ == "__main__":
         GpuReadback("test_address_uav_publication_order_across_queues"),
         GpuReadback("test_address_uav_rejects_reuse_of_an_invalidated_pending_mapping"),
         GpuReadback("test_address_uav_is_read_by_a_shader_on_another_queue"),
+        GpuReadback("test_address_buffer_copies_publish_and_feed_later_copies_on_a_copy_queue"),
+        GpuReadback("test_copy_queue_consumes_pending_shader_bytes_and_publishes_to_another_buffer"),
     ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)
