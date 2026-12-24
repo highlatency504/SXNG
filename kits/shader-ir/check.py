@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+import opcodes
+
 
 KIT = Path(__file__).resolve().parent
 MARK = 0xDEADBEEF
@@ -89,6 +91,7 @@ EXPECTED = {
     ],
 }
 PRODUCT = None
+DEFINITIONS = None
 
 
 def rustup():
@@ -193,6 +196,15 @@ class ShaderIrCheck(unittest.TestCase):
     def test_wave64_encodings_match_the_assembler(self):
         self.round_trip(64)
 
+    def test_opcode_tables_match_the_assembler_definitions(self):
+        if DEFINITIONS is None:
+            self.skipTest("--llvm was not given")
+        definitions = opcodes.load(DEFINITIONS)
+        rows = [line.split("\t") for line in self.tool("names")]
+        different = [row for row in rows if row[2] not in definitions.get((row[0], int(row[1])), ())]
+        self.assertEqual(different, [])
+        print(f"{len(rows)} operations match", flush=True)
+
     def test_compiled_containers_match_their_source(self):
         compiler = find_dxc()
         if compiler is None:
@@ -212,6 +224,8 @@ class ShaderIrCheck(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("product", type=Path)
+    parser.add_argument("--llvm", type=Path)
     options, remaining = parser.parse_known_args()
     PRODUCT = options.product.resolve()
+    DEFINITIONS = options.llvm and options.llvm.resolve()
     unittest.main(argv=[__file__, *remaining], verbosity=2)

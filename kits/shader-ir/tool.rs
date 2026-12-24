@@ -87,6 +87,14 @@ fn sweep(wave: WaveSize) {
     }
 }
 
+fn names() {
+    for format in FORMATS {
+        for opcode in opcodes(format) {
+            println!("{format:?}\t{}\t{}", opcode.code, opcode.name());
+        }
+    }
+}
+
 fn inspect(path: &str) -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let container = Container::parse(&data)?;
@@ -156,8 +164,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["sweep", "32"] => sweep(WaveSize::Wave32),
         ["sweep", "64"] => sweep(WaveSize::Wave64),
+        ["names"] => names(),
         ["inspect", path] => inspect(path)?,
-        _ => return Err("usage: tool sweep 32|64 | inspect FILE".into()),
+        _ => return Err("usage: tool sweep 32|64 | names | inspect FILE".into()),
     }
     Ok(())
 }

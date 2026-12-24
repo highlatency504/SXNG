@@ -582,6 +582,11 @@ fn implicit_state_is_declared() {
     check(&[0xbf86_0000], "S_CBRANCH_VCCZ", Traits::VCC_IN);
     check(&[0xbf88_0000], "S_CBRANCH_EXECZ", Traits::EXEC_IN);
     check(&[0xbe80_2e01], "S_MOVRELS_B32", Traits::M0_IN);
+    let message = Traits::M0_IN.with(Traits::EXEC_IN);
+    check(&[0xbf90_0000], "S_SENDMSG", message);
+    check(&[0xbf91_0000], "S_SENDMSGHALT", message);
+    check(&[0xbf96_0000], "S_TTRACEDATA", Traits::M0_IN);
+    check(&[0xbfa8_0000], "S_TTRACEDATA_IMM", Traits::NONE);
     check(&[0x7c22_0501], "V_CMPX_LT_F32", Traits::EXEC_OUT);
     check(
         &[0xd56f_0002, 0x040e_0501],
