@@ -15,7 +15,10 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
-use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT};
+use windows::Win32::Graphics::{
+    Direct3D12::*,
+    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT},
+};
 
 const TAG: u32 = u32::from_le_bytes(*b"vVIE");
 const CONSTANT: u32 = u32::from_le_bytes(*b"sCBV");
@@ -309,10 +312,16 @@ unsafe fn placed_buffer_srv(resource: *const u32, view: *const u32) -> Option<Re
     let first = pair(view, 4);
     let [count, stride, flags] = std::array::from_fn(|index| unsafe { view.add(6 + index).read() });
     let base = pair(view, 10);
-    let (offset, bytes) = buffer_span(format as i32, first, count, stride, flags as i32)?;
+    let (offset, bytes, alignment) = srv_span(
+        DXGI_FORMAT(format as i32),
+        first,
+        count,
+        stride,
+        flags as i32,
+    )?;
     let address = base.checked_add(offset)?;
     if base == 0
-        || !address.is_multiple_of(4)
+        || !address.is_multiple_of(alignment)
         || offset.checked_add(bytes)? > width
         || !resource::graphics_range(address.try_into().ok()?, bytes.try_into().ok()?)
     {
@@ -348,6 +357,23 @@ const _: () = {
     assert!(D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 == TEXTURE2D_VIEW);
     assert!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == size_of::<Words>());
 };
+
+fn srv_span(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    flags: i32,
+) -> Option<(u64, u64, u64)> {
+    if format == DXGI_FORMAT_R16_UINT {
+        if count == 0 || stride != 0 || flags != 0 {
+            return None;
+        }
+        return Some((first.checked_mul(2)?, u64::from(count) * 2, 2));
+    }
+    let (offset, bytes) = buffer_span(format.0, first, count, stride, flags)?;
+    Some((offset, bytes, 4))
+}
 
 fn buffer_span(format: i32, first: u64, count: u32, stride: u32, flags: i32) -> Option<(u64, u64)> {
     let size = match (format, stride, flags) {
@@ -542,8 +568,8 @@ impl Table {
                     return None;
                 }
                 let buffer = unsafe { &mut desc.Anonymous.Buffer };
-                let (offset, len) = buffer_span(
-                    desc.Format.0,
+                let (offset, len, _) = srv_span(
+                    desc.Format,
                     buffer.FirstElement,
                     buffer.NumElements,
                     buffer.StructureByteStride,
@@ -639,9 +665,10 @@ impl Table {
             return None;
         };
         let address = u64::from(lo) | (u64::from(hi) << 32);
-        let (_, bytes) = buffer_span(format as i32, 0, count, stride, flags as i32)?;
+        let (_, bytes, alignment) =
+            srv_span(DXGI_FORMAT(format as i32), 0, count, stride, flags as i32)?;
         if address == 0
-            || !address.is_multiple_of(4)
+            || !address.is_multiple_of(alignment)
             || !resource::graphics_range(address.try_into().ok()?, bytes.try_into().ok()?)
         {
             return None;
