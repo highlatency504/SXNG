@@ -18,7 +18,7 @@ use crate::{
     clock,
     device::{DeviceCore, DeviceRef, unsupported},
     hub::Hub,
-    reading::{self, ReadingData},
+    reading::ReadingRef,
 };
 
 #[repr(C)]
@@ -122,8 +122,8 @@ static VTABLE: Vtable = Vtable {
     focus_policy,
 };
 
-fn hub<'a>(this: This) -> &'a Arc<Hub> {
-    unsafe { &(*this).hub }
+fn hub(this: This) -> Arc<Hub> {
+    Arc::clone(unsafe { &(*this).hub })
 }
 
 enum Filter {
@@ -158,10 +158,10 @@ impl Filter {
     }
 }
 
-unsafe fn deliver(out: Out, result: Result<Arc<ReadingData>, i32>) -> i32 {
+unsafe fn deliver(out: Out, result: Result<ReadingRef, i32>) -> i32 {
     match result {
-        Ok(data) => {
-            unsafe { out.write(reading::publish(data)) };
+        Ok(reading) => {
+            unsafe { out.write(reading.into_raw()) };
             S_OK
         }
         Err(error) => error,
@@ -179,6 +179,18 @@ unsafe fn prepare(out: Out) -> Result<(), i32> {
 unsafe fn clear_token(token: *mut u64) {
     if !token.is_null() {
         unsafe { token.write(0) };
+    }
+}
+
+unsafe fn issue(token: *mut u64, issued: Result<u64, i32>) -> i32 {
+    match issued {
+        Ok(issued) => {
+            if !token.is_null() {
+                unsafe { token.write(issued) };
+            }
+            S_OK
+        }
+        Err(error) => error,
     }
 }
 
@@ -222,7 +234,7 @@ unsafe extern "system" fn current(this: This, kind: u32, device: *mut c_void, ou
         return error;
     }
     let hub = hub(this);
-    let result = unsafe { Filter::parse(hub, device) }
+    let result = unsafe { Filter::parse(&hub, device) }
         .and_then(|filter| hub.current(kind, filter.as_option()));
     unsafe { deliver(out, result) }
 }
@@ -238,11 +250,11 @@ unsafe fn adjacent(
     if let Err(error) = unsafe { prepare(out) } {
         return error;
     }
-    let Some(reference) = (unsafe { reading::data_of(reference) }) else {
+    let Some(reference) = (unsafe { ReadingRef::from_guest(reference) }) else {
         return E_INVALIDARG;
     };
     let hub = hub(this);
-    let result = unsafe { Filter::parse(hub, device) }
+    let result = unsafe { Filter::parse(&hub, device) }
         .and_then(|filter| hub.adjacent(&reference, kind, filter.as_option(), forward));
     unsafe { deliver(out, result) }
 }
@@ -277,7 +289,7 @@ unsafe extern "system" fn temporal(
         return error;
     }
     let hub = hub(this);
-    let result = match unsafe { Filter::parse(hub, device) } {
+    let result = match unsafe { Filter::parse(&hub, device) } {
         Ok(Filter::Device(device)) => hub.temporal(timestamp, &device),
         Ok(Filter::Any) => Err(E_INVALIDARG),
         Err(error) => Err(error),
@@ -302,7 +314,7 @@ unsafe extern "system" fn register_reading(
         return E_INVALIDARG;
     }
     let hub = hub(this);
-    let filter = match unsafe { Filter::parse(hub, device) } {
+    let filter = match unsafe { Filter::parse(&hub, device) } {
         Ok(filter) => filter,
         Err(error) => return error,
     };
@@ -313,10 +325,7 @@ unsafe extern "system" fn register_reading(
         context as usize,
         function,
     );
-    if !token.is_null() {
-        unsafe { token.write(issued) };
-    }
-    S_OK
+    unsafe { issue(token, issued) }
 }
 
 unsafe extern "system" fn register_device(
@@ -337,7 +346,7 @@ unsafe extern "system" fn register_device(
         return E_INVALIDARG;
     }
     let hub = hub(this);
-    let device = match unsafe { Filter::parse(hub, device) } {
+    let device = match unsafe { Filter::parse(&hub, device) } {
         Ok(device) => device,
         Err(error) => return error,
     };
@@ -349,10 +358,7 @@ unsafe extern "system" fn register_device(
         context as usize,
         function,
     );
-    if !token.is_null() {
-        unsafe { token.write(issued) };
-    }
-    S_OK
+    unsafe { issue(token, issued) }
 }
 
 unsafe extern "system" fn register_system_button(

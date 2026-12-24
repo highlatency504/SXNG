@@ -7,14 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Hub, PENDING, State};
+use windows_sys::Win32::Foundation::E_OUTOFMEMORY;
+
+use super::{Hub, PENDING, REGISTRATIONS, State};
 use crate::{
     abi::{
         DeviceCallback, ENUMERATE_ASYNC, ENUMERATE_BLOCKING, GamepadState, KIND_GAMEPAD,
         ReadingCallback,
     },
     device::{DeviceCore, DeviceRef},
-    reading::{self, ReadingData},
+    reading::ReadingRef,
 };
 
 pub(super) enum Target {
@@ -54,7 +56,7 @@ pub(super) enum Delivery {
         token: u64,
         function: ReadingCallback,
         context: usize,
-        reading: Arc<ReadingData>,
+        reading: ReadingRef,
     },
     Device {
         token: u64,
@@ -81,13 +83,9 @@ impl Delivery {
                 function,
                 context,
                 reading,
-            } => {
-                let object = reading::publish(reading);
-                unsafe {
-                    function(token, context as *mut c_void, object, overrun);
-                    reading::release_published(object);
-                }
-            }
+            } => unsafe {
+                function(token, context as *mut c_void, reading.as_raw(), overrun);
+            },
             Self::Device {
                 token,
                 function,
@@ -138,18 +136,51 @@ impl Drop for DispatchGuard<'_> {
 pub(super) fn enqueue(
     pending: &mut VecDeque<Delivery>,
     overrun: &mut Vec<u64>,
-    delivery: Delivery,
+    mut delivery: Delivery,
 ) {
-    if pending.len() >= PENDING
-        && let Some(index) = pending
+    if pending.len() >= PENDING {
+        let oldest = pending
             .iter()
-            .position(|queued| matches!(queued, Delivery::Reading { .. }))
-        && let Some(dropped) = pending.remove(index)
-        && !overrun.contains(&dropped.token())
-    {
-        overrun.push(dropped.token());
+            .position(|queued| matches!(queued, Delivery::Reading { .. }));
+        if let Some(dropped) = oldest.and_then(|index| pending.remove(index)) {
+            if !overrun.contains(&dropped.token()) {
+                overrun.push(dropped.token());
+            }
+        } else if !coalesce(pending, &mut delivery) {
+            return;
+        }
     }
     pending.push_back(delivery);
+}
+
+fn coalesce(pending: &mut VecDeque<Delivery>, delivery: &mut Delivery) -> bool {
+    let Delivery::Device {
+        token,
+        device,
+        current,
+        previous,
+        ..
+    } = delivery
+    else {
+        return false;
+    };
+    let mut changed = true;
+    pending.retain(|queued| match queued {
+        Delivery::Device {
+            token: queued_token,
+            device: queued_device,
+            previous: earliest,
+            ..
+        } if queued_token == token && queued_device.as_raw() == device.as_raw() => {
+            if changed {
+                *previous = *earliest;
+                changed = false;
+            }
+            false
+        }
+        _ => true,
+    });
+    current != previous
 }
 
 fn deadline(timeout: Duration) -> Option<Instant> {
@@ -204,8 +235,11 @@ impl Hub {
         threshold: f32,
         context: usize,
         function: ReadingCallback,
-    ) -> u64 {
+    ) -> Result<u64, i32> {
         let mut state = self.lock();
+        if state.registrations.len() >= REGISTRATIONS {
+            return Err(E_OUTOFMEMORY);
+        }
         let token = state.allocate_token();
         let slots = state.slots.len();
         state.registrations.push(Registration {
@@ -220,7 +254,7 @@ impl Hub {
                 delivered: vec![None; slots],
             },
         });
-        token
+        Ok(token)
     }
 
     pub(crate) fn register_device(
@@ -231,8 +265,13 @@ impl Hub {
         enumeration: u32,
         context: usize,
         function: DeviceCallback,
-    ) -> u64 {
+    ) -> Result<u64, i32> {
+        let _dispatch =
+            (enumeration == ENUMERATE_BLOCKING).then(|| DispatchGuard::enter(&self.dispatch));
         let mut state = self.lock();
+        if state.registrations.len() >= REGISTRATIONS {
+            return Err(E_OUTOFMEMORY);
+        }
         let token = state.allocate_token();
         let registration = Registration {
             token,
@@ -270,24 +309,22 @@ impl Hub {
                 enqueue(&mut inner.pending, &mut inner.overrun, delivery);
             }
             self.changed(state);
-        } else if enumeration == ENUMERATE_BLOCKING && !existing.is_empty() {
+        } else {
             drop(state);
-            self.invoke_tracked(token, |_| {
-                for (device, current) in existing {
-                    Delivery::Device {
-                        token,
-                        function,
-                        context,
-                        device,
-                        timestamp,
-                        current,
-                        previous: 0,
-                    }
-                    .invoke(false);
-                }
-            });
+            for (device, current) in existing {
+                let delivery = Delivery::Device {
+                    token,
+                    function,
+                    context,
+                    device,
+                    timestamp,
+                    current,
+                    previous: 0,
+                };
+                self.invoke_tracked(token, |_| delivery.invoke(false));
+            }
         }
-        token
+        Ok(token)
     }
 
     pub(crate) fn stop(&self, token: u64) {
@@ -304,14 +341,14 @@ impl Hub {
 
     pub(crate) fn unregister(&self, token: u64, timeout: Duration) -> bool {
         let mut state = self.lock();
-        let Some(index) = state
+        let Some(registration) = state
             .registrations
-            .iter()
-            .position(|registration| registration.token == token)
+            .iter_mut()
+            .find(|registration| registration.token == token)
         else {
             return false;
         };
-        state.registrations.remove(index);
+        registration.stopped = true;
         state.pending.retain(|delivery| delivery.token() != token);
         state.overrun.retain(|&flagged| flagged != token);
         let thread = thread::current().id();
@@ -337,6 +374,9 @@ impl Hub {
                 }
             };
         }
+        state
+            .registrations
+            .retain(|registration| registration.token != token);
         true
     }
 

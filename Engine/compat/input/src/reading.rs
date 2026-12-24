@@ -1,10 +1,8 @@
 use std::{
     ffi::c_void,
+    ops::Deref,
     ptr::{self, NonNull},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use windows_sys::{
@@ -38,26 +36,63 @@ impl ReadingData {
 struct ReadingObject {
     vtable: &'static Vtable,
     references: AtomicU32,
-    data: Arc<ReadingData>,
+    data: ReadingData,
 }
 
-pub(crate) fn publish(data: Arc<ReadingData>) -> *mut c_void {
-    let object = Box::new(ReadingObject {
-        vtable: &VTABLE,
-        references: AtomicU32::new(1),
-        data,
-    });
-    Box::into_raw(object).cast()
+pub(crate) struct ReadingRef(NonNull<ReadingObject>);
+
+unsafe impl Send for ReadingRef {}
+unsafe impl Sync for ReadingRef {}
+
+impl ReadingRef {
+    pub(crate) fn new(data: ReadingData) -> Self {
+        let object = Box::new(ReadingObject {
+            vtable: &VTABLE,
+            references: AtomicU32::new(1),
+            data,
+        });
+        Self(NonNull::from(Box::leak(object)))
+    }
+
+    pub(crate) unsafe fn from_guest(pointer: *mut c_void) -> Option<Self> {
+        let object = NonNull::new(pointer.cast::<ReadingObject>())?;
+        if !ptr::eq(unsafe { object.as_ref() }.vtable, &VTABLE) {
+            return None;
+        }
+        unsafe { retain(object.as_ptr()) };
+        Some(Self(object))
+    }
+
+    pub(crate) fn into_raw(self) -> *mut c_void {
+        let pointer = self.as_raw();
+        std::mem::forget(self);
+        pointer
+    }
+
+    pub(crate) fn as_raw(&self) -> *mut c_void {
+        self.0.as_ptr().cast()
+    }
 }
 
-pub(crate) unsafe fn data_of(pointer: *mut c_void) -> Option<Arc<ReadingData>> {
-    let object = NonNull::new(pointer.cast::<ReadingObject>())?;
-    let object = unsafe { object.as_ref() };
-    ptr::eq(object.vtable, &VTABLE).then(|| Arc::clone(&object.data))
+impl Deref for ReadingRef {
+    type Target = ReadingData;
+
+    fn deref(&self) -> &ReadingData {
+        &unsafe { self.0.as_ref() }.data
+    }
 }
 
-pub(crate) unsafe fn release_published(pointer: *mut c_void) {
-    unsafe { release(pointer.cast()) };
+impl Clone for ReadingRef {
+    fn clone(&self) -> Self {
+        unsafe { retain(self.0.as_ptr()) };
+        Self(self.0)
+    }
+}
+
+impl Drop for ReadingRef {
+    fn drop(&mut self) {
+        unsafe { release(self.0.as_ptr()) };
+    }
 }
 
 type This = *mut ReadingObject;

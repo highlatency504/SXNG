@@ -2,10 +2,13 @@
 
 mod abi;
 mod clock;
+mod desk;
 mod device;
 mod game_input;
 mod host;
 mod hub;
+mod mapping;
+mod raw;
 mod reading;
 
 use std::{
@@ -21,6 +24,8 @@ use windows_sys::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_O
 
 use abi::{GamepadState, ILLEGAL_METHOD_CALL, Out, RumbleParams, WAIT_TIMEOUT};
 use hub::{Hub, ReplayEvent, Source};
+use mapping::Mapping;
+use raw::RawMouse;
 
 struct Active {
     hub: Option<Arc<Hub>>,
@@ -73,7 +78,10 @@ unsafe extern "system" fn game_input_create(out: Out) -> i32 {
             } else {
                 Source::Host
             };
-            let Ok(hub) = Hub::start(source, FOCUSED.load(Ordering::Acquire)) else {
+            let Ok(mapping) = Mapping::from_environment() else {
+                return E_INVALIDARG;
+            };
+            let Ok(hub) = Hub::start(source, FOCUSED.load(Ordering::Acquire), mapping) else {
                 return E_OUTOFMEMORY;
             };
             active.hub = Some(Arc::clone(&hub));
@@ -179,6 +187,39 @@ unsafe extern "system" fn replay_rumble(slot: u32, out: *mut RumbleParams) -> i3
     match result {
         Ok(rumble) => {
             unsafe { out.write(rumble) };
+            S_OK
+        }
+        Err(error) => error,
+    }
+}
+
+fn replay_desk() -> Result<Arc<Hub>, i32> {
+    live_hub()
+        .filter(|hub| hub.source() == Source::Replay && hub.has_desk())
+        .ok_or(ILLEGAL_METHOD_CALL)
+}
+
+#[unsafe(export_name = "SxngInputReplayKey")]
+extern "system" fn replay_key(make: u32, flags: u32, virtual_key: u32) -> i32 {
+    match replay_desk() {
+        Ok(hub) => {
+            if let Some((code, down)) = raw::key(make, flags, virtual_key) {
+                hub.key(code, down);
+            }
+            S_OK
+        }
+        Err(error) => error,
+    }
+}
+
+#[unsafe(export_name = "SxngInputReplayMouse")]
+unsafe extern "system" fn replay_mouse(event: *const RawMouse, elapsed: u64) -> i32 {
+    match replay_desk() {
+        Ok(hub) => {
+            if !event.is_null() {
+                hub.mouse(&unsafe { event.read_unaligned() }, true);
+            }
+            hub.advance(elapsed);
             S_OK
         }
         Err(error) => error,

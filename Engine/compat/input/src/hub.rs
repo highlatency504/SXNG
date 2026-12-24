@@ -5,6 +5,8 @@ use std::{
     time::Duration,
 };
 
+use sxng_engine::session::InputCode;
+
 use crate::{
     abi::{
         DEVICE_DISCONNECTED, DEVICE_NOT_FOUND, DeviceId, GamepadState, ILLEGAL_METHOD_CALL,
@@ -12,16 +14,18 @@ use crate::{
         TIMESTAMP_OUT_OF_RANGE,
     },
     clock,
+    desk::Desk,
     device::{DeviceCore, DeviceRef},
-    host,
-    reading::ReadingData,
+    host::{self, Poller},
+    mapping::Mapping,
+    raw::{self, RawMouse},
+    reading::ReadingRef,
 };
 
 pub(crate) const REPLAY_SLOTS: usize = 8;
 const HISTORY: usize = 512;
 const PENDING: usize = 1024;
-const HOST_POLL: Duration = Duration::from_millis(2);
-const HOST_RESCAN_MICROSECONDS: u64 = 1_000_000;
+const REGISTRATIONS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -51,21 +55,26 @@ struct Slot {
     device: DeviceRef,
     seen: bool,
     connected: bool,
+    port: Option<usize>,
+    pad: Option<GamepadState>,
     host: GamepadState,
     recorded: GamepadState,
+    history: VecDeque<ReadingRef>,
+    evicted: u64,
     requested: RumbleParams,
     applied: RumbleParams,
-    rescan_at: u64,
 }
 
 use callbacks::{DISPATCHING, Delivery, Registration};
 
 struct State {
     slots: Vec<Slot>,
-    history: VecDeque<Arc<ReadingData>>,
+    mapping: Option<Mapping>,
+    desk: Option<Desk>,
     sequence: u64,
     last_timestamp: u64,
     focused: bool,
+    foreground: bool,
     policy: u32,
     registrations: Vec<Registration>,
     next_token: u64,
@@ -76,38 +85,58 @@ struct State {
     shutdown: bool,
 }
 
+#[derive(Default)]
+struct Workers {
+    delivery: Option<JoinHandle<()>>,
+    poll: Option<JoinHandle<()>>,
+    listener: Option<raw::Listener>,
+}
+
 pub(crate) struct Hub {
     source: Source,
     state: Mutex<State>,
     dispatch: Mutex<()>,
     wake: Condvar,
+    idle: Condvar,
     settled: Condvar,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    workers: Mutex<Workers>,
 }
 
 impl Hub {
-    pub(crate) fn start(source: Source, focused: bool) -> std::io::Result<Arc<Self>> {
+    pub(crate) fn start(
+        source: Source,
+        focused: bool,
+        mapping: Option<Mapping>,
+    ) -> std::io::Result<Arc<Self>> {
+        let desk = mapping
+            .as_ref()
+            .is_some_and(|mapping| !mapping.keys().is_empty());
         let hub = Arc::new_cyclic(|weak| {
             let slots = (0..source.slots())
                 .map(|slot| Slot {
                     device: DeviceRef::new(DeviceCore::new(source, slot, weak.clone())),
                     seen: false,
                     connected: false,
+                    port: None,
+                    pad: None,
                     host: GamepadState::NEUTRAL,
                     recorded: GamepadState::NEUTRAL,
+                    history: VecDeque::new(),
+                    evicted: 0,
                     requested: RumbleParams::OFF,
                     applied: RumbleParams::OFF,
-                    rescan_at: 0,
                 })
                 .collect();
             Self {
                 source,
                 state: Mutex::new(State {
                     slots,
-                    history: VecDeque::with_capacity(HISTORY),
+                    mapping,
+                    desk: desk.then(Desk::default),
                     sequence: 0,
                     last_timestamp: 0,
                     focused,
+                    foreground: source == Source::Replay,
                     policy: 0,
                     registrations: Vec::new(),
                     next_token: 0,
@@ -119,19 +148,41 @@ impl Hub {
                 }),
                 dispatch: Mutex::new(()),
                 wake: Condvar::new(),
+                idle: Condvar::new(),
                 settled: Condvar::new(),
-                worker: Mutex::new(None),
+                workers: Mutex::new(Workers::default()),
             }
         });
-        if source == Source::Host {
-            hub.poll_host(true);
+        hub.lock().sync(0);
+        if let Err(error) = hub.start_workers(desk) {
+            hub.shutdown();
+            return Err(error);
         }
-        let runner = Arc::clone(&hub);
-        let worker = thread::Builder::new()
-            .name("sxng-input".into())
-            .spawn(move || runner.run())?;
-        *hub.worker.lock().unwrap_or_else(PoisonError::into_inner) = Some(worker);
         Ok(hub)
+    }
+
+    fn start_workers(self: &Arc<Self>, desk: bool) -> std::io::Result<()> {
+        let mut workers = self.workers();
+        if self.source == Source::Host {
+            let mut poller = Poller::default();
+            self.poll_host(&mut poller);
+            let hub = Arc::clone(self);
+            workers.poll = Some(
+                thread::Builder::new()
+                    .name("sxng-input-host".into())
+                    .spawn(move || hub.run_host(poller))?,
+            );
+            if desk {
+                workers.listener = Some(raw::Listener::start(Arc::downgrade(self))?);
+            }
+        }
+        let hub = Arc::clone(self);
+        workers.delivery = Some(
+            thread::Builder::new()
+                .name("sxng-input".into())
+                .spawn(move || hub.run())?,
+        );
+        Ok(())
     }
 
     pub(crate) fn source(&self) -> Source {
@@ -142,93 +193,97 @@ impl Hub {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn workers(&self) -> MutexGuard<'_, Workers> {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn owns(&self, device: &DeviceCore) -> bool {
         device.hub_ptr() == std::ptr::from_ref(self)
     }
 
-    fn run(self: Arc<Self>) {
+    fn run(&self) {
         let mut state = self.lock();
-        loop {
-            if state.shutdown {
-                break;
-            }
+        while !state.shutdown {
             if let Some(delivery) = state.pending.pop_front() {
                 state = self.deliver(state, delivery);
                 continue;
             }
             self.settled.notify_all();
-            state = match self.source {
-                Source::Replay => self
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner),
-                Source::Host => {
-                    drop(state);
-                    self.poll_host(false);
-                    let state = self.lock();
-                    if state.shutdown || !state.pending.is_empty() {
-                        state
-                    } else {
-                        let pause = state.host_pause();
-                        self.wake
-                            .wait_timeout(state, pause)
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .0
-                    }
-                }
-            };
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         self.settled.notify_all();
     }
 
-    fn poll_host(&self, initial: bool) {
-        let now = clock::microseconds();
-        let due: Vec<usize> = {
-            let state = self.lock();
-            state
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| initial || slot.connected || now >= slot.rescan_at)
-                .map(|(index, _)| index)
-                .collect()
-        };
-        if due.is_empty() {
-            return;
-        }
-        let samples: Vec<_> = due
-            .into_iter()
-            .map(|slot| (slot, host::sample(slot)))
-            .collect();
-        let mut state = self.lock();
-        if state.shutdown {
-            return;
-        }
-        for (slot, sample) in samples {
-            match sample {
-                Some(gamepad) => state.observe(slot, gamepad),
-                None => {
-                    state.disconnect(slot);
-                    state.slots[slot].rescan_at =
-                        clock::microseconds().saturating_add(HOST_RESCAN_MICROSECONDS);
+    fn run_host(&self, mut poller: Poller) {
+        loop {
+            let pause = self.poll_host(&mut poller);
+            if pause <= host::POLL {
+                thread::sleep(pause);
+                if self.lock().shutdown {
+                    return;
                 }
+                continue;
+            }
+            let state = self.lock();
+            if state.shutdown {
+                return;
+            }
+            let (state, _) = self
+                .idle
+                .wait_timeout(state, pause)
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.shutdown {
+                return;
             }
         }
-        self.apply_outputs(&mut state);
+    }
+
+    fn poll_host(&self, poller: &mut Poller) -> Duration {
+        let samples = poller.sample();
+        let elapsed = poller.elapsed();
+        let window = host::foreground_window();
+        let mut state = self.lock();
+        if state.shutdown {
+            return Duration::ZERO;
+        }
+        state.set_foreground(window.is_some());
+        for (port, sample) in samples {
+            state.attach(port, sample);
+        }
+        state.advance(elapsed);
+        let engaged = state.has_focus() && state.desk.as_ref().is_some_and(Desk::engaged);
+        let pause = if state.desk.is_none() {
+            poller.pause()
+        } else if state.has_focus() {
+            host::POLL
+        } else {
+            poller.pause().min(host::FOCUS_POLL)
+        };
+        self.changed(state);
+        poller.capture(window.filter(|_| engaged));
+        pause
     }
 
     fn apply_outputs(&self, state: &mut State) {
         let suppressed = state.suppressed();
-        for (index, slot) in state.slots.iter_mut().enumerate() {
-            let target = if slot.connected && !suppressed {
-                slot.requested
+        for slot in &mut state.slots {
+            let target = if slot.pad.is_some() && !suppressed {
+                match &state.mapping {
+                    Some(mapping) => mapping.rumble(slot.requested),
+                    None => slot.requested,
+                }
             } else {
                 RumbleParams::OFF
             };
             if target != slot.applied {
                 slot.applied = target;
-                if self.source == Source::Host && slot.connected {
-                    host::vibrate(index, target);
+                if self.source == Source::Host
+                    && let Some(port) = slot.port
+                {
+                    host::vibrate(port, target);
                 }
             }
         }
@@ -247,7 +302,7 @@ impl Hub {
         let mut state = self.lock();
         if state.focused != focused {
             state.focused = focused;
-            state.refresh();
+            state.focus_changed();
         }
         self.changed(state);
     }
@@ -271,20 +326,50 @@ impl Hub {
         self.changed(state);
     }
 
+    pub(crate) fn key(&self, code: InputCode, down: bool) {
+        let mut state = self.lock();
+        state.press(&[(code, down)], true);
+        self.changed(state);
+    }
+
+    pub(crate) fn mouse(&self, event: &RawMouse, inside: bool) {
+        let mut state = self.lock();
+        state.press(&event.buttons(), inside);
+        if state.has_focus()
+            && let Some(desk) = &mut state.desk
+        {
+            desk.travel(event.dx, event.dy);
+            desk.turn_wheel(event.wheel());
+        }
+        self.changed(state);
+    }
+
+    pub(crate) fn has_desk(&self) -> bool {
+        self.lock().desk.is_some()
+    }
+
+    pub(crate) fn advance(&self, elapsed: u64) {
+        let mut state = self.lock();
+        state.advance(elapsed);
+        self.changed(state);
+    }
+
     pub(crate) fn replay(&self, slot: usize, event: ReplayEvent) -> i32 {
         let mut state = self.lock();
         if self.source != Source::Replay || state.shutdown {
             return ILLEGAL_METHOD_CALL;
         }
-        let connected = state.slots[slot].connected;
+        let attached = state.slots[slot].pad.is_some();
         match event {
-            ReplayEvent::Connect(gamepad) => state.observe(slot, gamepad),
-            ReplayEvent::Submit(_) | ReplayEvent::Disconnect if !connected => {
+            ReplayEvent::Submit(_) | ReplayEvent::Disconnect if !attached => {
                 return DEVICE_DISCONNECTED;
             }
-            ReplayEvent::Submit(gamepad) => state.observe(slot, gamepad),
-            ReplayEvent::Disconnect => state.disconnect(slot),
+            ReplayEvent::Connect(gamepad) | ReplayEvent::Submit(gamepad) => {
+                state.slots[slot].pad = Some(gamepad);
+            }
+            ReplayEvent::Disconnect => state.slots[slot].pad = None,
         }
+        state.sync(slot);
         self.changed(state);
         0
     }
@@ -297,59 +382,72 @@ impl Hub {
         Ok(state.slots[slot].applied)
     }
 
+    fn filter<'a>(
+        &self,
+        state: &'a State,
+        kind: u32,
+        device: Option<&Arc<DeviceCore>>,
+    ) -> Result<Vec<&'a Slot>, i32> {
+        if device.is_some_and(|device| !self.owns(device)) {
+            return Err(DEVICE_NOT_FOUND);
+        }
+        if kind & KIND_GAMEPAD == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(match device {
+            Some(device) => vec![&state.slots[device.slot]],
+            None => state.slots.iter().collect(),
+        })
+    }
+
     pub(crate) fn current(
         &self,
         kind: u32,
         device: Option<&Arc<DeviceCore>>,
-    ) -> Result<Arc<ReadingData>, i32> {
+    ) -> Result<ReadingRef, i32> {
         let state = self.lock();
-        if let Some(device) = device {
-            if !self.owns(device) {
-                return Err(DEVICE_NOT_FOUND);
-            }
-            if !state.slots[device.slot].connected {
-                return Err(DEVICE_DISCONNECTED);
-            }
+        let slots = self.filter(&state, kind, device)?;
+        if let Some(device) = device
+            && !state.slots[device.slot].connected
+        {
+            return Err(DEVICE_DISCONNECTED);
         }
-        state
-            .history
-            .iter()
-            .rev()
-            .find(|reading| State::matches(reading, kind, device))
+        slots
+            .into_iter()
+            .filter(|slot| slot.connected)
+            .filter_map(|slot| slot.history.back())
+            .max_by_key(|reading| reading.sequence)
             .cloned()
             .ok_or(READING_NOT_FOUND)
     }
 
     pub(crate) fn adjacent(
         &self,
-        reference: &ReadingData,
+        reference: &ReadingRef,
         kind: u32,
         device: Option<&Arc<DeviceCore>>,
         forward: bool,
-    ) -> Result<Arc<ReadingData>, i32> {
-        if device.is_some_and(|device| !self.owns(device)) || !self.owns(reference.device.core()) {
+    ) -> Result<ReadingRef, i32> {
+        if !self.owns(reference.device.core()) {
             return Err(DEVICE_NOT_FOUND);
         }
         let state = self.lock();
-        if state
-            .history
-            .front()
-            .is_some_and(|oldest| reference.sequence < oldest.sequence)
-        {
+        let slots = self.filter(&state, kind, device)?;
+        let origin = reference.sequence;
+        let missed = |slot: &&Slot| slot.evicted > origin || !forward && slot.evicted == origin;
+        if slots.iter().any(missed) {
             return Err(REFERENCE_READING_TOO_OLD);
         }
-        let candidate = |reading: &&Arc<ReadingData>| {
-            State::matches(reading, kind, device)
-                && if forward {
-                    reading.sequence > reference.sequence
-                } else {
-                    reading.sequence < reference.sequence
-                }
-        };
         let found = if forward {
-            state.history.iter().find(candidate)
+            slots
+                .into_iter()
+                .filter_map(|slot| slot.history.iter().find(|item| item.sequence > origin))
+                .min_by_key(|reading| reading.sequence)
         } else {
-            state.history.iter().rev().find(candidate)
+            slots
+                .into_iter()
+                .filter_map(|slot| slot.history.iter().rfind(|item| item.sequence < origin))
+                .max_by_key(|reading| reading.sequence)
         };
         found.cloned().ok_or(READING_NOT_FOUND)
     }
@@ -358,7 +456,7 @@ impl Hub {
         &self,
         timestamp: u64,
         device: &Arc<DeviceCore>,
-    ) -> Result<Arc<ReadingData>, i32> {
+    ) -> Result<ReadingRef, i32> {
         if !self.owns(device) {
             return Err(DEVICE_NOT_FOUND);
         }
@@ -366,14 +464,10 @@ impl Hub {
             return Err(TIMESTAMP_OUT_OF_RANGE);
         }
         let state = self.lock();
-        state
+        state.slots[device.slot]
             .history
             .iter()
-            .rev()
-            .find(|reading| {
-                State::matches(reading, KIND_GAMEPAD, Some(device))
-                    && reading.timestamp <= timestamp
-            })
+            .rfind(|reading| reading.timestamp <= timestamp)
             .cloned()
             .ok_or(TIMESTAMP_OUT_OF_RANGE)
     }
@@ -404,17 +498,24 @@ impl Hub {
             self.apply_outputs(&mut state);
         }
         self.wake.notify_all();
+        self.idle.notify_all();
         self.settled.notify_all();
-        let worker = self
-            .worker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(worker) = worker
-            && worker.thread().id() != thread::current().id()
+        let Workers {
+            delivery,
+            poll,
+            listener,
+        } = std::mem::take(&mut *self.workers());
+        if let Some(listener) = listener {
+            listener.stop();
+        }
+        if let Some(poll) = poll {
+            let _ = poll.join();
+        }
+        if let Some(delivery) = delivery
+            && delivery.thread().id() != thread::current().id()
             && !DISPATCHING.get()
         {
-            let _ = worker.join();
+            let _ = delivery.join();
         }
     }
 }

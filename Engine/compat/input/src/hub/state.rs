@@ -1,33 +1,103 @@
-use std::{sync::Arc, time::Duration};
+use sxng_engine::session::InputCode;
 
 use super::{
-    HISTORY, HOST_POLL, State,
+    HISTORY, State,
     callbacks::{Delivery, Target, enqueue},
 };
 use crate::{
     abi::{FOCUS_SUPPRESSES_BACKGROUND, GamepadState, RumbleParams, STATUS_ACTIVE},
     clock,
-    device::DeviceCore,
-    reading::ReadingData,
+    mapping::merge,
+    reading::{ReadingData, ReadingRef},
 };
 
+const DESK_SLOT: usize = 0;
+
 impl State {
-    pub(super) fn host_pause(&self) -> Duration {
-        if self.slots.iter().any(|slot| slot.connected) {
-            return HOST_POLL;
-        }
-        let now = clock::microseconds();
-        let next = self
-            .slots
-            .iter()
-            .map(|slot| slot.rescan_at)
-            .min()
-            .unwrap_or(now);
-        Duration::from_micros(next.saturating_sub(now)).max(HOST_POLL)
+    pub(super) fn has_focus(&self) -> bool {
+        self.focused && self.foreground
     }
 
     pub(super) fn suppressed(&self) -> bool {
-        !self.focused && self.policy & FOCUS_SUPPRESSES_BACKGROUND != 0
+        !self.has_focus() && self.policy & FOCUS_SUPPRESSES_BACKGROUND != 0
+    }
+
+    pub(super) fn set_foreground(&mut self, foreground: bool) {
+        if self.foreground != foreground {
+            self.foreground = foreground;
+            self.focus_changed();
+        }
+    }
+
+    pub(super) fn focus_changed(&mut self) {
+        if !self.has_focus()
+            && let Some(desk) = &mut self.desk
+        {
+            desk.release();
+            self.sync(DESK_SLOT);
+        }
+        self.refresh();
+    }
+
+    pub(super) fn attach(&mut self, port: usize, sample: Option<GamepadState>) {
+        let known = self.slots.iter().position(|slot| slot.port == Some(port));
+        let slot = match known {
+            Some(slot) => slot,
+            None if sample.is_none() => return,
+            None if self.desk.is_some() => {
+                let Some(free) = self.slots.iter().position(|slot| slot.port.is_none()) else {
+                    return;
+                };
+                free
+            }
+            None => port,
+        };
+        let entry = &mut self.slots[slot];
+        if entry.pad.is_some() != sample.is_some() {
+            entry.applied = RumbleParams::OFF;
+        }
+        entry.port = sample.is_some().then_some(port);
+        entry.pad = sample;
+        self.sync(slot);
+    }
+
+    pub(super) fn press(&mut self, events: &[(InputCode, bool)], inside: bool) {
+        if events.is_empty() || !self.has_focus() {
+            return;
+        }
+        let (Some(desk), Some(mapping)) = (&mut self.desk, &self.mapping) else {
+            return;
+        };
+        for (code, down) in events {
+            desk.press(*code, *down, inside || desk.engaged(), mapping);
+        }
+        self.sync(DESK_SLOT);
+    }
+
+    pub(super) fn advance(&mut self, elapsed: u64) {
+        if let (Some(desk), Some(mapping)) = (&mut self.desk, &self.mapping) {
+            desk.advance(elapsed, mapping);
+            self.sync(DESK_SLOT);
+        }
+    }
+
+    pub(super) fn sync(&mut self, slot: usize) {
+        let pad = self.slots[slot].pad.map(|pad| match &self.mapping {
+            Some(mapping) => mapping.pad(&pad),
+            None => pad,
+        });
+        let desk = match (&self.desk, &self.mapping) {
+            (Some(desk), Some(mapping)) if slot == DESK_SLOT => Some(desk.output(mapping)),
+            _ => None,
+        };
+        let state = match (pad, desk) {
+            (Some(pad), Some(desk)) => Some(merge(&pad, &desk)),
+            (pad, desk) => pad.or(desk),
+        };
+        match state {
+            Some(state) => self.observe(slot, state),
+            None => self.disconnect(slot),
+        }
     }
 
     pub(super) fn effective(&self, slot: usize) -> GamepadState {
@@ -46,18 +116,20 @@ impl State {
     pub(super) fn record(&mut self, slot: usize, gamepad: GamepadState) {
         let timestamp = self.stamp();
         self.sequence += 1;
-        let device = self.slots[slot].device.clone();
-        let reading = Arc::new(ReadingData {
+        let entry = &mut self.slots[slot];
+        let reading = ReadingRef::new(ReadingData {
             sequence: self.sequence,
             timestamp,
-            device,
+            device: entry.device.clone(),
             gamepad,
         });
-        if self.history.len() == HISTORY {
-            self.history.pop_front();
+        if entry.history.len() == HISTORY
+            && let Some(evicted) = entry.history.pop_front()
+        {
+            entry.evicted = evicted.sequence;
         }
-        self.history.push_back(Arc::clone(&reading));
-        self.slots[slot].recorded = gamepad;
+        entry.history.push_back(reading.clone());
+        entry.recorded = gamepad;
         for registration in &mut self.registrations {
             if !registration.accepts(&reading.device) {
                 continue;
@@ -82,7 +154,7 @@ impl State {
                     token: registration.token,
                     function: *function,
                     context: registration.context,
-                    reading: Arc::clone(&reading),
+                    reading: reading.clone(),
                 };
                 enqueue(&mut self.pending, &mut self.overrun, delivery);
             }
@@ -115,7 +187,7 @@ impl State {
         }
     }
 
-    pub(super) fn observe(&mut self, slot: usize, gamepad: GamepadState) {
+    fn observe(&mut self, slot: usize, gamepad: GamepadState) {
         self.slots[slot].host = gamepad;
         if !self.slots[slot].connected {
             let entry = &mut self.slots[slot];
@@ -133,7 +205,7 @@ impl State {
         }
     }
 
-    pub(super) fn disconnect(&mut self, slot: usize) {
+    fn disconnect(&mut self, slot: usize) {
         if !self.slots[slot].connected {
             return;
         }
@@ -154,15 +226,6 @@ impl State {
                 self.record(slot, effective);
             }
         }
-    }
-
-    pub(super) fn matches(
-        reading: &ReadingData,
-        kind: u32,
-        device: Option<&Arc<DeviceCore>>,
-    ) -> bool {
-        reading.kind() & kind != 0
-            && device.is_none_or(|device| Arc::ptr_eq(reading.device.core(), device))
     }
 
     pub(super) fn active(&self, token: u64) -> bool {
