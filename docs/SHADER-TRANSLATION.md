@@ -14,13 +14,15 @@ Compile the returned `Shader` with `Interface::wave_size` as the required wave s
 
 | Field | Contract |
 | --- | --- |
-| `scalars`, `vectors` | Initial content of each register. `None` marks a register that the program must not depend on; it reads as zero. |
+| `scalars`, `vectors` | Initial content of each register. `None` marks a register that the program must not depend on; it reads as zero. `Unavailable` marks one whose content is not described; reading it is an error. |
 | `regions` | Memory that pointers address: a root view, a table of resource descriptors or a table of sampler descriptors. |
 | `program` | The region that contains the program itself, for constants addressed from the program counter. Offsets start at the first instruction. |
 | `inputs`, `outputs` | Signature elements, the interpolated attribute or export slot of each one, and the packing of compressed color exports. |
 | `shared_bytes` | Size of the group-shared memory. |
 
-A pointer occupies two registers. `PointerLow` holds a byte offset into its region, zero or a user-data word, and `PointerHigh` names the same region. A pointer keeps its region through 32-bit additions with carry, moves and matching branches.
+A pointer occupies two registers. `PointerLow` holds a byte offset into its region, zero or a user-data word, and `PointerHigh` names the same region. A pointer keeps its region through 32-bit additions with carry, moves and matching branches. Loads from descriptor tables use only the low register, so programs may replace the high one with a constant.
+
+A program may build a buffer descriptor around the address of a root view. The stride that it writes into the high address register, with constant masks or a constant pack, is followed and applies to indexed accesses. The record count and format words are not read.
 
 Descriptor words are never read. A load from a resource or sampler table yields a reference to the heap slot at that byte offset, with 32 bytes per resource and 16 per sampler. `DescriptorRange` declares the view that the slots contain. Sampler words that are compile-time constants become a static sampler instead.
 
@@ -66,7 +68,7 @@ The following return a typed error:
 - 64-bit atomics, append and consume counters, and scratch memory.
 - Relative register addressing, hardware registers other than the denormal and rounding modes, traps and messages other than vertex space allocation.
 - Lane shuffles that leave a quad.
-- Descriptors that are built at run time or read from ordinary memory, and tables that differ between branches.
+- Other descriptors that are built at run time or read from ordinary memory, and tables that differ between branches.
 - Typed buffer loads with a byte offset, and formats that the view does not declare.
 - Comparison samples with a bias, gradients or a level other than zero, and gradient samples of cubes.
 - 16-bit normalized conversion and double-precision rounding, square root, exponent and mantissa operations.

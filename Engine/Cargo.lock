@@ -155,6 +155,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxng-guest-shader"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "sxng-shader-compiler",
+ "sxng-shader-ir",
+ "sxng-shader-translator",
+]
+
+[[package]]
 name = "sxng-pipeline"
 version = "0.1.0"
 dependencies = [

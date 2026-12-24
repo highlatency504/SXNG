@@ -15,6 +15,7 @@ pub enum ScalarInput {
     PointerLow { region: u16, user_data: Option<u32> },
     PointerHigh { region: u16 },
     GroupId(Axis),
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,6 +37,7 @@ pub enum VectorInput {
     BarycentricJ(BarycentricMode),
     SampleIndex,
     SampleCoverage,
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -143,7 +145,7 @@ impl Environment {
                 user_data,
             } => region(index) && user_data.is_none_or(user),
             ScalarInput::PointerHigh { region: index } => region(index),
-            ScalarInput::Constant(_) | ScalarInput::GroupId(_) => true,
+            ScalarInput::Constant(_) | ScalarInput::GroupId(_) | ScalarInput::Unavailable => true,
         });
         let vectors = self.vectors.iter().flatten().all(|input| match *input {
             VectorInput::Input { index, column } => self
@@ -165,9 +167,10 @@ impl Environment {
         });
         let attributes = self.inputs.iter().enumerate().all(|(index, input)| {
             input.attribute.is_none_or(|attribute| {
-                !self.inputs[..index]
-                    .iter()
-                    .any(|other| other.attribute == Some(attribute))
+                !self.inputs[..index].iter().any(|other| {
+                    other.attribute == Some(attribute)
+                        && (0..4).any(|channel| input.covers(channel) && other.covers(channel))
+                })
             })
         });
         let program = self.program.is_none_or(|index| {
@@ -196,6 +199,13 @@ impl Environment {
 
 pub(crate) fn first_column(element: &Element) -> u8 {
     element.register.map_or(0, |register| register.column)
+}
+
+impl Input {
+    pub(crate) fn covers(&self, channel: u8) -> bool {
+        let first = first_column(&self.element);
+        (first..first + self.element.columns).contains(&channel)
+    }
 }
 
 impl Slot {

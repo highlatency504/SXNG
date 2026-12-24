@@ -283,6 +283,7 @@ impl Lowerer<'_> {
                     Some(word) => self.user_data(word)?,
                     None => self.e.word(0),
                 }),
+                Some(ScalarInput::Unavailable) => return Err(ErrorKind::UnresolvedRegister),
                 Some(ScalarInput::GroupId(axis)) => {
                     Some(self.e.value(Operation::Builtin(Builtin::GroupId(axis)))?)
                 }
@@ -305,6 +306,7 @@ impl Lowerer<'_> {
             VectorInput::Input { index, column } => return self.input(index, column),
             VectorInput::BarycentricI(mode) => return Ok(self.barycentric(mode, false)),
             VectorInput::BarycentricJ(mode) => return Ok(self.barycentric(mode, true)),
+            VectorInput::Unavailable => return Err(ErrorKind::UnresolvedRegister),
             VectorInput::GroupThreadId(axis) => Builtin::GroupThreadId(axis),
             VectorInput::SampleIndex => Builtin::SampleIndex,
             VectorInput::SampleCoverage => Builtin::SampleCoverage,

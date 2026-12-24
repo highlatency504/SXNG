@@ -103,7 +103,7 @@ impl Lowerer<'_> {
 
     fn opaque(content: Content) -> ErrorKind {
         match content.form {
-            Form::PointerLow(_) | Form::PointerHigh(_) | Form::Descriptor { .. } => {
+            Form::PointerLow(_) | Form::PointerHigh { .. } | Form::Descriptor { .. } => {
                 ErrorKind::OpaqueRegister
             }
             _ => ErrorKind::UnresolvedRegister,
@@ -164,7 +164,7 @@ impl Lowerer<'_> {
     pub(super) fn coerce(&mut self, content: Content, form: Form) -> Built<Option<Value>> {
         let incompatible = Err(ErrorKind::UnresolvedRegister);
         match form {
-            Form::Undefined | Form::Opaque | Form::PointerHigh(_) => Ok(None),
+            Form::Undefined | Form::Opaque | Form::PointerHigh { .. } => Ok(None),
             Form::Splat { known: Some(_), .. } => Ok(None),
             Form::Splat { .. } if content.form.is_lane() || content.form == Form::Undefined => {
                 self.as_lane(content, false).map(Some)

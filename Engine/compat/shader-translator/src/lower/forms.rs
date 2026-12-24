@@ -8,6 +8,8 @@ pub(super) const SCALARS: usize = 109;
 
 pub(super) const RESOURCE_BYTES: u32 = 32;
 pub(super) const SAMPLER_BYTES: u32 = 16;
+const ADDRESS_HIGH: u32 = 0xffff;
+const MAXIMUM_STRIDE: u16 = 0x3fff;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Form {
@@ -23,7 +25,10 @@ pub(super) enum Form {
     },
     Word,
     PointerLow(u16),
-    PointerHigh(u16),
+    PointerHigh {
+        region: u16,
+        stride: u16,
+    },
     Descriptor {
         region: u16,
         range: u16,
@@ -239,9 +244,12 @@ impl Forms {
         for (index, input) in environment.scalars.iter().enumerate() {
             forms.registers[index] = match *input {
                 None => Form::Undefined,
+                Some(ScalarInput::Unavailable) => Form::Opaque,
                 Some(ScalarInput::Constant(word)) => Form::constant(word),
                 Some(ScalarInput::PointerLow { region, .. }) => Form::PointerLow(region),
-                Some(ScalarInput::PointerHigh { region }) => Form::PointerHigh(region),
+                Some(ScalarInput::PointerHigh { region }) => {
+                    Form::PointerHigh { region, stride: 0 }
+                }
                 Some(ScalarInput::UserData(_) | ScalarInput::GroupId(_)) => Form::Word,
             };
         }
@@ -344,6 +352,37 @@ impl Forms {
         })
     }
 
+    pub(super) fn strided(&self, instruction: &Instruction) -> Option<Form> {
+        let changed = |index: usize, operand: &Operand| {
+            let Form::PointerHigh { region, stride } = self.operand(operand, 0) else {
+                return None;
+            };
+            let other = match instruction.opcode {
+                op::S_BITSET1_B32 | op::S_BITSET0_B32 => 0,
+                _ => 1 - index,
+            };
+            let [word, _] = constant_words(instruction.sources.get(other)?)?;
+            let upper = (word >> 16) as u16;
+            let bit = 1_u32 << (word & 31);
+            let stride = match instruction.opcode {
+                op::S_AND_B32 if word & ADDRESS_HIGH == ADDRESS_HIGH => stride & upper,
+                op::S_OR_B32 if word & ADDRESS_HIGH == 0 => stride | upper,
+                op::S_PACK_LL_B32_B16 if index == 0 => word as u16,
+                op::S_BITSET1_B32 if bit > ADDRESS_HIGH => stride | (bit >> 16) as u16,
+                op::S_BITSET0_B32 if bit > ADDRESS_HIGH => stride & !((bit >> 16) as u16),
+                _ => return None,
+            };
+            (stride <= MAXIMUM_STRIDE).then_some(Form::PointerHigh { region, stride })
+        };
+        match instruction.opcode {
+            op::S_BITSET1_B32 | op::S_BITSET0_B32 => changed(0, &instruction.destinations[0]),
+            op::S_AND_B32 | op::S_OR_B32 | op::S_PACK_LL_B32_B16 => {
+                (0..2).find_map(|index| changed(index, instruction.sources.get(index)?))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn step(
         &self,
         instruction: &Instruction,
@@ -355,6 +394,10 @@ impl Forms {
             .destinations
             .first()
             .map_or(0, |operand| usize::from(operand.ty.registers()));
+        if let Some(form) = self.strided(instruction) {
+            next.write(instruction.destinations[0].value, &[form], wave);
+            return next;
+        }
         if let Some(bitwise) = bitwise(instruction.opcode) {
             let target = instruction.destinations[0].value;
             let mask = exec(instruction);
@@ -440,14 +483,12 @@ impl Forms {
                 _ => Form::Word,
             },
             op::S_ADDC_U32 => match (source(0), source(1)) {
-                (Form::PointerHigh(region), _) | (_, Form::PointerHigh(region)) => {
-                    Form::PointerHigh(region)
-                }
+                (form @ Form::PointerHigh { .. }, _) | (_, form @ Form::PointerHigh { .. }) => form,
                 _ => Form::Word,
             },
             op::S_GETPC_B64 => match (environment.program, word) {
                 (Some(region), 0) => Form::PointerLow(region),
-                (Some(region), _) => Form::PointerHigh(region),
+                (Some(region), _) => Form::PointerHigh { region, stride: 0 },
                 (None, _) => Form::Opaque,
             },
             op::S_LOAD_DWORD
