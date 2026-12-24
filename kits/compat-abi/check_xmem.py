@@ -526,6 +526,7 @@ class XmemCheck(unittest.TestCase):
 
     def test_graphics_writeback_rejects_replaced_or_retired_pages(self):
         capture, publish, cancel = writeback_functions()
+        validate_capture = bind("SxngValidateGraphicsWriteCapture", ctypes.c_int32, ctypes.c_uint64)
         base = reserve_graphics(2)
         pages = physical_frames(3)
         original = (SIZE_T * 2)(pages[0], pages[1])
@@ -538,8 +539,10 @@ class XmemCheck(unittest.TestCase):
             self.assertEqual(map_frames(base, 2, original), base)
             ctypes.memset(base, 0x21, 2 * PAGE_BYTES)
             self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            self.assertEqual(validate_capture(token.value), 0)
             self.assertEqual(map_frames(base, 2, changed), base)
             self.assertEqual(map_frames(base, 2, original), base)
+            self.assertEqual(validate_capture(token.value), INVALID_ARGUMENT)
             self.assertEqual(publish(token.value, writes, 2), INVALID_ARGUMENT)
             self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"!" * (2 * PAGE_BYTES))
 
@@ -557,7 +560,9 @@ class XmemCheck(unittest.TestCase):
             self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"!" * (2 * PAGE_BYTES))
 
             self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            self.assertEqual(validate_capture(token.value), 0)
             self.assertTrue(release_frames((SIZE_T * 1)(pages[1])))
+            self.assertEqual(validate_capture(token.value), INVALID_ARGUMENT)
             self.assertEqual(publish(token.value, writes, 2), INVALID_ARGUMENT)
             self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"!" * (2 * PAGE_BYTES))
             self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), INVALID_ARGUMENT)
