@@ -625,9 +625,35 @@ impl<P> DeviceState<P> {
         if groups.iter().any(|&count| count > 65535) {
             return Err(Error::InvalidRange);
         }
+        self.record_shader_work(
+            list,
+            Operation::Dispatch,
+            !groups.contains(&0),
+            barriers,
+            accesses,
+        )
+    }
+
+    pub fn record_draw_with_barriers(
+        &mut self,
+        list: ListId,
+        barriers: &[Barrier],
+        accesses: &[Access],
+    ) -> Result<(), Error> {
+        self.record_shader_work(list, Operation::Draw, true, barriers, accesses)
+    }
+
+    fn record_shader_work(
+        &mut self,
+        list: ListId,
+        operation: Operation,
+        active: bool,
+        barriers: &[Barrier],
+        accesses: &[Access],
+    ) -> Result<(), Error> {
         let kind = self.open_list(list)?.kind;
-        self.validate_accesses(kind, Operation::Dispatch, accesses)?;
-        if groups.contains(&0) {
+        self.validate_accesses(kind, operation, accesses)?;
+        if !active {
             self.lists.get_mut(&list).unwrap().cache_pending = false;
             return Ok(());
         }

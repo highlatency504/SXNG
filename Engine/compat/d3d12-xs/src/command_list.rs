@@ -1,3 +1,5 @@
+mod draw;
+
 use std::{
     cell::UnsafeCell,
     ffi::c_void,
@@ -33,7 +35,7 @@ use windows_sys::{
 
 use super::{
     allocator::{AllocatorRef, RetainedAllocator},
-    compute::{Bindings, Dispatch},
+    compute::{self, Bindings, PipelineKind, Program, ShaderHeaps, ShaderWork},
     device::{Device, DeviceRef},
     object::{
         COMMAND_LIST, DEVICE_CHILD, Header, IUNKNOWN, OBJECT, Vtable, same_interface,
@@ -89,7 +91,11 @@ struct Recording {
     allocator: AllocatorRef,
     address_reads: Vec<AddressRead>,
     bindings: Bindings,
-    dispatches: Vec<Arc<Dispatch>>,
+    graphics_bindings: Bindings,
+    raster: draw::Raster,
+    heaps: ShaderHeaps,
+    program: Option<Arc<Program>>,
+    shader_work: Vec<Arc<ShaderWork>>,
     targets: Vec<ID3D12DescriptorHeap>,
     pending_cache_sync: bool,
     closed: bool,
@@ -101,7 +107,7 @@ pub(super) struct SubmissionList {
     pub generation: u64,
     pub native: ID3D12GraphicsCommandList,
     reads: Vec<AddressRead>,
-    dispatches: Vec<Arc<Dispatch>>,
+    shader_work: Vec<Arc<ShaderWork>>,
     _allocator: RetainedAllocator,
     _targets: Vec<ID3D12DescriptorHeap>,
 }
@@ -109,11 +115,11 @@ pub(super) struct SubmissionList {
 impl SubmissionList {
     pub(super) fn refresh(&self) -> bool {
         self.reads.iter().all(|read| read.refresh().is_ok())
-            && self.dispatches.iter().all(|dispatch| dispatch.refresh())
+            && self.shader_work.iter().all(|dispatch| dispatch.refresh())
     }
 
     pub(super) fn shadow_uses(&self) -> impl Iterator<Item = &writeback::ShadowUse> {
-        self.dispatches
+        self.shader_work
             .iter()
             .flat_map(|dispatch| dispatch.shadow_uses())
     }
@@ -122,7 +128,7 @@ impl SubmissionList {
         self.reads
             .iter()
             .chain(
-                self.dispatches
+                self.shader_work
                     .iter()
                     .flat_map(|dispatch| dispatch.address_reads()),
             )
@@ -167,14 +173,23 @@ static VTABLE: Vtable<160> = {
     slots[8] = list_type as *const ();
     slots[9] = close as *const ();
     slots[10] = reset as *const ();
+    slots[12] = draw::instanced as *const ();
     slots[14] = dispatch as *const ();
     slots[15] = copy_buffer_region as *const ();
     slots[16] = copy_texture_region as *const ();
+    slots[20] = draw::topology as *const ();
+    slots[21] = draw::viewports as *const ();
+    slots[22] = draw::scissors as *const ();
+    slots[23] = draw::blend_factor as *const ();
+    slots[24] = draw::stencil_ref as *const ();
     slots[25] = set_pipeline as *const ();
     slots[26] = resource_barrier as *const ();
     slots[32] = set_heaps as *const ();
     slots[33] = set_compute_root as *const ();
+    slots[34] = draw::set_root as *const ();
     slots[35] = set_compute_table as *const ();
+    slots[36] = draw::set_table as *const ();
+    slots[50] = draw::targets as *const ();
     slots[51] = clear_depth as *const ();
     slots[52] = clear_render as *const ();
     slots[131] = sync_cache as *const ();
@@ -297,7 +312,11 @@ pub(super) unsafe extern "system" fn create_x(
             allocator,
             address_reads: Vec::new(),
             bindings: Bindings::default(),
-            dispatches: Vec::new(),
+            graphics_bindings: Bindings::default(),
+            raster: draw::Raster::default(),
+            heaps: ShaderHeaps::default(),
+            program: None,
+            shader_work: Vec::new(),
             targets: Vec::new(),
             pending_cache_sync: false,
             closed: false,
@@ -427,7 +446,11 @@ unsafe extern "system" fn reset(
     recording.allocator = next;
     recording.address_reads.clear();
     recording.bindings = Bindings::default();
-    recording.dispatches.clear();
+    recording.graphics_bindings = Bindings::default();
+    recording.raster = draw::Raster::default();
+    recording.heaps = ShaderHeaps::default();
+    recording.program = None;
+    recording.shader_work.clear();
     recording.targets.clear();
     recording.pending_cache_sync = false;
     recording.closed = false;
@@ -469,7 +492,7 @@ pub(super) unsafe fn native_for_execution(
         generation: recording.generation,
         native: list.host.clone(),
         reads: recording.address_reads.clone(),
-        dispatches: recording.dispatches.clone(),
+        shader_work: recording.shader_work.clone(),
         _allocator: recording.allocator.snapshot(),
         _targets: recording.targets.clone(),
     })
@@ -499,7 +522,7 @@ impl Recording {
 }
 
 impl List {
-    fn compute_binding(&self, set: impl FnOnce(&mut Bindings) -> Option<()>) -> bool {
+    fn record_shader_state(&self, set: impl FnOnce(&mut Recording) -> Option<()>) -> bool {
         if !matches!(
             self.guest.kind,
             D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
@@ -508,7 +531,11 @@ impl List {
         }
         self.recording
             .lock()
-            .is_ok_and(|mut recording| !recording.closed && set(&mut recording.bindings).is_some())
+            .is_ok_and(|mut recording| !recording.closed && set(&mut recording).is_some())
+    }
+
+    fn compute_binding(&self, set: impl FnOnce(&mut Bindings) -> Option<()>) -> bool {
+        self.record_shader_state(|recording| set(&mut recording.bindings))
     }
 
     fn record_dispatch(&self, x: u32, y: u32, z: u32) -> Option<()> {
@@ -519,33 +546,53 @@ impl List {
         {
             return None;
         }
+        let call = writeback::ShaderCall::Dispatch([x, y, z]);
+        self.record_work(call, ![x, y, z].contains(&0), |host| unsafe {
+            host.Dispatch(x, y, z)
+        })
+    }
+
+    fn record_work(
+        &self,
+        call: writeback::ShaderCall,
+        active: bool,
+        command: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Option<()> {
         let mut recording = self.recording.lock().ok()?;
         if recording.closed {
             return None;
         }
-        let dispatch = Arc::new(
-            recording
-                .bindings
-                .prepare(unsafe { &*self.parent.as_ptr() }, [x, y, z])?,
-        );
-        recording.dispatches.try_reserve(1).ok()?;
-        recording.allocator.hold_dispatch(dispatch.clone()).ok()?;
-        if !dispatch.shadow_uses().is_empty() {
+        let (bindings, kind) = match call {
+            writeback::ShaderCall::Dispatch(_) => (&recording.bindings, PipelineKind::Compute),
+            writeback::ShaderCall::Draw if recording.raster.ready() => {
+                (&recording.graphics_bindings, PipelineKind::Graphics)
+            }
+            writeback::ShaderCall::Draw => return None,
+        };
+        let program = recording
+            .program
+            .as_ref()
+            .filter(|program| program.kind == kind)?;
+        let device = unsafe { &*self.parent.as_ptr() };
+        let work = Arc::new(bindings.prepare(device, program, &recording.heaps, active)?);
+        recording.shader_work.try_reserve(1).ok()?;
+        recording.allocator.hold_shader_work(work.clone()).ok()?;
+        if !work.shadow_uses().is_empty() {
             let id = self.id?;
             let barriers = self.barriers.as_ref()?;
-            let device = unsafe { &*self.parent.as_ptr() };
             let mut runtime = device.commands.lock().ok()?;
-            writeback::record_dispatch(
+            writeback::record_shader_work(
                 &mut runtime.tracker,
                 id,
                 barriers,
-                [x, y, z],
-                dispatch.shadow_uses(),
+                call,
+                work.shadow_uses(),
             )
             .ok()?;
         }
-        dispatch.record(&self.host, x, y, z);
-        recording.dispatches.push(dispatch);
+        work.bind(&self.host);
+        command(&self.host);
+        recording.shader_work.push(work);
         recording.pending_cache_sync = false;
         Some(())
     }
@@ -553,8 +600,16 @@ impl List {
 
 unsafe extern "system" fn set_pipeline(this: *const List, object: *const c_void) {
     let list = unsafe { &*this };
-    if !list.compute_binding(|bindings| unsafe { bindings.pipeline(list.parent.as_ptr(), object) })
-    {
+    if !list.record_shader_state(|recording| {
+        let program = unsafe { compute::program(list.parent.as_ptr(), object) }?;
+        if program.kind == PipelineKind::Graphics
+            && list.guest.kind != D3D12_COMMAND_LIST_TYPE_DIRECT
+        {
+            return None;
+        }
+        recording.program = Some(program);
+        Some(())
+    }) {
         unsupported_slot::<COMMAND_LIST, 25>()
     }
 }
@@ -568,16 +623,24 @@ unsafe extern "system" fn set_compute_root(this: *const List, object: *const c_v
 
 unsafe extern "system" fn set_heaps(this: *const List, count: u32, heaps: *const *mut c_void) {
     let list = unsafe { &*this };
-    if !list
-        .compute_binding(|bindings| unsafe { bindings.heaps(list.parent.as_ptr(), count, heaps) })
-    {
+    if !list.record_shader_state(|recording| {
+        let heaps = unsafe { ShaderHeaps::acquire(list.parent.as_ptr(), count, heaps) }?;
+        if recording.heaps != heaps {
+            recording.bindings.invalidate_tables();
+            recording.graphics_bindings.invalidate_tables();
+            recording.heaps = heaps;
+        }
+        Some(())
+    }) {
         unsupported_slot::<COMMAND_LIST, 32>()
     }
 }
 
 unsafe extern "system" fn set_compute_table(this: *const List, slot: u32, start: usize) {
     let list = unsafe { &*this };
-    if !list.compute_binding(|bindings| bindings.table(slot, start)) {
+    if !list
+        .record_shader_state(|recording| recording.bindings.table(&recording.heaps, slot, start))
+    {
         unsupported_slot::<COMMAND_LIST, 35>()
     }
 }
