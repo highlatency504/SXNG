@@ -304,6 +304,7 @@ pub(super) struct Dispatch {
     samplers: Option<ID3D12DescriptorHeap>,
     view_step: u64,
     sampler_step: u64,
+    active: bool,
 }
 
 impl Bindings {
@@ -383,7 +384,7 @@ impl Bindings {
         Some(())
     }
 
-    pub(super) fn prepare(&self, device: &Device) -> Option<Dispatch> {
+    pub(super) fn prepare(&self, device: &Device, groups: [u32; 3]) -> Option<Dispatch> {
         let layout = self.layout.as_ref()?;
         let program = self.program.as_ref()?;
         if !Arc::ptr_eq(layout, &program.layout) {
@@ -412,6 +413,7 @@ impl Bindings {
             samplers,
             view_step: step(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
             sampler_step: step(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
+            active: !groups.contains(&0),
         })
     }
 }
@@ -419,6 +421,18 @@ impl Bindings {
 impl Dispatch {
     pub(super) fn refresh(&self) -> bool {
         self.table.reads.iter().all(|read| read.refresh().is_ok())
+    }
+
+    pub(super) fn shadow_uses(&self) -> &[super::writeback::ShadowUse] {
+        if self.active {
+            &self.table.shadow_uses
+        } else {
+            &[]
+        }
+    }
+
+    pub(super) fn address_reads(&self) -> &[super::upload::AddressRead] {
+        &self.table.reads
     }
 
     pub(super) fn record(&self, list: &ID3D12GraphicsCommandList, x: u32, y: u32, z: u32) {

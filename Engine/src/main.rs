@@ -14,10 +14,12 @@ mod guest;
 
 use arguments::{Command, Installation, State};
 #[cfg(all(windows, target_arch = "x86_64"))]
-use guest::{GuestImage, PrepareError, Prepared, Request, RunError, RunReport, SessionReport};
+use guest::{
+    GuestImage, LinkedModule, PrepareError, Prepared, Request, RunError, RunReport, SessionReport,
+};
 
 const SCHEMA_VERSION: u32 = 1;
-const USAGE: &str = "usage: sxng-runner inspect <image> | \
+const USAGE: &str = "usage: sxng-runner inspect <image> | link <guest.exe|guest.dll> | \
     session <image> --data-dir <dir> --installation <guid> [--set key=value]... | \
     run <guest.exe|guest.dll> (--state-dir <dir> | --data-dir <dir> --installation <guid> \
     [--set key=value]...) [--trace]";
@@ -56,6 +58,7 @@ fn main() -> ExitCode {
             Ok(report) => success(report),
             Err(error) => image_diagnostic(error),
         },
+        Some(Command::Link { image }) => link(&image),
         Some(Command::Session {
             image,
             installation,
@@ -66,6 +69,20 @@ fn main() -> ExitCode {
             trace,
         }) => run(&image, state, trace),
         None => diagnostic(2, "arguments", USAGE),
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Serialize)]
+struct Linkage {
+    modules: Vec<LinkedModule>,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn link(image: &Path) -> ExitCode {
+    match GuestImage::open(image).and_then(|image| image.link()) {
+        Ok(modules) => success(Linkage { modules }),
+        Err(error) => image_diagnostic(error),
     }
 }
 
@@ -138,7 +155,15 @@ fn prepare(image: &Path, installation: Installation) -> Result<(GuestImage, Prep
 fn run_diagnostic(error: RunError) -> ExitCode {
     match error {
         RunError::State(error) => diagnostic(6, "state", &error.to_string()),
-        RunError::Load(error) => diagnostic(7, "load", &error.to_string()),
+        RunError::Load(message) => diagnostic(7, "load", &message),
+        RunError::Loader(status) => diagnostic(
+            7,
+            "load",
+            &format!("Windows could not load the guest process (0x{status:08X})"),
+        ),
+        RunError::Disconnected(error) => {
+            diagnostic(10, "protocol", &format!("guest pipe: {error}"))
+        }
         RunError::MissingExport(symbol) => diagnostic(
             8,
             "link",
@@ -165,6 +190,11 @@ fn run_diagnostic(error: RunError) -> ExitCode {
         }
         RunError::Child(error) => diagnostic(12, "process", &error.to_string()),
     }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn link(_: &Path) -> ExitCode {
+    diagnostic(6, "host", "link requires Windows x64")
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]

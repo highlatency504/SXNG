@@ -112,9 +112,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxng-command-state"
+version = "0.1.0"
+
+[[package]]
 name = "sxng-d3d12-xs"
 version = "0.1.0"
 dependencies = [
+ "sxng-command-state",
  "windows",
  "windows-sys",
 ]
@@ -126,6 +131,13 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys",
+]
+
+[[package]]
+name = "sxng-presentation"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]
