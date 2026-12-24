@@ -129,6 +129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxng-presentation"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "sxng-xapu"
 version = "0.1.0"
 dependencies = [
