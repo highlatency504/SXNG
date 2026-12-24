@@ -1,14 +1,14 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::c_void,
     os::windows::io::{FromRawHandle, OwnedHandle},
     ptr, slice,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        E_FAIL, E_INVALIDARG, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER,
+        E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER,
         ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GetLastError, INVALID_HANDLE_VALUE, S_OK,
     },
     System::{
@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 
 use super::{
     XBOX_PHYSICAL_PAGE_BYTES,
-    mapping::{Mappings, Section, SectionPage, SectionUsage, Usage as MappingUsage},
+    mapping::{CapturedRange, Mappings, Section, SectionPage, SectionUsage, Usage as MappingUsage},
 };
 
 const FRAMES_PER_PAGE: usize = XBOX_PHYSICAL_PAGE_BYTES >> 12;
@@ -104,12 +104,18 @@ struct Registry {
     next_frame: usize,
     batches: Vec<Batch>,
     mappings: Mappings,
+    next_write: u64,
+    writes: HashMap<u64, CapturedRange>,
 }
 
-static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
-    next_frame: FIRST_FRAME,
-    batches: Vec::new(),
-    mappings: Mappings::new(),
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
+    Mutex::new(Registry {
+        next_frame: FIRST_FRAME,
+        batches: Vec::new(),
+        mappings: Mappings::new(),
+        next_write: 1,
+        writes: HashMap::new(),
+    })
 });
 
 fn registry() -> MutexGuard<'static, Registry> {
@@ -213,7 +219,162 @@ unsafe extern "system" fn read_graphics_range(
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GraphicsWriteSpan {
+    offset: usize,
+    bytes: usize,
+    data: *const c_void,
+}
+
+#[unsafe(export_name = "SxngCaptureGraphicsWriteRange")]
+unsafe extern "system" fn capture_graphics_write(
+    address: usize,
+    bytes: usize,
+    out: *mut u64,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return E_INVALIDARG;
+    }
+    let mut registry = registry();
+    let capture = match registry.mappings.capture(address, bytes) {
+        Ok(capture) => capture,
+        Err(ERROR_NOT_ENOUGH_MEMORY) => return E_OUTOFMEMORY,
+        Err(_) => return E_INVALIDARG,
+    };
+    if !registry.capture_live(&capture) {
+        return E_INVALIDARG;
+    }
+    let token = registry.next_write;
+    let Some(next) = token.checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    if registry.writes.try_reserve(1).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    registry.writes.insert(token, capture);
+    registry.next_write = next;
+    unsafe { out.write(token) };
+    S_OK
+}
+
+#[unsafe(export_name = "SxngCancelGraphicsWriteRange")]
+extern "system" fn cancel_graphics_write(token: u64) -> i32 {
+    if registry().writes.remove(&token).is_some() {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
+}
+
+#[unsafe(export_name = "SxngPublishGraphicsWriteRange")]
+unsafe extern "system" fn publish_graphics_write(
+    token: u64,
+    spans: *const GraphicsWriteSpan,
+    count: usize,
+) -> i32 {
+    let Some(capture) = registry().writes.remove(&token) else {
+        return E_INVALIDARG;
+    };
+    if spans.is_null()
+        || !spans.is_aligned()
+        || count == 0
+        || count > capture.bytes
+        || count > isize::MAX as usize / size_of::<GraphicsWriteSpan>()
+    {
+        return E_INVALIDARG;
+    }
+    let mut owned_spans = Vec::<GraphicsWriteSpan>::new();
+    if owned_spans.try_reserve_exact(count).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    let descriptor_bytes = count * size_of::<GraphicsWriteSpan>();
+    let mut read = 0;
+    let status = unsafe {
+        ReadProcessMemory(
+            INVALID_HANDLE_VALUE,
+            spans.cast(),
+            owned_spans.as_mut_ptr().cast(),
+            descriptor_bytes,
+            &mut read,
+        )
+    };
+    if status == 0 || read != descriptor_bytes {
+        return E_FAIL;
+    }
+    unsafe { owned_spans.set_len(count) };
+    let spans = &owned_spans;
+    let mut previous_end = 0;
+    let mut total = 0;
+    for span in spans {
+        let Some(end) = span.offset.checked_add(span.bytes) else {
+            return E_INVALIDARG;
+        };
+        if span.bytes == 0
+            || span.offset < previous_end
+            || end > capture.bytes
+            || span.data.is_null()
+            || span.data.addr().checked_add(span.bytes).is_none()
+        {
+            return E_INVALIDARG;
+        }
+        previous_end = end;
+        total += span.bytes;
+    }
+    let mut staged = Vec::<u8>::new();
+    if staged.try_reserve_exact(total).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    let mut cursor = 0;
+    for group in
+        spans.chunk_by(|previous, next| previous.data.addr() + previous.bytes == next.data.addr())
+    {
+        let bytes = group.iter().map(|span| span.bytes).sum::<usize>();
+        let mut read = 0;
+        let status = unsafe {
+            ReadProcessMemory(
+                INVALID_HANDLE_VALUE,
+                group[0].data,
+                staged.as_mut_ptr().add(cursor).cast(),
+                bytes,
+                &mut read,
+            )
+        };
+        if status == 0 || read != bytes {
+            return E_FAIL;
+        }
+        cursor += bytes;
+    }
+    unsafe { staged.set_len(total) };
+
+    let mut registry = registry();
+    if !registry.mappings.matches_capture(&capture) || !registry.capture_live(&capture) {
+        return E_INVALIDARG;
+    }
+    let mut cursor = 0;
+    for span in spans {
+        unsafe {
+            ptr::copy_nonoverlapping(
+                staged.as_ptr().add(cursor),
+                ptr::with_exposed_provenance_mut::<u8>(capture.address + span.offset),
+                span.bytes,
+            )
+        };
+        cursor += span.bytes;
+    }
+    S_OK
+}
+
 impl Registry {
+    fn capture_live(&self, capture: &CapturedRange) -> bool {
+        capture.views.iter().all(|view| {
+            self.batches
+                .iter()
+                .find(|batch| Arc::as_ptr(&batch.section).addr() == view.section)
+                .is_some_and(|batch| batch.retired_pages(view.first_page, view.end_page) == 0)
+        })
+    }
+
     fn insert(&mut self, mut batch: Batch) -> Result<usize, u32> {
         let first = self.next_frame;
         let end = first + batch.section.pages * FRAMES_PER_PAGE;

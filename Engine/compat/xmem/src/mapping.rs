@@ -6,7 +6,9 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_ADDRESS, GetLastError, INVALID_HANDLE_VALUE},
+    Foundation::{
+        ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY, GetLastError, INVALID_HANDLE_VALUE,
+    },
     System::{
         Memory::{
             MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
@@ -53,6 +55,7 @@ struct View {
     first: SectionPage,
     pages: usize,
     ready: bool,
+    generation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -101,9 +104,24 @@ impl SectionUsage {
     }
 }
 
+pub(super) struct CapturedView {
+    base: usize,
+    generation: u64,
+    pub section: usize,
+    pub first_page: usize,
+    pub end_page: usize,
+}
+
+pub(super) struct CapturedRange {
+    pub address: usize,
+    pub bytes: usize,
+    pub views: Vec<CapturedView>,
+}
+
 pub(super) struct Mappings {
     reservations: BTreeMap<usize, Reservation>,
     views: BTreeMap<usize, View>,
+    next_generation: u64,
 }
 
 impl Mappings {
@@ -111,6 +129,7 @@ impl Mappings {
         Self {
             reservations: BTreeMap::new(),
             views: BTreeMap::new(),
+            next_generation: 1,
         }
     }
 
@@ -188,6 +207,42 @@ impl Mappings {
                 Requirement::Owned
             },
         )
+    }
+
+    pub(super) fn capture(&mut self, address: usize, bytes: usize) -> Result<CapturedRange, u32> {
+        if !self.validate(address, bytes, true) {
+            return Err(ERROR_INVALID_ADDRESS);
+        }
+        let mut views = Vec::new();
+        let end = address + bytes;
+        let mut cursor = address;
+        while cursor < end {
+            let (base, view) = self.view_at(cursor).ok_or(ERROR_INVALID_ADDRESS)?;
+            let stop = end.min(base + view.pages * PAGE);
+            views.try_reserve(1).map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+            views.push(CapturedView {
+                base,
+                generation: view.generation,
+                section: Arc::as_ptr(&view.first.section).addr(),
+                first_page: view.first.index + (cursor - base) / PAGE,
+                end_page: view.first.index + (stop - base).div_ceil(PAGE),
+            });
+            cursor = stop;
+        }
+        Ok(CapturedRange {
+            address,
+            bytes,
+            views,
+        })
+    }
+
+    pub(super) fn matches_capture(&mut self, capture: &CapturedRange) -> bool {
+        self.validate(capture.address, capture.bytes, true)
+            && capture.views.iter().all(|captured| {
+                self.views
+                    .get(&captured.base)
+                    .is_some_and(|view| view.generation == captured.generation)
+            })
     }
 
     fn validate_requirement(
@@ -474,6 +529,8 @@ impl Mappings {
         if !self.validate_requirement(base, bytes, Requirement::Placeholder) {
             return Err(ERROR_INVALID_ADDRESS);
         }
+        let generation = self.next_generation;
+        self.next_generation = generation.checked_add(1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
         let replace = || {
             unsafe {
                 MapViewOfFile3(
@@ -519,6 +576,7 @@ impl Mappings {
                     base,
                     View {
                         ready: false,
+                        generation,
                         ..view.clone()
                     },
                 );
@@ -530,6 +588,7 @@ impl Mappings {
             base,
             View {
                 ready: true,
+                generation,
                 ..view.clone()
             },
         );
@@ -554,6 +613,7 @@ impl Mappings {
                         first: page,
                         pages: 1,
                         ready: false,
+                        generation: 0,
                     },
                 ));
             }
