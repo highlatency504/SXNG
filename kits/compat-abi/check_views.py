@@ -1,4 +1,4 @@
-"""Verify copied Xbox CBV, SRV and UAV descriptors with a native compute readback."""
+"""Verify Xbox views, samplers and GPU resource contents with native readbacks."""
 
 import argparse
 import ctypes as c
@@ -6,13 +6,15 @@ from pathlib import Path
 import struct
 import unittest
 
-from check_abi import HR, INVALID_ARGUMENT, NOT_IMPLEMENTED, OUT, PTR, U32, U64, RootDesc, VersionedRoot, bind, blob_bytes
+from check_abi import (
+    HR, INVALID_ARGUMENT, NOT_IMPLEMENTED, OUT, PTR, U32, U64, RootDesc, VersionedRoot, VirtualConfig, bind, blob_bytes,
+)
 from check_descriptors import HEAP_IID, HeapDesc, PlacedHeap
 from check_device import (
     COMMAND_ALLOCATOR, COMMAND_QUEUE, FENCE, UNSUPPORTED_SLOT, XBOX_GRAPHICS_LIST6,
     HeapProperties, ListDescX, QueueDesc, exports, guid, make_device, method,
 )
-from check_gpu_copy import RESOURCE, BufferDesc, Range
+from check_gpu_copy import RESOURCE, AddressBufferDesc, BufferDesc, Range
 
 
 ROOT_SIGNATURE = "c54a6b66-72df-4ee8-8be5-a946a1429214"
@@ -38,6 +40,60 @@ void main(uint3 id : SV_DispatchThreadID)
     output_data[id.x] = ((input_data[id.x] * multiplier) ^ mask) + absent_data[id.x];
 }
 """
+
+
+TEXTURE2D = 3
+TEXTURE2D_VIEW = 4
+R8G8B8A8_TYPELESS, R8G8B8A8_UNORM = 27, 28
+GREEN_AS_RED = 0x1000 | 1 | 1 << 3 | 2 << 6 | 3 << 9
+SAMPLER_STRIDE = 16
+TEXTURE_SHADER = b"""
+Texture2D<float4> source : register(t0);
+SamplerState linear_clamp : register(s0);
+SamplerState point_clamp : register(s1);
+RWTexture2D<uint> target : register(u0);
+
+uint read(SamplerState state, float u)
+{
+    return (uint)round(source.SampleLevel(state, float2(u, 0.5), 0).r * 255);
+}
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    target[uint2(0, 0)] = read(linear_clamp, 0.5);
+    target[uint2(1, 0)] = read(point_clamp, 0.25);
+    target[uint2(2, 0)] = read(point_clamp, 0.75);
+    target[uint2(3, 0)] = read(linear_clamp, 0);
+}
+"""
+
+
+class CopyLocation(c.Structure):
+    _fields_ = [
+        ("resource", PTR), ("kind", U32), ("padding", U32), ("offset", U64),
+        ("format", U32), ("width", U32), ("height", U32), ("depth", U32), ("pitch", U32),
+    ]
+
+
+class Box(c.Structure):
+    _fields_ = [(name, U32) for name in ("left", "top", "front", "right", "bottom", "back")]
+
+
+class SamplerDesc(c.Structure):
+    _fields_ = [
+        ("filter", U32), ("u", U32), ("v", U32), ("w", U32), ("bias", c.c_float),
+        ("anisotropy", U32), ("comparison", U32), ("border", c.c_float * 4),
+        ("minimum", c.c_float), ("maximum", c.c_float),
+    ]
+
+
+def subresource(texture, index):
+    return CopyLocation(texture, 0, 0, index)
+
+
+def placed(buffer, offset, width, height, texture_format=R8G8B8A8_UNORM):
+    return CopyLocation(buffer, 1, 0, offset, texture_format, width, height, 1, (width * 4 + 255) & ~255)
 
 
 class DescriptorRange(c.Structure):
@@ -66,7 +122,7 @@ class Transition(c.Structure):
     ]
 
 
-def compile_shader():
+def compile_shader(source=SHADER):
     compiler = c.WinDLL("d3dcompiler_47.dll", winmode=0x800)
     compile_hlsl = bind(
         compiler, "D3DCompile", HR, c.c_char_p, ADDRESS, c.c_char_p, PTR, PTR,
@@ -74,7 +130,7 @@ def compile_shader():
     )
     result, errors = PTR(), PTR()
     status = compile_hlsl(
-        SHADER, len(SHADER), b"sxng-descriptor-check.hlsl", None, None,
+        source, len(source), b"sxng-descriptor-check.hlsl", None, None,
         b"main", b"cs_5_1", 1 << 11, 0, c.byref(result), c.byref(errors),
     )
     details = blob_bytes(errors).decode(errors="replace") if errors.value else ""
@@ -101,8 +157,8 @@ class DescriptorCompute(unittest.TestCase):
         self.assertEqual(status, 0, f"device slot {slot} returned 0x{status & 0xFFFFFFFF:08X}")
         return self.own(obj)
 
-    def heap(self, count, shader_visible):
-        desc = PlacedHeap(HeapDesc(0, count, shader_visible, 1), 0, 0)
+    def heap(self, count, shader_visible, kind=0):
+        desc = PlacedHeap(HeapDesc(kind, count, shader_visible, 1), 0, 0)
         return self.create_object(14, HEAP_IID, (PTR,), c.byref(desc))
 
     def buffer(self, size, heap, state, flags=0):
@@ -111,6 +167,67 @@ class DescriptorCompute(unittest.TestCase):
             27, RESOURCE, (PTR, U32, PTR, U32, PTR),
             c.byref(HeapProperties(heap, 0, 0, 1, 1)), 0, c.byref(desc), state, None,
         )
+
+    def texture(self, width, height, mips, texture_format, state, flags=0, layers=1):
+        desc = BufferDesc(TEXTURE2D, 0, width, height, layers, mips, texture_format, 1, 0, 0, flags)
+        return self.create_object(
+            27, RESOURCE, (PTR, U32, PTR, U32, PTR),
+            c.byref(HeapProperties(1, 0, 0, 1, 1)), 0, c.byref(desc), state, None,
+        )
+
+    def recorder(self):
+        self.queue = self.create_object(8, COMMAND_QUEUE, (PTR,), c.byref(QueueDesc(0, 0, 0, 1)))
+        self.allocator = self.create_object(9, COMMAND_ALLOCATOR, (U32,), 0)
+        self.commands = self.create_object(
+            73, XBOX_GRAPHICS_LIST6, (PTR, PTR, PTR),
+            c.byref(ListDescX(0, 6, 1, 0)), self.allocator, None,
+        )
+        self.fence = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        self.event = bind(kernel, "CreateEventW", PTR, PTR, c.c_int, c.c_int, c.c_wchar_p)(None, 0, 0, None)
+        self.assertTrue(self.event, c.get_last_error())
+        self.addCleanup(bind(kernel, "CloseHandle", c.c_int, PTR), self.event)
+        self.wait_event = bind(kernel, "WaitForSingleObject", U32, PTR, U32)
+
+    def copy_texture(self, target, source, region=None, x=0, y=0):
+        method(self.commands, 16, None, PTR, U32, U32, U32, PTR, PTR)(
+            self.commands, c.byref(target), x, y, 0, c.byref(source),
+            None if region is None else c.byref(region),
+        )
+
+    def copy_buffer(self, target, source, size):
+        method(self.commands, 15, None, PTR, U64, PTR, U64, U64)(self.commands, target, 0, source, 0, size)
+
+    def transition(self, resource, before, after, index=0xFFFFFFFF):
+        change = Transition(0, 0, resource, index, before, after)
+        self.assertEqual(method(self.commands, 26, U32, U32, PTR)(self.commands, 1, c.byref(change)), 0)
+
+    def submit(self, value):
+        self.assertEqual(method(self.commands, 9, HR)(self.commands), 0)
+        method(self.queue, 10, None, U32, PTR)(self.queue, 1, (PTR * 1)(self.commands))
+        self.assertEqual(method(self.queue, 16, HR, PTR, U64)(self.queue, self.fence, value), 0)
+
+    def finish(self, value):
+        self.assertEqual(method(self.fence, 9, HR, U64, PTR)(self.fence, value, self.event), 0)
+        self.assertEqual(self.wait_event(self.event, 5000), 0)
+        self.assertEqual(method(self.device, 37, HR)(self.device), 0)
+
+    def restart(self):
+        self.assertEqual(method(self.allocator, 8, HR)(self.allocator), 0)
+        self.assertEqual(method(self.commands, 10, HR, PTR, PTR)(self.commands, self.allocator, None), 0)
+
+    def read(self, resource, size):
+        mapped = PTR()
+        self.assertEqual(method(resource, 8, HR, U32, PTR, OUT)(
+            resource, 0, c.byref(Range(0, size)), c.byref(mapped)), 0)
+        try:
+            return c.string_at(mapped, size)
+        finally:
+            method(resource, 9, None, U32, PTR)(resource, 0, c.byref(Range(0, 0)))
+
+    def drop(self, obj):
+        self.assertEqual(method(obj, 2, U32)(obj), 0)
+        obj.value = None
 
     def write_upload(self, resource, offset, data):
         mapped = PTR()
@@ -123,16 +240,19 @@ class DescriptorCompute(unittest.TestCase):
         finally:
             method(resource, 9, None, U32, PTR)(resource, 0, c.byref(Range(offset, offset + len(data))))
 
-    def root_signature(self):
+    def root_signature(self, tables=(((2, 1, 0), (0, 2, 0), (1, 1, 0)),)):
         self.assertEqual(c.sizeof(DescriptorRange), 20)
         self.assertEqual(c.sizeof(RootTableParameter), 32)
-        ranges = (DescriptorRange * 3)(
-            DescriptorRange(2, 1, 0, 0, 0),
-            DescriptorRange(0, 2, 0, 0, 0xFFFFFFFF),
-            DescriptorRange(1, 1, 0, 0, 0xFFFFFFFF),
-        )
-        table = RootTableParameter(0, DescriptorTable(len(ranges), c.addressof(ranges)), 0)
-        request = VersionedRoot(1, RootDesc(1, c.addressof(table), 0, None, 0))
+        arrays = [
+            (DescriptorRange * len(table))(*(
+                DescriptorRange(kind, count, register, 0, 0xFFFFFFFF) for kind, count, register in table
+            ))
+            for table in tables
+        ]
+        parameters = (RootTableParameter * len(arrays))(*(
+            RootTableParameter(0, DescriptorTable(len(ranges), c.addressof(ranges)), 0) for ranges in arrays
+        ))
+        request = VersionedRoot(1, RootDesc(len(parameters), c.addressof(parameters), 0, None, 0))
         serialize = bind(self.modules[1], "D3D12SerializeVersionedRootSignature", HR, PTR, OUT, OUT)
         blob, errors = PTR(), PTR()
         status = serialize(c.byref(request), c.byref(blob), c.byref(errors))
@@ -268,6 +388,207 @@ class DescriptorCompute(unittest.TestCase):
         expected = [((value * multiplier) & 0xFFFFFFFF) ^ mask for value in payload]
         self.assertEqual(actual, struct.pack(f"<{ARRAY_LENGTH}I", *expected))
         self.assertEqual(method(device, 37, HR)(device), 0)
+
+    def test_textures_keep_every_subresource_while_released_in_flight_and_after_restart(self):
+        self.assertEqual(c.sizeof(CopyLocation), 48)
+        width, height, layers = 37, 21, 2
+        regions, size = [], 0
+        for index in range(6 * layers):
+            mip = index % 6
+            location = placed(None, size, max(1, width >> mip), max(1, height >> mip))
+            regions.append(location)
+            size = (size + location.pitch * location.height + 511) & ~511
+        self.recorder()
+        gate = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        readback = self.buffer(size, 3, 0x400)
+        for turn in (1, 2):
+            if turn == 2:
+                self.restart()
+            payload = bytes((index * 37 + (index >> 8) * 11 + turn) & 0xFF for index in range(size))
+            upload = self.buffer(size, 2, 0xAC3)
+            self.write_upload(upload, 0, payload)
+            texture = self.texture(width, height, 0, R8G8B8A8_UNORM, 0x400, layers=layers)
+            reported = BufferDesc()
+            method(texture, 10, None, PTR)(texture, c.byref(reported))
+            self.assertEqual((reported.dimension, reported.width, reported.height, reported.depth, reported.mips),
+                             (TEXTURE2D, width, height, layers, 6))
+            for index, region in enumerate(regions):
+                region.resource = upload.value
+                self.copy_texture(subresource(texture, index), region)
+            self.transition(texture, 0x400, 0x800)
+            for index, region in enumerate(regions):
+                region.resource = readback.value
+                self.copy_texture(region, subresource(texture, index))
+            self.assertEqual(method(self.queue, 17, HR, PTR, U64)(self.queue, gate, turn), 0)
+            self.submit(turn)
+            self.drop(texture)
+            self.drop(upload)
+            self.assertEqual(method(self.fence, 8, U64)(self.fence), turn - 1)
+            self.assertEqual(method(gate, 10, HR, U64)(gate, turn), 0)
+            self.finish(turn)
+            actual = self.read(readback, size)
+            for index, region in enumerate(regions):
+                for row in range(region.height):
+                    start = region.offset + row * region.pitch
+                    end = start + region.width * 4
+                    self.assertEqual(actual[start:end], payload[start:end], f"subresource {index}, row {row}")
+
+    def test_default_buffer_keeps_contents_between_submissions(self):
+        size = 65536 + 256
+        payload = bytes((index * 29 + (index >> 8)) & 0xFF for index in range(size))
+        upload, readback = self.buffer(size, 2, 0xAC3), self.buffer(size, 3, 0x400)
+        retained = self.buffer(size, 1, 0)
+        self.write_upload(upload, 0, payload)
+        self.recorder()
+        self.transition(retained, 0, 0x400)
+        self.copy_buffer(retained, upload, size)
+        self.transition(retained, 0x400, 0x800)
+        self.submit(1)
+        self.finish(1)
+        self.write_upload(upload, 0, bytes(size))
+        self.restart()
+        self.copy_buffer(readback, retained, size)
+        self.submit(2)
+        self.finish(2)
+        self.assertEqual(self.read(readback, size), payload)
+
+    def test_texture_copies_and_creation_reject_unsupported_ranges(self):
+        self.recorder()
+        upload, readback = self.buffer(4096, 2, 0xAC3), self.buffer(4096, 3, 0x400)
+        texture = self.texture(8, 4, 1, R8G8B8A8_UNORM, 0x400)
+        valid = placed(upload, 0, 8, 4)
+        invalid = (
+            (subresource(texture, 1), valid, None, 0),
+            (subresource(texture, 0), placed(upload, 256, 8, 4), None, 0),
+            (subresource(texture, 0), placed(upload, 3584, 8, 4), None, 0),
+            (subresource(texture, 0), valid, None, 1),
+            (subresource(texture, 0), valid, None, 0xFFFFFFFF),
+            (subresource(texture, 0), valid, Box(0, 0, 0, 9, 1, 1), 0),
+            (subresource(texture, 0), valid, Box(2, 0, 0, 2, 1, 1), 0),
+            (placed(readback, 0, 8, 4), valid, None, 0),
+            (subresource(upload, 0), valid, None, 0),
+        )
+        for target, source, region, x in invalid:
+            with self.subTest(x=x, offset=source.offset):
+                self.assert_diagnostic(self.copy_texture, target, source, region, x)
+        self.assert_diagnostic(self.copy_buffer, readback, texture, 4)
+        self.assert_diagnostic(self.transition, texture, 0x400, 0x800, 1)
+        self.assertEqual(method(texture, 8, HR, U32, PTR, OUT)(texture, 0, None, None), INVALID_ARGUMENT)
+
+        create = method(self.device, 27, HR, PTR, U32, PTR, U32, PTR, PTR, OUT)
+        for desc, heap, state, expected in (
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, 40, 1, 0, 0, 2), 1, 0, NOT_IMPLEMENTED),
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 2, 0xAC3, NOT_IMPLEMENTED),
+            (BufferDesc(TEXTURE2D, 0, 0, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 1, 0, INVALID_ARGUMENT),
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 1, 8, INVALID_ARGUMENT),
+        ):
+            rejected = PTR(1)
+            self.assertEqual(create(self.device, c.byref(HeapProperties(heap, 0, 0, 1, 1)), 0, c.byref(desc),
+                                    state, None, guid(RESOURCE), c.byref(rejected)), expected)
+            self.assertIsNone(rejected.value)
+        self.copy_texture(subresource(texture, 0), valid, Box(1, 1, 0, 3, 2, 1), 6, 3)
+        self.submit(1)
+        self.finish(1)
+
+    def test_shader_samples_a_texture_mip_and_writes_a_texture(self):
+        self.assertEqual(c.sizeof(SamplerDesc), 52)
+        device = self.device
+        root = self.root_signature((((0, 1, 0), (1, 1, 0)), ((3, 2, 0),)))
+        shader = compile_shader(TEXTURE_SHADER)
+        desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
+        upload, readback = self.buffer(256, 2, 0xAC3), self.buffer(256, 3, 0x400)
+        self.write_upload(upload, 0, bytes((9, 40, 9, 255, 9, 200, 9, 255)))
+        source = self.texture(4, 2, 2, R8G8B8A8_TYPELESS, 0x400)
+        target = self.texture(4, 1, 1, R32_UINT, 8, flags=4)
+        views, samplers, staging = self.heap(2, True), self.heap(5, True, 1), self.heap(2, False, 1)
+        view_start = method(views, 10, ADDRESS)(views)
+        sampler_start = method(samplers, 10, ADDRESS)(samplers) + 3 * SAMPLER_STRIDE
+        staging_start = method(staging, 9, ADDRESS)(staging)
+
+        def srv(mip):
+            return (U32 * 10)(R8G8B8A8_UNORM, TEXTURE2D_VIEW, GREEN_AS_RED, 0xDEAD, mip, 1)
+
+        create_srv = method(device, 18, None, PTR, PTR, ADDRESS)
+        create_srv(device, source, c.byref(srv(1)), view_start)
+        uav = (U32 * 10)(R32_UINT, TEXTURE2D_VIEW)
+        method(device, 19, None, PTR, PTR, PTR, ADDRESS)(
+            device, target, None, c.byref(uav), view_start + STRIDE)
+        create_sampler = method(device, 22, None, PTR, ADDRESS)
+        limits = (0, 1, 1, (c.c_float * 4)(), 0, 100)
+        linear, point = SamplerDesc(0x15, 3, 3, 3, *limits), SamplerDesc(0, 3, 3, 3, *limits)
+        create_sampler(device, c.byref(linear), staging_start)
+        create_sampler(device, c.byref(point), staging_start + SAMPLER_STRIDE)
+        self.assert_diagnostic(create_sampler, device, c.byref(SamplerDesc(0x15, 0, 3, 3, *limits)), staging_start)
+        self.assert_diagnostic(create_sampler, device, c.byref(linear), staging_start + 2 * SAMPLER_STRIDE)
+        self.assert_diagnostic(create_sampler, device, c.byref(linear), view_start)
+        method(device, 24, None, U32, ADDRESS, ADDRESS, U32)(device, 2, sampler_start, staging_start, 1)
+
+        self.recorder()
+        commands = self.commands
+        self.copy_texture(subresource(source, 1), placed(upload, 0, 2, 1))
+        self.transition(source, 0x400, 0x40)
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        set_heaps = method(commands, 32, None, U32, PTR)
+        set_table = method(commands, 35, None, U32, ADDRESS)
+        dispatch = method(commands, 14, None, U32, U32, U32)
+        set_heaps(commands, 1, (PTR * 1)(views))
+        self.assert_diagnostic(set_table, commands, 1, sampler_start)
+        self.assert_diagnostic(set_heaps, commands, 2, (PTR * 2)(views, views))
+        set_heaps(commands, 2, (PTR * 2)(samplers, views))
+        set_table(commands, 0, view_start)
+        set_table(commands, 1, sampler_start + SAMPLER_STRIDE)
+        self.assert_diagnostic(dispatch, commands, 1, 1, 1)
+        set_table(commands, 1, sampler_start)
+        create_srv(device, source, c.byref(srv(2)), view_start)
+        self.assert_diagnostic(dispatch, commands, 1, 1, 1)
+        create_srv(device, source, c.byref(srv(1)), view_start)
+        dispatch(commands, 1, 1, 1)
+        self.transition(target, 8, 0x800)
+        self.copy_texture(placed(readback, 0, 4, 1, R32_UINT), subresource(target, 0))
+        self.submit(1)
+        self.drop(source)
+        self.drop(target)
+        self.finish(1)
+        self.assertEqual(struct.unpack("<4I", self.read(readback, 16)), (120, 40, 200, 40))
+
+    def test_texture_upload_reads_mapped_guest_memory(self):
+        xmem, graphics = self.modules
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        self.assertEqual(bind(graphics, "D3D12ConfigureVirtualMemoryX", HR, PTR)(
+            c.byref(VirtualConfig(0, 4, 0))), 0)
+        page = 1 << 16
+        base = bind(xmem, "XMemVirtualAlloc", PTR, PTR, ADDRESS, U32, U64, U32)(None, 4 * page, 0x42000, 7, 1)
+        self.assertTrue(base, c.get_last_error())
+        map_pages = bind(xmem, "XMemMapPhysicalPages", PTR, PTR, ADDRESS, PTR)
+        release = bind(kernel, "VirtualFree", c.c_int, PTR, ADDRESS, U32)
+
+        def cleanup():
+            map_pages(base, 1, None)
+            release(base, 4 * page, 0x8001)
+            self.assertTrue(release(base, 0, 0x8000), c.get_last_error())
+
+        self.addCleanup(cleanup)
+        count, pages = ADDRESS(1), (ADDRESS * 1)()
+        self.assertTrue(bind(xmem, "XMemAllocatePhysicalPages", c.c_int, U64, PTR, PTR)(
+            0, c.byref(count), pages), c.get_last_error())
+        self.addCleanup(bind(xmem, "XMemFreePhysicalPages", c.c_int, ADDRESS, PTR), 1, pages)
+        self.assertEqual(map_pages(base, 1, pages), base)
+        desc = AddressBufferDesc(1, 0, page, 1, 1, 1, 0, 1, 0, 1, 0x20004)
+        source = self.create_object(133, RESOURCE, (ADDRESS, PTR, c.c_int32, PTR), base, c.byref(desc), -1, None)
+        texture, readback = self.texture(16, 3, 1, R8G8B8A8_UNORM, 0x400), self.buffer(768, 3, 0x400)
+        self.recorder()
+        self.copy_texture(subresource(texture, 0), placed(source, 1024, 16, 3))
+        self.transition(texture, 0x400, 0x800)
+        self.copy_texture(placed(readback, 0, 16, 3), subresource(texture, 0))
+        payload = bytes((index * 13 + (index >> 8) * 7) & 0xFF for index in range(768))
+        c.memmove(base + 1024, payload, len(payload))
+        self.submit(1)
+        self.finish(1)
+        actual = self.read(readback, 768)
+        for row in range(3):
+            self.assertEqual(actual[row * 256:row * 256 + 64], payload[row * 256:row * 256 + 64])
 
 
 if __name__ == "__main__":
