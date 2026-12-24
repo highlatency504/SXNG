@@ -16,6 +16,7 @@ function Assert-Workflow($Condition, [string] $Message) {
 $source = (Resolve-Path -LiteralPath $SxngRoot).ProviderPath
 $productScript = Join-Path $source 'dev.ps1'
 Assert-Workflow (Test-Path -LiteralPath $productScript -PathType Leaf) "Missing $productScript"
+$productScriptText = Get-Content -LiteralPath $productScript -Raw
 $temp = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath
 $runName = 'sxng-workflow-check-' + [guid]::NewGuid().ToString('N')
 $run = (New-Item -ItemType Directory -Path (Join-Path $temp $runName)).FullName
@@ -57,6 +58,12 @@ try {
     }
     New-Item -ItemType Directory -Path $repo,$lab,$tools | Out-Null
     Copy-Item -LiteralPath $productScript -Destination (Join-Path $repo 'dev.ps1')
+    $commandStateKit = New-Item -ItemType Directory -Path (Join-Path $lab 'kits/command-state') -Force
+    [IO.File]::WriteAllText((Join-Path $commandStateKit.FullName 'check.ps1'), @'
+param([string] $SxngRoot)
+Add-Content -LiteralPath $env:SXNG_WORKFLOW_CHECK_TRACE -Value ('command-state ' + $SxngRoot)
+exit 0
+'@)
     $folders = @(
         'Engine/target/x86_64-pc-windows-msvc/debug',
         'Engine/target/x86_64-pc-windows-msvc/release',
@@ -146,7 +153,7 @@ exit /b 0
         Assert-Workflow (Test-Path -LiteralPath $tag) 'status removed generated data'
 
         $verified = Invoke-WorkflowFixture 'verify Release' @('verify', '-Profile', 'Release', '-Suite', 'Graphics')
-        Assert-WorkflowCalls $verified @(
+        $graphicsCalls = @(
             '^node --check .*roadmap\.mjs',
             '^node .*roadmap\.mjs.* validate',
             '^rustup show active-toolchain',
@@ -159,9 +166,26 @@ exit /b 0
             '^python -B .*check_device\.py.*[/\\]release',
             '^python -B .*check_descriptors\.py.*[/\\]release',
             '^python -B .*check_gpu_copy\.py.*[/\\]release',
-            '^python -B .*check_views\.py.*[/\\]release',
-            '^python -B .*check_xmem\.py.*[/\\]release[/\\]xmem\.dll'
-        ) 'verify Release'
+            '^python -B .*check_views\.py.*[/\\]release'
+        )
+        if ($productScriptText.Contains("'check_gpu_readback'")) {
+            $graphicsCalls += '^python -B .*check_gpu_readback\.py.*[/\\]release'
+        }
+        $graphicsCalls += '^python -B .*check_xmem\.py.*[/\\]release[/\\]xmem\.dll'
+        Assert-WorkflowCalls $verified $graphicsCalls 'verify Release'
+
+        if ($productScriptText.Contains("'CommandState'")) {
+            $state = Invoke-WorkflowFixture 'verify CommandState' @('verify', '-Area', 'Engine', '-Profile', 'Release', '-Suite', 'CommandState')
+            Assert-WorkflowCalls $state @(
+                '^node --check .*roadmap\.mjs',
+                '^node .*roadmap\.mjs.* validate',
+                '^rustup show active-toolchain',
+                '^cargo fmt --all -- --check',
+                '^cargo build (?=.*--workspace)(?=.*--locked)(?=.*--release)',
+                '^cargo clippy (?=.*--workspace)(?=.*--locked)(?=.*--release)(?=.*-D warnings)',
+                ('^command-state ' + [regex]::Escape($repo) + '$')
+            ) 'verify CommandState'
+        }
 
         $built = Invoke-WorkflowFixture 'build Debug' @('build', '-Profile', 'Debug')
         Assert-WorkflowCalls $built @(
