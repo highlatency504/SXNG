@@ -8,7 +8,7 @@ The checks need Windows x64 and Python 3.13. Build `sxng-xg-xs` and `sxng-xmem` 
 python -B kits/placed-texture-input/check.py $binaries
 ```
 
-The device check also needs the matching Release engine build and a Windows D3D12 hardware adapter. It copies a placed descriptor into a shader-visible heap, samples every texel on the GPU and executes the same list again after the source address is remapped. It also checks that a misaligned address and an unmapped read fail before GPU work is submitted. The same recipe checks volume uploads with one voxel and a five-slice volume with distinct data at each coordinate.
+The device check also needs the matching Release engine build and a Windows D3D12 hardware adapter. It copies a placed descriptor into a shader-visible heap, samples every texel on the GPU and executes the same list again after the source address is remapped. It also checks that a misaligned address and an unmapped read fail before GPU work is submitted. The same recipe checks volume uploads with one voxel and a five-slice volume with distinct data at each coordinate. Cube sampling covers all faces of a 1 × 1 cube, a 9 × 9 cube, a two-cube array and two selected cubes inside a three-cube texture. The 2D array cases read a full six-layer texture, eight consecutive layers of a 13-layer texture and a single selected layer. The shaders report the dimensions and texel values through readback. Invalid ranges and non-square cubes preserve the descriptor already in the heap.
 
 ```powershell
 python -B kits/placed-texture-input/gpu_check.py $binaries
