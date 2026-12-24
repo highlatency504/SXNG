@@ -175,6 +175,7 @@ static VTABLE: Vtable<160> = {
     slots[48] = queue::create_x as *const ();
     slots[57] = compute::precompiled_unavailable as *const ();
     slots[61] = samplers::create_x as *const ();
+    slots[62] = compute::create_pipeline_x as *const ();
     slots[67] = compute::precompiled_unavailable as *const ();
     slots[73] = command_list::create_x as *const ();
     slots[74] = page_pool::register as *const ();

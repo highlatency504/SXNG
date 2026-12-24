@@ -361,6 +361,23 @@ pub(super) unsafe extern "system" fn create_pipeline(
     unsafe { create_compute(parent, root, desc.bytecode, out) }
 }
 
+pub(super) unsafe extern "system" fn create_pipeline_x(
+    parent: *mut Device,
+    desc: *const ComputeHead,
+    extensions: u32,
+    _: *const c_void,
+    iid: *const GUID,
+    out: Output,
+) -> i32 {
+    if extensions == 0 {
+        return unsafe { create_pipeline(parent, desc, iid, out) };
+    }
+    match unsafe { validate(iid, out, false) } {
+        Ok(()) => E_NOTIMPL,
+        Err(status) => status,
+    }
+}
+
 pub(super) unsafe fn create_compute(
     parent: *mut Device,
     root: Arc<Layout>,
