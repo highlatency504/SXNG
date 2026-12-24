@@ -5,6 +5,7 @@ mod graphics;
 mod host;
 mod mapping;
 mod physical;
+mod retention;
 mod statistics;
 mod virtual_allocations;
 

@@ -14,6 +14,7 @@ use super::{
         COMPRESSED_OFFSET_ALIGNMENT, MAX_NAME_CHARS, MAX_PATH_CHARS, MAX_REQUEST_BYTES, Request,
         RequestFailure, RequestOptions, SOURCE_FILE,
     },
+    pages::Range,
     storage_file::{self, FileCore},
 };
 
@@ -22,12 +23,12 @@ const LAST_SWIZZLE_MODE: u64 = 4;
 
 pub(super) enum Source {
     File { core: Arc<FileCore>, offset: u64 },
-    Memory(usize),
+    Memory(Range),
 }
 
 pub(super) struct ReadRequest {
     pub options: RequestOptions,
-    pub destination: usize,
+    pub destination: Range,
     pub destination_size: u32,
     pub source: Source,
     pub source_size: u32,
@@ -53,11 +54,11 @@ impl ReadRequest {
                 core,
                 offset: request.source.file_offset,
             },
-            None => Source::Memory(request.source.address.addr()),
+            None => Source::Memory(Range::new(request.source.address.expose_provenance())),
         };
-        let captured = Self {
+        let mut captured = Self {
             options,
-            destination: request.destination.address.addr(),
+            destination: Range::new(request.destination.address.expose_provenance()),
             destination_size: request.destination_size,
             source,
             source_size: request.source_size,
@@ -65,7 +66,21 @@ impl ReadRequest {
             name: request.name.addr(),
             canceled: AtomicBool::new(false),
         };
+        let verdict = verdict.and_then(|()| captured.retain_pages(request));
         (captured, verdict)
+    }
+
+    fn retain_pages(&mut self, request: &Request) -> Result<(), i32> {
+        if self.options.physical_destination() {
+            self.destination
+                .retain_pages(request.destination.page_offset, self.destination_size)?;
+        }
+        if self.options.physical_source()
+            && let Source::Memory(source) = &mut self.source
+        {
+            source.retain_pages(request.source.file_offset as u16, self.source_size)?;
+        }
+        Ok(())
     }
 
     pub(super) fn matches(&self, mask: u64, value: u64) -> bool {
@@ -89,11 +104,11 @@ impl ReadRequest {
                 filename[..length].copy_from_slice(&path[..length]);
                 (*offset, ptr::null_mut())
             }
-            Source::Memory(address) => (0, *address as *mut c_void),
+            Source::Memory(range) => (0, range.address as *mut c_void),
         };
         RequestFailure {
             options: self.options,
-            destination: self.destination as *mut c_void,
+            destination: self.destination.address as *mut c_void,
             destination_size: self.destination_size,
             filename,
             file_offset,
@@ -114,22 +129,18 @@ fn validate(request: &Request, from_file: bool) -> Result<(), i32> {
     {
         return Err(E_INVALIDARG);
     }
-    if options.physical_destination()
-        || options.physical_source()
-        || options.bcpack_mode() != 0
-        || options.swizzle_mode() != 0
-    {
+    if options.bcpack_mode() != 0 || options.swizzle_mode() != 0 {
         return Err(E_NOTIMPL);
     }
     let source_bytes = u64::from(request.source_size);
     let destination_bytes = u64::from(request.destination_size);
     let resident_source = if from_file { 0 } else { source_bytes };
-    let destination = request.destination.address.addr();
+    let destination = (!options.physical_destination()).then(|| request.destination.address.addr());
     if source_bytes == 0
         || destination_bytes == 0
         || resident_source + destination_bytes > MAX_REQUEST_BYTES
         || !options.zlib() && source_bytes != destination_bytes
-        || !valid_range(destination, request.destination_size)
+        || destination.is_some_and(|address| !valid_range(address, request.destination_size))
     {
         return Err(E_INVALIDARG);
     }
@@ -139,11 +150,15 @@ fn validate(request: &Request, from_file: bool) -> Result<(), i32> {
             .checked_add(source_bytes)
             .is_some_and(|end| end <= i64::MAX as u64)
             && (!options.zlib() || offset.is_multiple_of(COMPRESSED_OFFSET_ALIGNMENT))
+    } else if options.physical_source() {
+        true
     } else {
         let source = request.source.address.addr();
         valid_range(source, request.source_size)
-            && (source + request.source_size as usize <= destination
-                || destination + request.destination_size as usize <= source)
+            && destination.is_none_or(|destination| {
+                source + request.source_size as usize <= destination
+                    || destination + request.destination_size as usize <= source
+            })
     };
     valid_source.then_some(()).ok_or(E_INVALIDARG)
 }
