@@ -142,6 +142,7 @@ static VTABLE: Vtable<160> = {
     slots[16] = compute::create_root as *const ();
     slots[17] = views::create_cbv as *const ();
     slots[18] = views::create_srv as *const ();
+    slots[70] = views::create_placed_srv as *const ();
     slots[19] = views::create_uav as *const ();
     slots[20] = views::create_rtv as *const ();
     slots[21] = views::create_dsv as *const ();
