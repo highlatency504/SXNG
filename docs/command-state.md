@@ -1,0 +1,76 @@
+# Command state and readback dependencies
+
+## Design decision
+
+The command-state component provides a device-scoped, platform-independent state and dependency model for D3D12 command recording and submission. It has no graphics API handles and no third-party dependencies.
+
+A command-list-local state cache cannot validate transitions or hazards between lists that are reordered at submission. A single global state map updated during recording also cannot represent concurrently recorded lists. The selected design records operations per list and applies them in submission order against a transactional shadow of the touched device resources. The adapter retains the native list, queue, resource and fence objects and remains responsible for creating native commands. This boundary permits deterministic testing of the dependency model independently of GPU access.
+
+The product crate lives in `Engine/compat/command-state`. Its independent validation kit lives on the lab branch. Registration as a dependency in the graphics adapter is an integration step. The crate does not submit GPU commands itself.
+
+## Ownership and submission
+
+| Object | Contract |
+| --- | --- |
+| `DeviceState<P>` | Owns registries, resource state, queue order and retained payloads. The adapter serializes mutations for each device. |
+| `ResourceId`, `ListId`, `AllocatorId`, `QueueId` | Device-scoped, never-reused logical identifiers. Register after successful native creation and retire or release at the corresponding logical lifetime boundary. |
+| `AllocationKey` | Identifies a specific underlying allocation and its generation. Supply real overlapping placements for placed or aliased resources. Reuse an identity only with the correct generation. |
+| `CompletionPoint` | Queue and monotonically increasing private submission serial. It is independent of guest fence values. |
+| `SignalPoint` | Immutable snapshot of the queue dependency frontier. Capture after the native queue signal is accepted. Apply `wait_for` only after a corresponding native queue wait is accepted. |
+| `PreparedSubmission` | Validates closed lists in array order, allocator epochs, transitions, access and dependency hazards, and requested tail copies. Holds exclusive device access until committed or dropped. |
+| `P` | Native lifetime payload holding all references, including tail command lists, allocators, descriptors and staging storage required until private GPU completion. |
+
+Register buffers, textures, heap classes, capability flags and initial states at creation. Use `register_enhanced_resource` for enhanced-mode textures with a known initial layout, and for enhanced-mode buffers with `Layout::Undefined` as the layout-free registration marker. Native heap restrictions remain authoritative. Upload and readback heaps retain their fixed legacy access constraints.
+
+Create list and allocator identifiers in the native wrapper. Use the allocator reset, list reset and close checks before changing native state. A list generation can refer only to the allocator epoch against which it was recorded. A native failure must leave the CPU representation of the previous phase intact.
+
+Prepare the complete list array on the intended queue. Issue the corresponding native submission using the validated array and any planned tail commands, then signal a private, monotonically increasing completion fence. Commit the actual accepted submission with a retained payload. A failed operation before native execution can drop the preparation. If native execution is accepted and private signaling later fails, commit and retain the payload until completion is proven or controlled device teardown occurs.
+
+Call `observe_completion(queue, serial)` only from verified host fence completion. It advances the queue's private completed serial and returns the payloads that can be retired. A guest fence can be signaled by multiple sources or reused with non-monotonic values. The native adapter must resolve those semantics to proven signal associations before applying dependency frontiers. Pending waits on a future signal require separate native scheduling and are outside this model.
+
+## Recording and barriers
+
+- Translate explicit guest state transitions and barriers at `record_transitions` into `record_barriers`. Retain the distinction between legacy transitions, UAV barriers, aliasing and enhanced texture or buffer barriers.
+- At `record_dispatch`, provide each known SRV, UAV and indirect-argument access using the currently bound descriptors. Draw, clear and resolve commands use the same access representation. Use `ByteRange` for exact buffer intervals; unknown shader-referenced intervals cover the entire buffer. Empty dispatch dimensions record no resource access.
+- At `copy_buffer_region`, use `record_copy_buffer` with both offsets and exact byte count. The model validates sizes without reading any guest or host memory.
+- Translate cache pairing through `record_global_sync` and `record_cache_sync` only where the native command implements the corresponding full dependency. A partial synchronization must not be presented as a full one.
+- Record enhanced texture layout transitions per subresource. A layout survives a submission boundary. Legacy state promotion and decay are applied at the complete execute batch boundary, never between lists in the same batch. Switch between legacy and enhanced models only through synchronized common state.
+- A legacy UAV barrier synchronizes legacy UAV accesses. An enhanced buffer or global barrier denotes a full dependency for the represented prior accesses. The native adapter must validate and implement the actual synchronization/access masks before recording such a contract. Native scope translation and feature detection stay with the graphics adapter.
+
+The tracker records logical ranges for buffers, enforces one ordered writer queue per resource and checks other queues for overlapping read/write hazards. Completed private fence points and proven transitive queue waits satisfy a dependency. Concurrent disjoint accesses can avoid unnecessary dependencies when the resource access model permits it. Whole-resource transitions and alias operations conservatively order all prior resource users.
+
+## Readback tail
+
+`DeviceState::prepare_with_readbacks(queue, lists, copies)` adds buffer readback operations after the supplied command lists. Each requested copy specifies a device buffer source, a readback heap destination, byte offsets and length. Invalid spans, overlapping destination intervals in one batch, unresolved accesses and incorrect queue or resource ownership reject the complete preparation.
+
+Examine `PreparedSubmission::readback_plan()` before submitting. For each ordered entry:
+
+1. Emit its optional barrier. For legacy state, use `LegacyTransition` from the indicated prior state to copy source. For `EnhancedBuffer`, use an enhanced whole-buffer access dependency.
+2. Emit the requested native buffer copy. The tail contains only the planned synchronization and copy operations.
+3. Submit the tail with the preceding lists in the **same native ExecuteCommandLists array** when the plan represents one batch.
+
+For an overlapping shader write in that execute batch, the enhanced dependency includes a before scope covering all relevant shader stages and unordered access, and an after scope covering copy and copy-source access. For overlapping copy writes, cover copy and copy-destination access as preceding producers. When a whole-buffer barrier is required, the producer flags include all unflushed writes on that buffer, including disjoint writes of other classes. Translate any other write conservatively to the valid native producer scopes. The enhanced buffer barrier uses offset zero and a whole resource size. The byte interval is for logical dependency selection.
+
+A disjoint read does not need a new range-derived barrier. The adapter must supply full intervals when its access information is incomplete.
+
+This plan deliberately places the copies at the end of one native execute batch. D3D12 completes commands and flushes prior writes at execute-batch completion. Legacy buffer state then decays to common, and enhanced buffers have no persistent layout. Consequently the plan needs no return transition to UAV or post-copy access barrier. Before that boundary the legacy buffer is still in copy-source state (or a compatible combined read state). The plan must not be inserted ahead of other guest commands in the same execution. If intermediate copy placement is introduced, it needs a separate contract with a dependency from the copy to the next consumer and, for legacy barriers, the actual transition required by the next access.
+
+The next same-queue native execute batch can start with a valid legacy promotion or enhanced access. A subsequent queue that writes bytes read by the copy must prove a dependency on the readback submission unless its private completion has already been observed. Disjoint enhanced read/write intervals remain eligible for independent scheduling within the queue and resource restrictions. See the barrier-free access and legacy state decay sections of the D3D12 references below.
+
+After native acceptance, `commit_with_readbacks` returns the private completion point and generation-specific tickets. Retain the destination and its native staging allocation in the submission payload. A ticket is Pending until its private completion point is observed, Ready only while the matching destination interval holds that copy, or Stale after retirement, alias invalidation or a later write overlapping that interval.
+
+When publishing data from staging into a separately mapped memory domain, pair each ticket with the corresponding write-range capture token obtained before native execution. The memory service owns mapping generation and validates the whole capture before publishing disjoint spans. Publish only after the staging ticket is Ready and the capture validates the original mapping. Cancel the token on an abandoned preparation, a Stale ticket, failed mapping validation or controlled teardown. Native resource lifetime extends until actual private fence completion even if publication has already been canceled.
+
+## Validation and boundaries
+
+The standalone lab kit exercises queue ordering, copy/compute/copy state transitions, per-subresource transitions, split transitions, allocator epochs, aliasing, UAV and cache ordering, payload retention, enhanced layout persistence, same-batch shader and copy producer selection, disjoint ranges, cross-queue dependencies and stale readback tickets. It uses synthetic CPU inputs and verifies model behavior.
+
+The native integration must independently verify actual hardware visibility with a shader writing a known pattern immediately before the readback tail, plus disjoint and overlapping copies, a cross-queue wait, fence completion and a remapped publication target. Actual shader binding extraction, enhanced native scope translation, GPU submission, native synchronization, fence failure behavior and memory publication are adapter responsibilities. No GPU correctness or throughput result is claimed by this component's CPU tests.
+
+References:
+
+- [D3D12 resource barrier guidance](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12)
+- [D3D12 enhanced barriers specification](https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html)
+- [D3D12 queue synchronization](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization)
+- [D3D12 command list execution and synchronization](https://learn.microsoft.com/en-us/windows/win32/direct3d12/executing-and-synchronizing-command-lists)
+- [D3D12 command allocator reset](https://learn.microsoft.com/en-us/windows/desktop/api/d3d12/nf-d3d12-id3d12commandallocator-reset)
