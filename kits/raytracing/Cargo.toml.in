@@ -1,0 +1,22 @@
+[package]
+name = "sxng-raytracing-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "sxng-raytracing-lab"
+path = "@KIT@/src/main.rs"
+
+[dependencies]
+anyhow = "=1.0.105"
+sxng-raytracing = { path = "@ENGINE@/compat/raytracing" }
+windows = { version = "=0.62.2", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[workspace]
