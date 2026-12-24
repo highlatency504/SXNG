@@ -239,6 +239,8 @@ pub enum Operation {
     },
     AddCarry([Value; 2]),
     SubtractBorrow([Value; 2]),
+    JoinDouble([Value; 2]),
+    SplitDouble(Value),
     CompareInteger(IntegerComparison, [Value; 2]),
     CompareFloat(FloatComparison, [Value; 2]),
     Classify(FloatClass, Value),
@@ -382,6 +384,7 @@ impl Operation {
             Self::Builtin(_) | Self::LoadInput { .. } | Self::Barrier(_) | Self::IsFirstLane => {}
             Self::Unary(_, value)
             | Self::Classify(_, value)
+            | Self::SplitDouble(value)
             | Self::Convert(_, value, _)
             | Self::StoreOutput { value, .. }
             | Self::LoadShared(value)
@@ -401,6 +404,7 @@ impl Operation {
             }
             | Self::AddCarry(values)
             | Self::SubtractBorrow(values)
+            | Self::JoinDouble(values)
             | Self::CompareInteger(_, values)
             | Self::CompareFloat(_, values) => values.iter().copied().for_each(visit),
             Self::Ternary(_, values) => values.iter().copied().for_each(visit),

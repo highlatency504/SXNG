@@ -1,6 +1,6 @@
 use crate::shader::{
-    Access, Analysis, Binary, Binding, BufferLayout, Conversion, Definition, Element, Operation,
-    Resource, ResourceClass, ResourceKind, Semantic, Shader, Stage, Ternary, Type,
+    Access, Analysis, AtomicTarget, Binary, Binding, BufferLayout, Conversion, Definition, Element,
+    Operation, Resource, ResourceClass, ResourceKind, Semantic, Shader, Stage, Ternary, Type,
 };
 
 const LIMITED_UNORDERED_ACCESS: u32 = 8;
@@ -22,6 +22,7 @@ pub(super) struct Features {
     pub(super) wide_integers: bool,
     pub(super) resource_heap: bool,
     pub(super) sampler_heap: bool,
+    pub(super) shared_memory: bool,
 }
 
 impl Features {
@@ -75,6 +76,19 @@ impl Features {
     fn operation(&mut self, shader: &Shader, operation: &Operation) {
         operation.operands(|value| self.ty(shader.ty(value)));
         self.waves |= operation.is_wave();
+        self.shared_memory |= matches!(
+            operation,
+            Operation::LoadShared(_)
+                | Operation::StoreShared { .. }
+                | Operation::Atomic {
+                    target: AtomicTarget::Shared(_),
+                    ..
+                }
+                | Operation::CompareExchange {
+                    target: AtomicTarget::Shared(_),
+                    ..
+                }
+        );
         operation.resources(|access| {
             let resource = shader.resources[access.resource.0 as usize];
             if resource.binding == Binding::Heap {
@@ -103,6 +117,7 @@ impl Features {
             Operation::Ternary(Ternary::MultiplyAdd, [value, ..]) => {
                 self.double_extensions |= shader.ty(*value) == Type::F64;
             }
+            Operation::JoinDouble(_) => self.ty(Type::F64),
             Operation::LoadConstants { ty, .. } => self.ty(*ty),
             Operation::LoadBuffer { buffer, ty, .. }
             | Operation::LoadTexture {

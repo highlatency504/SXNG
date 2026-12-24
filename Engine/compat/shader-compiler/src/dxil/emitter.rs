@@ -37,7 +37,7 @@ pub(super) fn emit(
             .entry_attributes
             .push(("fp32-denorm-mode", options.denormals.name()));
     }
-    if shader.shared_words != 0 {
+    if features.shared_memory {
         let word = module.integer_type(32);
         let ty = module.ty(TypeRecord::Array {
             length: shader.shared_words.into(),
@@ -422,6 +422,21 @@ impl Emitter<'_> {
                     result,
                 )
             }
+            Operation::SplitDouble(value) => {
+                let arguments = vec![self.argument(*value)];
+                let word = self.module.integer_type(32);
+                let result = self
+                    .module
+                    .structure("dx.types.splitdouble", vec![word, word]);
+                (
+                    102,
+                    "splitDouble",
+                    Some(Type::F64),
+                    Effects::Pure,
+                    arguments,
+                    result,
+                )
+            }
             Operation::AddCarry(operands) | Operation::SubtractBorrow(operands) => {
                 let arguments = self.arguments(operands, 2, Type::I32);
                 let word = self.module.integer_type(32);
@@ -650,6 +665,16 @@ impl Emitter<'_> {
                 self.compare(comparison.code(), *values)
             }
             Operation::CompareFloat(comparison, values) => self.compare(comparison.code(), *values),
+            Operation::JoinDouble(words) => {
+                let arguments = words.map(|word| self.argument(word));
+                self.scalar_call(
+                    (101, "makeDouble"),
+                    Some(Type::F64),
+                    Effects::Pure,
+                    &arguments,
+                    Type::F64,
+                )
+            }
             Operation::Classify(class, value) => {
                 let ty = self.shader.ty(*value);
                 let arguments = [self.argument(*value)];
