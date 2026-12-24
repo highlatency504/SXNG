@@ -28,6 +28,7 @@ use super::{
     allocation,
     device::{Device, DeviceRef},
     display_budget::Reservation,
+    display_memory::GuestDisplayMemory,
     object::{
         DEVICE, Header, RESOURCE, Vtable, pageable_interface, unsupported_slot, unsupported_slots,
     },
@@ -59,8 +60,30 @@ struct Resource {
     desc: D3D12_RESOURCE_DESC,
     heap: D3D12_HEAP_PROPERTIES,
     heap_flags: D3D12_HEAP_FLAGS,
-    display_bytes: u64,
+    display_allocation: DisplayAllocation,
     parent: DeviceRef,
+}
+
+enum DisplayAllocation {
+    None,
+    Host(u64),
+    Guest(GuestDisplayMemory),
+}
+
+enum DisplayPending<'a> {
+    None,
+    Host(Reservation<'a>),
+    Guest(GuestDisplayMemory),
+}
+
+impl DisplayPending<'_> {
+    fn publish(self) -> DisplayAllocation {
+        match self {
+            Self::None => DisplayAllocation::None,
+            Self::Host(reservation) => DisplayAllocation::Host(reservation.commit()),
+            Self::Guest(backing) => DisplayAllocation::Guest(backing),
+        }
+    }
 }
 
 impl Drop for Resource {
@@ -76,8 +99,8 @@ impl Drop for Resource {
             );
         }
         device.views.remove(self.generation);
-        if self.display_bytes != 0 {
-            device.display_budget.release(self.display_bytes);
+        if let DisplayAllocation::Host(bytes) = self.display_allocation {
+            device.display_budget.release(bytes);
         }
     }
 }
@@ -400,17 +423,22 @@ unsafe fn create_committed_resource(
             return E_INVALIDARG;
         }
     }
-    let reservation = if heap_flags == D3D12_HEAP_FLAG_ALLOW_DISPLAY {
-        match device
-            .display_budget
-            .reserve(|| allocation::footprint(&guest_desc).map(|layout| layout.SizeInBytes))
-        {
-            Ok(reservation) => reservation,
+    let mut display = DisplayPending::None;
+    if heap_flags == D3D12_HEAP_FLAG_ALLOW_DISPLAY {
+        let footprint = allocation::footprint(&guest_desc);
+        display = match GuestDisplayMemory::allocate(footprint) {
+            Ok(Some(backing)) => DisplayPending::Guest(backing),
+            Ok(None) => match device
+                .display_budget
+                .reserve(|| footprint.map(|layout| layout.SizeInBytes))
+            {
+                Ok(Some(reservation)) => DisplayPending::Host(reservation),
+                Ok(None) => DisplayPending::None,
+                Err(error) => return error,
+            },
             Err(error) => return error,
-        }
-    } else {
-        None
-    };
+        };
+    }
     let host = match committed_native(device, heap, &host_desc, state, clear) {
         Ok(host) => host,
         Err(error) => return error,
@@ -423,7 +451,7 @@ unsafe fn create_committed_resource(
             *heap,
             heap_flags,
             Backing::Committed(host),
-            reservation,
+            display,
             out,
         )
     }
@@ -535,7 +563,7 @@ pub(super) unsafe extern "system" fn create_at_address(
             heap,
             D3D12_HEAP_FLAG_NONE,
             backing,
-            None,
+            DisplayPending::None,
             out,
         )
     }
@@ -562,7 +590,7 @@ unsafe fn publish(
     heap: D3D12_HEAP_PROPERTIES,
     heap_flags: D3D12_HEAP_FLAGS,
     backing: Backing,
-    reservation: Option<Reservation<'_>>,
+    display: DisplayPending<'_>,
     out: *mut *mut c_void,
 ) -> i32 {
     let Some(generation) = unsafe { &*parent }
@@ -578,7 +606,7 @@ unsafe fn publish(
         desc,
         heap,
         heap_flags,
-        display_bytes: reservation.map_or(0, Reservation::commit),
+        display_allocation: display.publish(),
         parent: unsafe { DeviceRef::retain(parent) },
     });
     unsafe { out.write(Box::into_raw(buffer).cast()) };
@@ -788,7 +816,11 @@ unsafe extern "system" fn get_desc(this: *const Resource, out: *mut D3D12_RESOUR
 }
 
 unsafe extern "system" fn gpu_address(this: *const Resource) -> u64 {
-    match &unsafe { &*this }.backing {
+    let resource = unsafe { &*this };
+    if let DisplayAllocation::Guest(backing) = &resource.display_allocation {
+        return backing.address();
+    }
+    match &resource.backing {
         Backing::Committed(host) => unsafe { host.GetGPUVirtualAddress() },
         Backing::Address(address) => address.base() as u64,
     }

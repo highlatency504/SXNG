@@ -70,6 +70,29 @@ pub(super) fn allocate(
     flags: u64,
     protection: u32,
 ) -> *mut c_void {
+    allocate_with_owner(base, size, kind, flags, protection, false)
+}
+
+pub(super) fn allocate_default_graphics(size: usize, large: bool) -> *mut c_void {
+    let kind = MEM_RESERVE | MEM_COMMIT | if large { XBOX_LARGE_PAGES } else { 0 };
+    allocate_with_owner(
+        ptr::null_mut(),
+        size,
+        kind,
+        SHARED_GRAPHICS | WRITE_COMBINED_HEAP,
+        PAGE_READWRITE,
+        true,
+    )
+}
+
+fn allocate_with_owner(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protection: u32,
+    default_allocator: bool,
+) -> *mut c_void {
     let reserve_and_commit = MEM_RESERVE | MEM_COMMIT;
     let page_options = kind & XBOX_PAGE_OPTIONS;
     let subrange = kind == PLACEHOLDER_SUBRANGE;
@@ -168,7 +191,7 @@ pub(super) fn allocate(
             super::physical::register_reservation(address.addr(), size)
         } else {
             let shared = flags & SHARED_GRAPHICS == SHARED_GRAPHICS;
-            super::virtual_allocations::register(address.addr(), size, shared)
+            super::virtual_allocations::register(address.addr(), size, shared, default_allocator)
         };
         if let Err(code) = registered {
             unsafe { VirtualFree(address, 0, MEM_RELEASE) };

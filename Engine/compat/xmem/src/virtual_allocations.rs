@@ -3,7 +3,10 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-use windows_sys::Win32::Foundation::{ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY};
+use windows_sys::Win32::{
+    Foundation::{ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY, GetLastError},
+    System::Memory::{MEM_RELEASE, VirtualFree},
+};
 
 use super::host::{self, Region, RegionSignature};
 
@@ -11,6 +14,7 @@ struct Allocation {
     end: usize,
     signature: RegionSignature,
     graphics_end: Option<usize>,
+    default_allocator: bool,
 }
 
 static ALLOCATIONS: LazyLock<Mutex<HashMap<usize, Allocation>>> =
@@ -22,7 +26,12 @@ pub(super) struct Usage {
     pub committed_bytes: usize,
 }
 
-pub(super) fn register(address: usize, bytes: usize, graphics: bool) -> Result<(), u32> {
+pub(super) fn register(
+    address: usize,
+    bytes: usize,
+    graphics: bool,
+    default_allocator: bool,
+) -> Result<(), u32> {
     let end = address.checked_add(bytes).ok_or(ERROR_INVALID_ADDRESS)?;
     let region = Region::query(address)?;
     if region.base != address || end > region.end {
@@ -42,8 +51,39 @@ pub(super) fn register(address: usize, bytes: usize, graphics: bool) -> Result<(
             end: region.end,
             signature,
             graphics_end: graphics.then_some(end),
+            default_allocator,
         },
     );
+    Ok(())
+}
+
+pub(super) fn release_default_graphics(address: usize) -> Result<(), u32> {
+    let mut allocations = ALLOCATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let allocation = allocations
+        .get(&address)
+        .filter(|allocation| allocation.default_allocator)
+        .ok_or(ERROR_INVALID_ADDRESS)?;
+    let region = Region::query(address)?;
+    if region.base != address
+        || region.end != allocation.end
+        || region.private_signature() != Some(allocation.signature)
+    {
+        allocations.remove(&address);
+        return Err(ERROR_INVALID_ADDRESS);
+    }
+    if unsafe {
+        VirtualFree(
+            std::ptr::with_exposed_provenance_mut(address),
+            0,
+            MEM_RELEASE,
+        )
+    } == 0
+    {
+        return Err(unsafe { GetLastError() });
+    }
+    allocations.remove(&address);
     Ok(())
 }
 

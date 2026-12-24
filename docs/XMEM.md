@@ -4,8 +4,8 @@
 
 | Function | Contract |
 | --- | --- |
-| XMemAllocDefault, XMemFreeDefault | CPU allocation and deallocation. Attribute bits 24-28 encode alignment exponent 0 or 2-16. Minimum alignment is 16 bytes. |
-| XMemAlloc, XMemFree | Default allocation path when `__XMemAllocationHooks__` is absent. A custom hook path returns ERROR_NOT_SUPPORTED. |
+| XMemAllocDefault, XMemFreeDefault | CPU allocation and deallocation and the supported default graphics address allocation. |
+| XMemAlloc, XMemFree | Dispatch to the allocation and release callbacks exported by the guest executable, or use the default path when no pair is installed. |
 | XMemVirtualAlloc | CPU virtual allocation and graphics reservations within configured address constraints. |
 | XMemVirtualQuery | 64-byte query structure for the current process with guest flags and label zero. |
 | XMemIsToolsMemAvailable | Returns false. |
@@ -15,6 +15,13 @@
 | SxngConfigureXMemBudget | Host-only configuration of standard and graphics memory limits. |
 | SxngQueryXMemStatistics | Host-only allocation, backing and readiness telemetry. |
 | SxngCaptureGraphicsWriteRange, SxngValidateGraphicsWriteCapture, SxngPublishGraphicsWriteRange, SxngCancelGraphicsWriteRange | Host-only single-use writeback tickets tied to mapped view generations and live physical pages. |
+
+## Allocation callbacks
+
+The main executable may export `__XMemAllocationHooks__` as a readable, aligned pair of allocation and release pointers. The adapter checks both targets for executable protection before calling them. An export containing two null pointers uses the default path. A malformed pair is rejected. The guest updates the table only when allocation callbacks and their users are quiescent. Default allocation and free entry points stay available to callbacks.
+
+The default allocator accepts the graphics allocator class 128 with the write-combined memory attribute and a 64 KiB or 2 MiB page class. Alignment exponents from 2 through 16 use the selected page class alignment. The host allocation uses the configured graphics address space and is registered for graphics reads. Default free releases only allocations owned by the default allocator. A display resource that consumes memory through the guest callbacks owns that address and the captured release callback until final guest resource release.
+
 
 ## CPU allocation and graphics reservations
 
