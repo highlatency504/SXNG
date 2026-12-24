@@ -30,6 +30,7 @@ struct Buffer {
     access: ResourceAccess,
     layout: Layout,
     base: Option<Value>,
+    stride: u32,
     writable: bool,
 }
 
@@ -168,7 +169,7 @@ impl Lowerer<'_> {
         Ok(Some((region, range, offset)))
     }
 
-    fn root(&mut self, region: u16, base: Value) -> Built<Buffer> {
+    fn root(&mut self, region: u16, base: Value, stride: u32) -> Built<Buffer> {
         let Region::Memory { kind, register } = self.environment.regions[usize::from(region)]
         else {
             return Err(ErrorKind::UnresolvedDescriptor);
@@ -212,6 +213,7 @@ impl Lowerer<'_> {
             },
             layout,
             base: Some(base),
+            stride,
             writable: view.kind == RootKind::Write,
         })
     }
@@ -222,8 +224,15 @@ impl Lowerer<'_> {
         };
         let forms = &self.forms.registers;
         match (forms[first], forms[first + 1], self.values[first]) {
-            (Form::PointerLow(low), Form::PointerHigh(high), Some(base)) if low == high => {
-                self.root(low, base)
+            (
+                Form::PointerLow(low),
+                Form::PointerHigh {
+                    region: high,
+                    stride,
+                },
+                Some(base),
+            ) if low == high && (stride == 0 || operand.role == Role::Resource) => {
+                self.root(low, base, stride.into())
             }
             _ => Err(ErrorKind::UnresolvedDescriptor),
         }
@@ -270,6 +279,7 @@ impl Lowerer<'_> {
             access: self.heap(kind, offset)?,
             layout,
             base: None,
+            stride: 0,
             writable: range.writable,
         })
     }
@@ -310,6 +320,10 @@ impl Lowerer<'_> {
                 self.e
                     .with(Binary::UnsignedRemainder, offset, stride.into())?,
             ]),
+            (Layout::Raw, Some(index)) if buffer.stride > 0 => {
+                let start = self.e.with(Binary::Multiply, index, buffer.stride.into())?;
+                Ok(vec![self.e.add(start, offset)?])
+            }
             (Layout::Raw, Some(_)) => Err(ErrorKind::UnsupportedAddress),
             (Layout::Typed(_), Some(index)) if self.e.known(offset) == Some(0) => Ok(vec![index]),
             (Layout::Typed(_), _) => Err(ErrorKind::UnsupportedAddress),

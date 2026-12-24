@@ -176,7 +176,7 @@ impl ShadowUse {
         })
     }
 
-    fn access(&self) -> Access {
+    fn access(&self, read_state: State) -> Access {
         let id = self.shadow.id;
         let access = if self.writes {
             Access::uav(
@@ -186,22 +186,36 @@ impl ShadowUse {
                 UavOrdering::Required,
             )
         } else {
-            Access::read(id, Subresources::All, State::NON_PIXEL_SHADER)
+            Access::read(id, Subresources::All, read_state)
         };
         access.with_buffer_range(self.range)
     }
 }
 
-pub(super) fn record_dispatch(
+pub(super) enum ShaderCall {
+    Dispatch([u32; 3]),
+    Draw,
+}
+
+pub(super) fn record_shader_work(
     tracker: &mut DeviceState<Flight>,
     list: ListId,
     native: &ID3D12GraphicsCommandList7,
-    groups: [u32; 3],
+    call: ShaderCall,
     uses: &[ShadowUse],
 ) -> Result<(), i32> {
-    if groups.contains(&0) || uses.is_empty() {
+    if uses.is_empty() {
         return Ok(());
     }
+    let (read_state, after_sync) = match call {
+        ShaderCall::Dispatch(_) => (State::NON_PIXEL_SHADER, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+        ShaderCall::Draw => (
+            State::NON_PIXEL_SHADER
+                .combine_reads(State::PIXEL_SHADER)
+                .map_err(submission::hresult)?,
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+        ),
+    };
     let mut resources = BTreeMap::<ResourceId, (&Shadow, D3D12_BARRIER_ACCESS)>::new();
     let mut accesses = Vec::new();
     accesses
@@ -217,29 +231,42 @@ pub(super) fn record_dispatch(
             .entry(usage.shadow.id)
             .and_modify(|entry| entry.1 |= access)
             .or_insert((&usage.shadow, access));
-        accesses.push(usage.access());
+        accesses.push(usage.access(read_state));
     }
     let mut barriers = Vec::new();
     barriers
         .try_reserve_exact(resources.len())
         .map_err(|_| E_OUTOFMEMORY)?;
     barriers.extend(resources.keys().map(|&id| Barrier::EnhancedBuffer(id)));
-    tracker
-        .record_dispatch_with_barriers(list, groups, &barriers, &accesses)
-        .map_err(submission::hresult)?;
+    match call {
+        ShaderCall::Dispatch(groups) => {
+            tracker.record_dispatch_with_barriers(list, groups, &barriers, &accesses)
+        }
+        ShaderCall::Draw => tracker.record_draw_with_barriers(list, &barriers, &accesses),
+    }
+    .map_err(submission::hresult)?;
+    let before_sync = shader_sync(unsafe { native.GetType() });
     for (shadow, after) in resources.values() {
         buffer_barrier(
             native,
             &shadow.native,
-            D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_COPY | before_sync,
             D3D12_BARRIER_ACCESS_COPY_DEST
                 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
                 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            after_sync,
             *after,
         );
     }
     Ok(())
+}
+
+fn shader_sync(kind: D3D12_COMMAND_LIST_TYPE) -> D3D12_BARRIER_SYNC {
+    if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
+        D3D12_BARRIER_SYNC_ALL_SHADING
+    } else {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+    }
 }
 
 fn buffer_barrier(
@@ -735,7 +762,7 @@ impl Transfers {
                 let mut sync = D3D12_BARRIER_SYNC_NONE;
                 let mut access = D3D12_BARRIER_ACCESS_COMMON;
                 if producers.shader_uav {
-                    sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+                    sync |= shader_sync(kind);
                     access |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
                 }
                 if producers.copy_destination {

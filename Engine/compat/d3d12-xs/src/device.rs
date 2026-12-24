@@ -57,6 +57,7 @@ pub(super) struct Device {
     guest: GuestHeader,
     pub(super) host: ID3D12Device,
     enhanced_barriers: OnceLock<bool>,
+    pub(super) pipeline_factory: OnceLock<Result<sxng_pipeline::Factory, i32>>,
     pub(super) frame_clock: frame::FrameClock,
     pub(super) presentation: super::presentation::Presentation,
     pub(super) descriptors: descriptor::DescriptorHeaps,
@@ -135,6 +136,7 @@ static VTABLE: Vtable<160> = {
     slots[7] = node_count as *const ();
     slots[8] = queue::create as *const ();
     slots[9] = allocator::create as *const ();
+    slots[10] = super::graphics::create_pipeline as *const ();
     slots[11] = compute::create_pipeline as *const ();
     slots[13] = check_feature as *const ();
     slots[14] = descriptor::create_heap as *const ();
@@ -163,6 +165,8 @@ static VTABLE: Vtable<160> = {
     slots[79] = frame::schedule as *const ();
     slots[80] = frame::wait as *const ();
     slots[81] = frame::statistics as *const ();
+    slots[86] = super::graphics::create_stream as *const ();
+    slots[127] = resource::create_committed3 as *const ();
     slots[133] = resource::create_at_address as *const ();
     Vtable(slots)
 };
@@ -251,6 +255,7 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
         },
         host,
         enhanced_barriers: OnceLock::new(),
+        pipeline_factory: OnceLock::new(),
         frame_clock: frame::FrameClock::default(),
         presentation: super::presentation::Presentation::default(),
         descriptors: descriptor::DescriptorHeaps::default(),
