@@ -9,8 +9,8 @@ pub(crate) const TEXTURE_3D: u32 = 4;
 const RENDER_TARGET: u32 = 1;
 pub(crate) const DEPTH_STENCIL: u32 = 2;
 pub(crate) const STORAGE_FLAGS: u32 = RENDER_TARGET | DEPTH_STENCIL;
-const SUPPORTED_RESOURCE_FLAGS: u32 = 0x1ff;
 const GUEST_TEXTURE_PLACEMENT_HINTS: u32 = 0x0030_0000;
+const SUPPORTED_RESOURCE_FLAGS: u32 = 0x1ff | GUEST_TEXTURE_PLACEMENT_HINTS;
 const GUEST_R10G10B10_7E3_A2_FLOAT: DXGI_FORMAT = DXGI_FORMAT(116);
 const GUEST_R10G10B10_6E4_A2_FLOAT: DXGI_FORMAT = DXGI_FORMAT(117);
 const GUEST_D16_UNORM_S8_UINT: DXGI_FORMAT = DXGI_FORMAT(118);
@@ -205,12 +205,10 @@ impl TextureShape {
         {
             return Err(E_INVALIDARG);
         }
-        let allowed_flags = if desc.dimension == TEXTURE_2D {
-            SUPPORTED_RESOURCE_FLAGS | GUEST_TEXTURE_PLACEMENT_HINTS
-        } else {
-            SUPPORTED_RESOURCE_FLAGS
-        };
-        if desc.sample_count > 1 || desc.sample_quality != 0 || desc.flags & !allowed_flags != 0 {
+        if desc.sample_count > 1
+            || desc.sample_quality != 0
+            || desc.flags & !SUPPORTED_RESOURCE_FLAGS != 0
+        {
             return Err(E_NOTIMPL);
         }
         let width = desc.width as u32;
