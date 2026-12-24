@@ -1,0 +1,11 @@
+# Guest presentation
+
+The D3D12.X direct queue exposes `PresentX` at slot 32. The adapter passes the native D3D12 queue and source texture to [the presentation module](PRESENTATION.md). Both DLLs belong in the same engine distribution. The presentation module owns the HWND and DXGI swap chain.
+
+The current guest contract accepts one full-surface SDR plane with one live 2D resource from the queue's device. The guest places subresource 0 in `COMMON` before presenting and orders any writes from other queues through its queue waits. Plane descriptors use the 72-byte x64 ABI. A caller supplies aligned, readable descriptor and resource-array memory for the call and keeps the guest resource alive until it returns. Empty submissions, null resources and mismatched devices fail validation. Composition, explicit source or placement data, additional present parameters and HDR color spaces return `E_NOTIMPL`.
+
+`ExecuteCommandListsX` accepts an origin token as a tag. Submission and `PresentX` use the same native queue. The tag adds no queue dependency, and all fences and waits remain effective. Unsupported submission flags keep their existing diagnostic.
+
+The device lazily creates one output window and serializes presentation and queue changes. The first call uses the source dimensions as the client size. The swap chain follows the source format family and dimensions. It uses three buffers and a sync interval of one. A different direct queue on the same device retires the previous presenter before attaching a new presenter to the window. The presenter's native COM references retain each accepted source until the relevant host fence completes. When the device is dropped, the presenter releases the window after waiting for its in-flight work. If the presenter's bounded destruction wait fails, the adapter leaves its attached native objects valid through process teardown.
+
+The `first-frame` lab kit clears two colors to a guest texture, submits the list with a frame token and presents it on the same queue. It compares all RGB bytes captured from the host window after releasing the guest texture. It also checks missing plane data and unsupported plane counts. Guest statistics still return an empty result. Graphics pipeline creation and drawing through the guest ABI have their own acceptance phase.

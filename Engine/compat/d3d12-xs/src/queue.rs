@@ -10,7 +10,7 @@ use windows::{
     core::PCWSTR,
 };
 use windows_sys::{
-    Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK},
+    Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK},
     core::GUID,
 };
 
@@ -19,7 +19,7 @@ use super::{
     device::{Device, DeviceRef},
     fence,
     object::{Header, QUEUE, Vtable, pageable_interface, unsupported_slot, unsupported_slots},
-    submission,
+    presentation, resource, submission,
 };
 
 const COMMAND_QUEUE: GUID = GUID::from_u128(0x0ec870a6_5d7e_4c22_8cfc_5baae07616ed);
@@ -76,6 +76,7 @@ static VTABLE: Vtable<38> = {
     slots[17] = wait as *const ();
     slots[18] = timestamp_frequency as *const ();
     slots[28] = get_desc as *const ();
+    slots[32] = present_x as *const ();
     slots[35] = execute_x as *const ();
     Vtable(slots)
 };
@@ -211,14 +212,44 @@ unsafe extern "system" fn execute(this: *const Queue, count: u32, lists: *const 
     unsafe { submit::<10>(this, count, lists) };
 }
 
+unsafe extern "system" fn present_x(
+    this: *const Queue,
+    count: u32,
+    planes: *const presentation::GuestPlane,
+    parameters: *const c_void,
+) -> i32 {
+    let queue = unsafe { &*this };
+    if queue.desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || count == 0 {
+        return E_INVALIDARG;
+    }
+    if planes.is_null() || !planes.is_aligned() {
+        return E_POINTER;
+    }
+    if count != 1 || !parameters.is_null() {
+        return E_NOTIMPL;
+    }
+    let resource = match unsafe { (&*planes).resource() } {
+        Ok(resource) => resource,
+        Err(code) => return code,
+    };
+    let parent = queue.parent.as_ptr();
+    let Some((source, _)) = (unsafe { resource::copy_texture(resource, parent) }) else {
+        return E_INVALIDARG;
+    };
+    let device = unsafe { &*parent };
+    device
+        .presentation
+        .present(&device.host, &queue.host, queue.id, source)
+}
+
 unsafe extern "system" fn execute_x(
     this: *const Queue,
     count: u32,
     lists: *const *const c_void,
-    token: u64,
+    _token: u64,
     flags: u32,
 ) {
-    if token != 0 || flags != 0 {
+    if flags != 0 {
         unsupported_slot::<QUEUE, 35>();
     }
     unsafe { submit::<35>(this, count, lists) };
