@@ -15,6 +15,7 @@
 | SxngConfigureXMemBudget | Host-only configuration of standard and graphics memory limits. |
 | SxngQueryXMemStatistics | Host-only allocation, backing and readiness telemetry. |
 | SxngCaptureGraphicsWriteRange, SxngValidateGraphicsWriteCapture, SxngPublishGraphicsWriteRange, SxngCancelGraphicsWriteRange | Host-only single-use writeback tickets tied to mapped view generations and live physical pages. |
+| SxngCaptureGraphicsValue, SxngReadCapturedGraphicsValue, SxngPublishGraphicsValue | Host-only access to aligned 32-bit or 64-bit values in captured graphics memory. |
 
 ## Allocation callbacks
 
@@ -69,6 +70,16 @@ The graphics backend captures before submitting GPU work, obtains the completed 
 Tokens are process-local and single-use. Any publication attempt consumes its token, including failures. Cancel releases an outstanding token without writing; a failed submission or abandoned readback must cancel its ticket. Malformed spans, unknown tokens and stale captures return E_INVALIDARG. Host source read failure returns E_FAIL and allocation failure returns E_OUTOFMEMORY. These failures preserve destination bytes under the adapter's synchronization contract. Capture failures preserve the token output.
 
 Adapter-managed mappings and retirement are serialized with publication. Callers must also synchronize native memory operations and CPU writes outside the adapter. Capture records tracked generations and host-observable memory region state; it cannot detect an externally replaced pagefile mapping with identical region characteristics that was never observed between replacement operations.
+
+## Captured graphics values
+
+```c
+HRESULT SxngCaptureGraphicsValue(size_t address, size_t bytes, uint64_t *token);
+HRESULT SxngReadCapturedGraphicsValue(uint64_t token, uint64_t *value);
+HRESULT SxngPublishGraphicsValue(uint64_t token, uint64_t value);
+```
+
+A value capture covers one naturally aligned 32-bit or 64-bit value in mapped physical memory or a registered private graphics allocation. A read checks that the original backing is still live and zero-extends 32-bit values. The host can read the same capture repeatedly until publication consumes it or `SxngCancelGraphicsWriteRange` releases it. Invalid tokens, stale backing and invalid outputs return `E_INVALIDARG`. An inaccessible range can also fail through the Windows memory read. All failures preserve the value output.
 
 ## Logical title budget
 
