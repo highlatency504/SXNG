@@ -15,6 +15,7 @@
 | SxngConfigureXMemBudget | Host-only configuration of standard and graphics memory limits. |
 | SxngQueryXMemStatistics | Host-only allocation, backing and readiness telemetry. |
 | SxngCaptureGraphicsWriteRange, SxngValidateGraphicsWriteCapture, SxngPublishGraphicsWriteRange, SxngCancelGraphicsWriteRange | Host-only single-use writeback tickets tied to mapped view generations and live physical pages. |
+| SxngRetainPhysicalPages, SxngMapRetainedPhysicalPages, SxngReleasePhysicalPages | Host-only ownership and contiguous CPU views for lists of physical pages. |
 
 ## CPU allocation and graphics reservations
 
@@ -63,11 +64,29 @@ Tokens are process-local and single-use. Any publication attempt consumes its to
 
 Adapter-managed mappings and retirement are serialized with publication. Callers must also synchronize native memory operations and CPU writes outside the adapter. Capture records tracked generations and host-observable memory region state; it cannot detect an externally replaced pagefile mapping with identical region characteristics that was never observed between replacement operations.
 
+## Retained physical pages
+
+Host services that receive page identifiers instead of addresses use this Windows x64 ABI.
+
+```c
+HRESULT SxngRetainPhysicalPages(const size_t *pages, size_t count, uint64_t *token);
+HRESULT SxngMapRetainedPhysicalPages(uint64_t token, void **address);
+HRESULT SxngReleasePhysicalPages(uint64_t token);
+```
+
+Retain checks that every identifier is live and holds the backing of the listed pages. The list may repeat pages and follow any order, and it can be reused when the call returns. Retiring an identifier afterwards does not affect the token, but the page counts as held until release.
+
+Map returns a readable and writable view with the pages in list order. The view starts on a 64 KiB boundary, shares its bytes with guest mappings of the same pages and is separate from guest reservations. Repeated calls return the same address. A list with one contiguous run uses a host view kept for the lifetime of its section, so repeated requests avoid mapping work. Other lists receive their own view until release, with a cost that grows with the number of separate runs.
+
+Release ends the ownership and the validity of the address. The caller must finish all accesses first. The adapter does not order these accesses with guest or GPU use of the same pages.
+
+Invalid lists, counts and tokens return E_INVALIDARG. Memory exhaustion returns E_OUTOFMEMORY, and other host failures return E_FAIL. Failures preserve the output. A token whose view could not be installed stays valid until release.
+
 ## Logical title budget
 
 The host may configure a session's standard and graphics limits in bytes using `SxngConfigureXMemBudget(standard, graphics)`. This configuration is immutable for the process. Repeating the same configuration succeeds and preserves the transferred amount. A zero combined limit or a sum that cannot fit in a native unsigned integer returns E_INVALIDARG.
 
-The guest's 80-byte working-set record uses native 64-bit byte counts. With a configured budget, the reported title limit is the remaining standard budget plus the graphics budget. Title used adds tracked CPU allocation sizes, committed private virtual bytes and the number of held physical pages multiplied by 64 KiB. Live identifiers and mapped retired pages are counted once per physical page regardless of aliases. The GPU-optimal limit equals the configured graphics budget. Fields for tools memory, stack, individual physical-page counters, GPU-optimal usage and kernel pools remain zero until their accounting is implemented.
+The guest's 80-byte working-set record uses native 64-bit byte counts. With a configured budget, the reported title limit is the remaining standard budget plus the graphics budget. Title used adds tracked CPU allocation sizes, committed private virtual bytes and the number of held physical pages multiplied by 64 KiB. Live identifiers and mapped or retained retired pages are counted once per physical page regardless of aliases. The GPU-optimal limit equals the configured graphics budget. Fields for tools memory, stack, individual physical-page counters, GPU-optimal usage and kernel pools remain zero until their accounting is implemented.
 
 For transfer kind 0, nonzero requests surrender the requested amount from the standard title budget to the system accounting domain, rounded up to 2 MiB. Transfers exceeding the remaining standard budget fail with ERROR_NOT_ENOUGH_MEMORY. Other nonzero transfer kinds return ERROR_NOT_SUPPORTED; a zero-byte transfer succeeds once configured. Transfers are serialized and change accounting only. The limits are informational and do not enforce allocation quotas. Native working-set residency and real adapter VRAM pressure are separate measurements.
 
@@ -79,7 +98,7 @@ For transfer kind 0, nonzero requests surrender the requested amount from the st
 | --- | --- |
 | cpu_allocations, cpu_bytes | Active CPU allocations and requested bytes. |
 | virtual_allocations, virtual_reserved_bytes, virtual_committed_bytes | Owned private virtual ranges and native reserved and committed bytes. |
-| live_physical_pages, held_physical_pages | Published unretired identifiers and unique pages held by live identifiers or surviving aliases. |
+| live_physical_pages, held_physical_pages | Published unretired identifiers and unique pages held by live identifiers, surviving aliases or retained lists. |
 | backing_sections, backing_bytes | Unique retained section handles and their total reserved backing capacity. |
 | reservations, reserved_bytes | Managed placeholder ranges and their total address coverage. |
 | mapped_views, mapped_bytes, ready_bytes | Mapped view count, total mapped address coverage including aliases, and coverage confirmed readable and writable. |
@@ -87,4 +106,4 @@ For transfer kind 0, nonzero requests surrender the requested amount from the st
 
 Failures preserve the output buffer. Host range observations are reconciled during a query. Counters reflect the allocation registries at their respective observation points. Callers requiring a stable combined snapshot must synchronize memory operations across those registries.
 
-Run `./dev.ps1 verify -Area Engine -Profile Release -Suite Memory` for the CPU memory acceptance suite, including mapping generations, deferred publication, accounting and budget transfer. The Windows product CI runs this suite against the paired lab revision. The [Graphics suite](VERIFICATION.md) covers native graphics integration, and the lab memory kit provides a separate mapping-latency comparison using synthetic data.
+Run `./dev.ps1 verify -Area Engine -Profile Release -Suite Memory` for the CPU memory acceptance suite, including mapping generations, deferred publication, retained pages, accounting and budget transfer. The Windows product CI runs this suite against the paired lab revision. The [Graphics suite](VERIFICATION.md) covers native graphics integration, and the lab memory kit provides a separate mapping-latency comparison using synthetic data.

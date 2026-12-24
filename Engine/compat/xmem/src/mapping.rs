@@ -22,6 +22,7 @@ use windows_sys::Win32::{
 use super::{
     XBOX_PHYSICAL_PAGE_BYTES as PAGE,
     host::{self, Region, RegionSignature},
+    retention::SectionView,
 };
 
 const MAX_VIEW_PAGES: usize = 64;
@@ -35,6 +36,7 @@ pub(super) struct SectionPage {
 pub(super) struct Section {
     pub handle: OwnedHandle,
     pub pages: usize,
+    pub host_view: SectionView,
 }
 
 impl SectionPage {
@@ -45,7 +47,7 @@ impl SectionPage {
         }
     }
 
-    fn matches(&self, next: &Self, distance: usize) -> bool {
+    pub fn matches(&self, next: &Self, distance: usize) -> bool {
         Arc::ptr_eq(&self.section, &next.section) && self.index + distance == next.index
     }
 }
@@ -622,7 +624,7 @@ impl Mappings {
     }
 }
 
-fn split_placeholder(base: usize, bytes: usize) -> bool {
+pub(super) fn split_placeholder(base: usize, bytes: usize) -> bool {
     (unsafe {
         VirtualFree(
             ptr::with_exposed_provenance_mut(base),

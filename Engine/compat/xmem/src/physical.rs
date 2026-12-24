@@ -20,12 +20,13 @@ use windows_sys::Win32::{
 use super::{
     XBOX_PHYSICAL_PAGE_BYTES,
     mapping::{CapturedRange, Mappings, Section, SectionPage, SectionUsage, Usage as MappingUsage},
+    retention::{RetainedPages, SectionView},
 };
 
 const FRAMES_PER_PAGE: usize = XBOX_PHYSICAL_PAGE_BYTES >> 12;
 const FIRST_FRAME: usize = 0x10_0000;
 const FRAME_LIMIT: usize = 1 << 25;
-const MAX_PAGES: usize = (FRAME_LIMIT - FIRST_FRAME) / FRAMES_PER_PAGE;
+pub(super) const MAX_PAGES: usize = (FRAME_LIMIT - FIRST_FRAME) / FRAMES_PER_PAGE;
 const WRITE_COMBINED_HEAP: u64 = 0x280;
 const WORD_BITS: usize = u64::BITS as usize;
 
@@ -66,6 +67,7 @@ impl Batch {
             section: Arc::new(Section {
                 handle: unsafe { OwnedHandle::from_raw_handle(section) },
                 pages: count,
+                host_view: SectionView::default(),
             }),
         })
     }
@@ -106,6 +108,8 @@ struct Registry {
     mappings: Mappings,
     next_write: u64,
     writes: HashMap<u64, CapturedRange>,
+    next_retained: u64,
+    retained: HashMap<u64, Arc<RetainedPages>>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
@@ -115,6 +119,8 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
         mappings: Mappings::new(),
         next_write: 1,
         writes: HashMap::new(),
+        next_retained: 1,
+        retained: HashMap::new(),
     })
 });
 
@@ -144,6 +150,14 @@ pub(super) fn usage(check_readiness: bool) -> Usage {
         owners.insert(key, index);
     }
     let mappings = registry.mappings.usage(&mut sections, check_readiness);
+    for run in registry.retained.values().flat_map(|pages| &pages.runs) {
+        let section = &run.first.section;
+        sections
+            .entry(Arc::as_ptr(section).addr())
+            .or_insert_with(|| SectionUsage::new(section.pages))
+            .mapped
+            .push((run.first.index, run.first.index + run.pages));
+    }
     let mut held_pages = live_pages;
     for (key, section) in &mut sections {
         section.mapped.sort_unstable();
@@ -179,6 +193,28 @@ pub(super) fn register_reservation(base: usize, size: usize) -> Result<(), u32> 
 
 pub(super) fn contains_reservation(base: usize, size: usize) -> bool {
     registry().mappings.validate(base, size, false)
+}
+
+pub(super) fn retain(frames: &[usize]) -> Result<u64, u32> {
+    let mut registry = registry();
+    let retained = RetainedPages::new(frames.iter().map(|&frame| registry.page(frame)))?;
+    let token = registry.next_retained;
+    let next = token.checked_add(1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    registry
+        .retained
+        .try_reserve(1)
+        .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+    registry.retained.insert(token, Arc::new(retained));
+    registry.next_retained = next;
+    Ok(token)
+}
+
+pub(super) fn retained(token: u64) -> Option<Arc<RetainedPages>> {
+    registry().retained.get(&token).cloned()
+}
+
+pub(super) fn release_retained(token: u64) -> Option<Arc<RetainedPages>> {
+    registry().retained.remove(&token)
 }
 
 #[unsafe(export_name = "SxngValidateGraphicsRange")]
