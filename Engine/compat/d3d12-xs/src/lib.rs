@@ -7,6 +7,7 @@ mod command_list;
 mod compute;
 mod descriptor;
 mod device;
+mod display_budget;
 mod fence;
 mod frame;
 mod graphics;
