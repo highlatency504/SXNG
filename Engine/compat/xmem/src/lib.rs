@@ -1,8 +1,12 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+mod budget;
 mod graphics;
+mod host;
 mod mapping;
 mod physical;
+mod statistics;
+mod virtual_allocations;
 
 use std::{
     alloc::{Layout, alloc, dealloc},
@@ -20,8 +24,8 @@ use windows_sys::Win32::{
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
         Memory::{
-            MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY,
-            PAGE_READWRITE, VirtualAlloc, VirtualQuery,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS,
+            PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
         },
     },
 };
@@ -140,7 +144,14 @@ pub extern "system" fn virtual_alloc(
     {
         return error(ERROR_NOT_SUPPORTED);
     }
-    unsafe { VirtualAlloc(ptr::null(), size, kind, protection) }
+    let address = unsafe { VirtualAlloc(ptr::null(), size, kind, protection) };
+    if !address.is_null()
+        && let Err(code) = virtual_allocations::register(address.addr(), size)
+    {
+        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        return error(code);
+    }
+    address
 }
 
 #[unsafe(export_name = "XMemIsToolsMemAvailable")]
@@ -211,14 +222,4 @@ unsafe extern "system" fn map_scattered_physical_pages(
         Ok(()) => 1,
         Err(code) => error(code),
     }
-}
-
-#[unsafe(export_name = "XMemGetWorkingSetStatistics")]
-pub extern "system" fn working_set_statistics(_: u32, _: *mut c_void) -> i32 {
-    error(ERROR_NOT_SUPPORTED)
-}
-
-#[unsafe(export_name = "XMemTransferMemory")]
-pub extern "system" fn transfer_memory(_: u32, _: usize) -> i32 {
-    error(ERROR_NOT_SUPPORTED)
 }

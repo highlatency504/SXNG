@@ -7,7 +7,7 @@ param(
     [string] $Area = 'All',
     [ValidateSet('Debug', 'Release')]
     [string] $Profile = 'Debug',
-    [ValidateSet('Metadata', 'Library', 'Guest', 'State', 'Graphics')]
+    [ValidateSet('Metadata', 'Library', 'Guest', 'State', 'Memory', 'Graphics')]
     [string] $Suite,
     [switch] $Apply
 )
@@ -122,6 +122,9 @@ function Invoke-LabSuite {
     } elseif ($Suite -eq 'State') {
         $kit = Join-Path $lab 'kits/session-state/check.py'
         Invoke-Checked python @('-B', $kit, (Join-Path $built 'sxng-runner.exe'), '--engine', $engine)
+    } elseif ($Suite -eq 'Memory') {
+        $kit = Join-Path $lab 'kits/compat-abi/check_xmem.py'
+        Invoke-Checked python @('-B', $kit, (Join-Path $built 'xmem.dll'))
     } elseif ($Suite -eq 'Graphics') {
         $kit = Join-Path $lab 'kits/compat-abi'
         foreach ($check in 'check_abi', 'check_device', 'check_descriptors', 'check_gpu_copy', 'check_views') {
@@ -195,7 +198,7 @@ function Clear-BuildOutputs {
 
 if ($Apply -and $Action -ne 'clean') { throw '-Apply is supported only with clean.' }
 if ($Suite -and $Action -ne 'verify') { throw '-Suite is supported only with verify.' }
-if ($Suite -in 'Guest', 'State', 'Graphics' -and $Area -eq 'Launcher') { throw 'The suite requires the full engine.' }
+if ($Suite -in 'Guest', 'State', 'Memory', 'Graphics' -and $Area -eq 'Launcher') { throw 'The suite requires the full engine.' }
 if ($Suite -and !(Test-Path -LiteralPath $lab -PathType Container)) { throw "Could not find the lab at $lab." }
 
 if ($Action -eq 'status') {
