@@ -10,6 +10,10 @@ crate-type = ["cdylib"]
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 sxng-command-state = { path = "../command-state" }
+sxng-guest-shader = { path = "../guest-shader" }
+sxng-shader-compiler = { path = "../shader-compiler" }
+sxng-shader-ir = { path = "../shader-ir" }
+sxng-shader-translator = { path = "../shader-translator" }
 sxng-pipeline = { path = "../pipeline" }
 sxng-raytracing = { path = "../raytracing" }
 windows-sys = { version = "0.61.2", features = [

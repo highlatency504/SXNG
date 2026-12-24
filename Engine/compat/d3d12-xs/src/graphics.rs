@@ -10,9 +10,9 @@ use windows_sys::{
 use super::{
     compute::{self, Output, PipelineKind},
     device::Device,
+    guest_program::{self, MAX_SHADER_BYTES},
 };
 
-const MAX_SHADER_BYTES: usize = 64 << 20;
 const _: () = assert!(size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>() == 656);
 
 pub(super) unsafe extern "system" fn create_pipeline(
@@ -103,6 +103,7 @@ unsafe fn create_graphics(
         return E_INVALIDARG;
     };
     let mut stages = Vec::with_capacity(shaders.len());
+    let mut translated = Vec::new();
     for (kind, shader) in shaders {
         if shader.BytecodeLength == 0 && shader.pShaderBytecode.is_null() {
             continue;
@@ -114,12 +115,29 @@ unsafe fn create_graphics(
         }
         let code =
             unsafe { slice::from_raw_parts(shader.pShaderBytecode.cast(), shader.BytecodeLength) };
-        if !code.starts_with(b"DXBC") {
-            return E_NOTIMPL;
+        match guest_program::translate(code, *kind) {
+            Ok(Some(stage)) => translated.push(stage),
+            Ok(None) => (),
+            Err(error) => return error,
         }
         stages.push(Stage { kind: *kind, code });
     }
     let device = unsafe { &*parent };
+    let guest = if translated.is_empty() {
+        None
+    } else {
+        if translated.len() != stages.len() {
+            return E_NOTIMPL;
+        }
+        let plan = match guest_program::Plan::build(device, &mut translated, true) {
+            Ok(plan) => plan,
+            Err(error) => return error,
+        };
+        for (stage, native) in stages.iter_mut().zip(&translated) {
+            stage.code = &native.code;
+        }
+        Some(plan)
+    };
     let factory = device
         .pipeline_factory
         .get_or_init(|| Factory::new(&device.host, None).map_err(|failure| failure.code.0));
@@ -135,8 +153,15 @@ unsafe fn create_graphics(
     } else {
         PipelineKind::Graphics
     };
-    match factory.create_graphics_with_root(&root.serialized, &root.host, &stages, state) {
-        Ok(program) => unsafe { compute::publish_pipeline(parent, program.state, root, kind, out) },
+    let (serialized, host) = guest
+        .as_ref()
+        .map_or((root.serialized.as_ref(), &root.host), |guest| {
+            (guest.serialized.as_slice(), &guest.root)
+        });
+    match factory.create_graphics_with_root(serialized, host, &stages, state) {
+        Ok(program) => unsafe {
+            compute::publish_pipeline(parent, program.state, root, guest, kind, out)
+        },
         Err(failure) => failure.code.0,
     }
 }

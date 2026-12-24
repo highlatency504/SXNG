@@ -10,6 +10,7 @@ mod device;
 mod fence;
 mod frame;
 mod graphics;
+mod guest_program;
 mod object;
 mod presentation;
 mod query_heap;

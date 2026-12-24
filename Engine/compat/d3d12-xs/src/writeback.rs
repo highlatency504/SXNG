@@ -160,6 +160,7 @@ impl Shadow {
 
 #[derive(Clone, Copy)]
 pub(super) enum BufferRead {
+    Constant,
     Indirect,
     Index,
 }
@@ -167,6 +168,7 @@ pub(super) enum BufferRead {
 impl BufferRead {
     fn state(self) -> State {
         match self {
+            Self::Constant => State::VERTEX_CONSTANT,
             Self::Indirect => State::INDIRECT_ARGUMENT,
             Self::Index => State::INDEX,
         }
@@ -174,6 +176,10 @@ impl BufferRead {
 
     fn visibility(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
         match self {
+            Self::Constant => (
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+            ),
             Self::Indirect => (
                 D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                 D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,

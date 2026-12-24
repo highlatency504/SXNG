@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use shader_translator::environment::RootKind;
 use sxng_command_state::ListId;
 use windows::{
     Win32::Foundation::RECT,
@@ -198,6 +199,16 @@ static VTABLE: Vtable<160> = {
     slots[34] = draw::set_root as *const ();
     slots[35] = set_compute_table as *const ();
     slots[36] = draw::set_table as *const ();
+    slots[37] = set_root_constant::<37, false> as *const ();
+    slots[38] = set_root_constant::<38, true> as *const ();
+    slots[39] = set_root_constants::<39, false> as *const ();
+    slots[40] = set_root_constants::<40, true> as *const ();
+    slots[41] = set_root_view::<41, false, 0> as *const ();
+    slots[42] = set_root_view::<42, true, 0> as *const ();
+    slots[43] = set_root_view::<43, false, 1> as *const ();
+    slots[44] = set_root_view::<44, true, 1> as *const ();
+    slots[45] = set_root_view::<45, false, 2> as *const ();
+    slots[46] = set_root_view::<46, true, 2> as *const ();
     slots[47] = draw::index_buffer as *const ();
     slots[50] = draw::targets as *const ();
     slots[51] = clear_depth as *const ();
@@ -746,6 +757,63 @@ unsafe extern "system" fn set_compute_table(this: *const List, slot: u32, start:
         .record_shader_state(|recording| recording.bindings.table(&recording.heaps, slot, start))
     {
         unsupported_slot::<COMMAND_LIST, 35>()
+    }
+}
+
+fn root_argument<const GRAPHICS: bool>(
+    list: &List,
+    set: impl FnOnce(&mut Bindings) -> Option<()>,
+) -> bool {
+    if GRAPHICS {
+        list.guest.kind == D3D12_COMMAND_LIST_TYPE_DIRECT
+            && list.record_shader_state(|recording| set(&mut recording.graphics_bindings))
+    } else {
+        list.compute_binding(set)
+    }
+}
+
+unsafe extern "system" fn set_root_constant<const SLOT: usize, const GRAPHICS: bool>(
+    this: *const List,
+    slot: u32,
+    data: u32,
+    offset: u32,
+) {
+    if !root_argument::<GRAPHICS>(unsafe { &*this }, |bindings| {
+        bindings.constants(slot, offset, &[data])
+    }) {
+        unsupported_slot::<COMMAND_LIST, SLOT>()
+    }
+}
+
+unsafe extern "system" fn set_root_constants<const SLOT: usize, const GRAPHICS: bool>(
+    this: *const List,
+    slot: u32,
+    count: u32,
+    data: *const u32,
+    offset: u32,
+) {
+    let values = unsafe { draw::input(count, data, 64) };
+    if !root_argument::<GRAPHICS>(unsafe { &*this }, |bindings| {
+        bindings.constants(slot, offset, values?)
+    }) {
+        unsupported_slot::<COMMAND_LIST, SLOT>()
+    }
+}
+
+unsafe extern "system" fn set_root_view<const SLOT: usize, const GRAPHICS: bool, const KIND: u8>(
+    this: *const List,
+    slot: u32,
+    address: u64,
+) {
+    let kind = match KIND {
+        0 => RootKind::Constant,
+        1 => RootKind::Read,
+        _ => RootKind::Write,
+    };
+    if !root_argument::<GRAPHICS>(unsafe { &*this }, |bindings| {
+        bindings.view(slot, kind, address)
+    }) {
+        unsupported_slot::<COMMAND_LIST, SLOT>()
     }
 }
 

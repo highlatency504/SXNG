@@ -139,8 +139,12 @@ name = "sxng-d3d12-xs"
 version = "0.1.0"
 dependencies = [
  "sxng-command-state",
+ "sxng-guest-shader",
  "sxng-pipeline",
  "sxng-raytracing",
+ "sxng-shader-compiler",
+ "sxng-shader-ir",
+ "sxng-shader-translator",
  "windows",
  "windows-sys",
 ]

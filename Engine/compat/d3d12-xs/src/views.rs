@@ -175,8 +175,26 @@ impl ViewBook {
         address: u64,
         size: u64,
     ) -> Option<(Backing, D3D12_RESOURCE_FLAGS, u64)> {
-        if let Some((source, offset)) = self.address_source(address, size) {
-            return Some((source.backing, source.desc.Flags, offset));
+        let (source, offset) = self.input_source(address, size)?;
+        Some((source.backing, source.desc.Flags, offset))
+    }
+
+    pub(super) fn root_input(
+        &self,
+        address: u64,
+    ) -> Option<(Backing, D3D12_RESOURCE_FLAGS, u64, u64)> {
+        let (source, offset) = self.input_source(address, 1)?;
+        Some((
+            source.backing,
+            source.desc.Flags,
+            offset,
+            source.desc.Width - offset,
+        ))
+    }
+
+    fn input_source(&self, address: u64, size: u64) -> Option<(Source, u64)> {
+        if let Some(source) = self.address_source(address, size) {
+            return Some(source);
         }
         let book = self.0.lock().ok()?;
         let (&start, id) = book.native.range(..=address).next_back()?;
@@ -186,7 +204,7 @@ impl ViewBook {
         {
             return None;
         }
-        Some((source.backing.clone(), source.desc.Flags, offset))
+        Some((source.clone(), offset))
     }
 
     pub(super) fn buffer_at(&self, address: u64, size: u64) -> Option<ID3D12Resource> {
