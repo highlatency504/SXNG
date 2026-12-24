@@ -1,4 +1,4 @@
-use std::{ffi::c_void, ptr, sync::Arc};
+use std::{ffi::c_void, num::NonZeroU64, ptr, sync::Arc};
 
 use windows::{
     Win32::Graphics::Direct3D12::{
@@ -7,11 +7,12 @@ use windows::{
         D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
         D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
         D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
-        D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Resource,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATES,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Resource,
     },
     Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
@@ -60,28 +61,31 @@ struct Resource {
     desc: D3D12_RESOURCE_DESC,
     heap: D3D12_HEAP_PROPERTIES,
     heap_flags: D3D12_HEAP_FLAGS,
-    display_allocation: DisplayAllocation,
+    address_binding: AddressBinding,
     parent: DeviceRef,
 }
 
-enum DisplayAllocation {
+enum AddressBinding {
     None,
-    Host(u64),
-    Guest(GuestDisplayMemory),
+    HostDisplay(u64),
+    GuestDisplay(GuestDisplayMemory),
+    Texture(NonZeroU64),
 }
 
-enum DisplayPending<'a> {
+enum PendingBinding<'a> {
     None,
-    Host(Reservation<'a>),
-    Guest(GuestDisplayMemory),
+    HostDisplay(Reservation<'a>),
+    GuestDisplay(GuestDisplayMemory),
+    Texture(NonZeroU64),
 }
 
-impl DisplayPending<'_> {
-    fn publish(self) -> DisplayAllocation {
+impl PendingBinding<'_> {
+    fn publish(self) -> AddressBinding {
         match self {
-            Self::None => DisplayAllocation::None,
-            Self::Host(reservation) => DisplayAllocation::Host(reservation.commit()),
-            Self::Guest(backing) => DisplayAllocation::Guest(backing),
+            Self::None => AddressBinding::None,
+            Self::HostDisplay(reservation) => AddressBinding::HostDisplay(reservation.commit()),
+            Self::GuestDisplay(backing) => AddressBinding::GuestDisplay(backing),
+            Self::Texture(address) => AddressBinding::Texture(address),
         }
     }
 }
@@ -99,7 +103,7 @@ impl Drop for Resource {
             );
         }
         device.views.remove(self.generation);
-        if let DisplayAllocation::Host(bytes) = self.display_allocation {
+        if let AddressBinding::HostDisplay(bytes) = self.address_binding {
             device.display_budget.release(bytes);
         }
     }
@@ -423,17 +427,17 @@ unsafe fn create_committed_resource(
             return E_INVALIDARG;
         }
     }
-    let mut display = DisplayPending::None;
+    let mut display = PendingBinding::None;
     if heap_flags == D3D12_HEAP_FLAG_ALLOW_DISPLAY {
         let footprint = allocation::footprint(&guest_desc);
         display = match GuestDisplayMemory::allocate(footprint) {
-            Ok(Some(backing)) => DisplayPending::Guest(backing),
+            Ok(Some(backing)) => PendingBinding::GuestDisplay(backing),
             Ok(None) => match device
                 .display_budget
                 .reserve(|| footprint.map(|layout| layout.SizeInBytes))
             {
-                Ok(Some(reservation)) => DisplayPending::Host(reservation),
-                Ok(None) => DisplayPending::None,
+                Ok(Some(reservation)) => PendingBinding::HostDisplay(reservation),
+                Ok(None) => PendingBinding::None,
                 Err(error) => return error,
             },
             Err(error) => return error,
@@ -524,6 +528,27 @@ pub(super) unsafe extern "system" fn create_at_address(
         return E_INVALIDARG;
     }
     let desc = unsafe { &*desc };
+    if desc.SamplerFeedbackMipRegion.Width != 0
+        || desc.SamplerFeedbackMipRegion.Height != 0
+        || desc.SamplerFeedbackMipRegion.Depth != 0
+    {
+        return E_INVALIDARG;
+    }
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        if !clear.cast::<D3D12_CLEAR_VALUE>().is_aligned() {
+            return E_INVALIDARG;
+        }
+        return unsafe {
+            create_texture_at_address(
+                parent,
+                address,
+                base_descriptor(desc),
+                initial_layout,
+                clear.cast::<D3D12_CLEAR_VALUE>().as_ref(),
+                out,
+            )
+        };
+    }
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
         || desc.Flags.0 & !XBOX_BUFFER_FLAGS != 0
         || ![
@@ -535,10 +560,7 @@ pub(super) unsafe extern "system" fn create_at_address(
     {
         return E_NOTIMPL;
     }
-    if desc.SamplerFeedbackMipRegion.Width != 0
-        || desc.SamplerFeedbackMipRegion.Height != 0
-        || desc.SamplerFeedbackMipRegion.Depth != 0
-        || !matches!(desc.Alignment, 0 | 65536)
+    if !matches!(desc.Alignment, 0 | 65536)
         || desc.Width == 0
         || desc.Height != 1
         || desc.DepthOrArraySize != 1
@@ -563,7 +585,63 @@ pub(super) unsafe extern "system" fn create_at_address(
             heap,
             D3D12_HEAP_FLAG_NONE,
             backing,
-            DisplayPending::None,
+            PendingBinding::None,
+            out,
+        )
+    }
+}
+
+unsafe fn create_texture_at_address(
+    parent: *mut Device,
+    address: usize,
+    mut desc: D3D12_RESOURCE_DESC,
+    initial_layout: i32,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    out: *mut *mut c_void,
+) -> i32 {
+    let device = unsafe { &*parent };
+    let Some(address) = NonZeroU64::new(address as u64) else {
+        return E_INVALIDARG;
+    };
+    let Some(state) = texture::state_for_layout(D3D12_BARRIER_LAYOUT(initial_layout)) else {
+        return E_NOTIMPL;
+    };
+    let forbidden = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if desc.Flags.contains(forbidden)
+        || !texture::is_depth(&desc)
+            && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+    {
+        return E_NOTIMPL;
+    }
+    let Some(footprint) = allocation::footprint(&desc) else {
+        return E_INVALIDARG;
+    };
+    if !address.get().is_multiple_of(footprint.Alignment)
+        || !graphics_readable_range(address.get() as usize, footprint.SizeInBytes as usize)
+    {
+        return E_INVALIDARG;
+    }
+    let heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+    let mut native = desc;
+    native.Alignment = 0;
+    native.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    native.Flags.0 &= !XBOX_TEXTURE_PLACEMENT_HINTS;
+    if let Err(error) = texture::validate(device, heap.Type, &native, state.0, clear) {
+        return error;
+    }
+    let host = match committed_native(device, &heap, &native, state, clear) {
+        Ok(resource) => resource,
+        Err(error) => return error,
+    };
+    desc.MipLevels = unsafe { host.GetDesc() }.MipLevels;
+    unsafe {
+        publish(
+            parent,
+            desc,
+            heap,
+            D3D12_HEAP_FLAG_NONE,
+            Backing::Committed(host),
+            PendingBinding::Texture(address),
             out,
         )
     }
@@ -590,7 +668,7 @@ unsafe fn publish(
     heap: D3D12_HEAP_PROPERTIES,
     heap_flags: D3D12_HEAP_FLAGS,
     backing: Backing,
-    display: DisplayPending<'_>,
+    binding: PendingBinding<'_>,
     out: *mut *mut c_void,
 ) -> i32 {
     let Some(generation) = unsafe { &*parent }
@@ -606,7 +684,7 @@ unsafe fn publish(
         desc,
         heap,
         heap_flags,
-        display_allocation: display.publish(),
+        address_binding: binding.publish(),
         parent: unsafe { DeviceRef::retain(parent) },
     });
     unsafe { out.write(Box::into_raw(buffer).cast()) };
@@ -817,8 +895,10 @@ unsafe extern "system" fn get_desc(this: *const Resource, out: *mut D3D12_RESOUR
 
 unsafe extern "system" fn gpu_address(this: *const Resource) -> u64 {
     let resource = unsafe { &*this };
-    if let DisplayAllocation::Guest(backing) = &resource.display_allocation {
-        return backing.address();
+    match &resource.address_binding {
+        AddressBinding::GuestDisplay(backing) => return backing.address(),
+        AddressBinding::Texture(address) => return address.get(),
+        _ => {}
     }
     match &resource.backing {
         Backing::Committed(host) => unsafe { host.GetGPUVirtualAddress() },

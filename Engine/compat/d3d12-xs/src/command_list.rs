@@ -189,6 +189,7 @@ static VTABLE: Vtable<160> = {
     slots[14] = dispatch as *const ();
     slots[15] = copy_buffer_region as *const ();
     slots[16] = copy_texture_region as *const ();
+    slots[19] = resolve_subresource as *const ();
     slots[20] = draw::topology as *const ();
     slots[21] = draw::viewports as *const ();
     slots[22] = draw::scissors as *const ();
@@ -1279,6 +1280,65 @@ unsafe fn record_texture_copy(
     };
     recording.pending_cache_sync = false;
     Some(())
+}
+
+unsafe extern "system" fn resolve_subresource(
+    this: *const List,
+    destination: *const c_void,
+    destination_index: u32,
+    source: *const c_void,
+    source_index: u32,
+    format: DXGI_FORMAT,
+) {
+    let list = unsafe { &*this };
+    let parent = list.parent.as_ptr();
+    let device = unsafe { &*parent };
+    let valid = || {
+        let (source, src) = unsafe { resource::copy_texture(source, parent) }?;
+        let (destination, dst) = unsafe { resource::copy_texture(destination, parent) }?;
+        let extent = |desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+                      index: u32| {
+            let mip = index % u32::from(desc.MipLevels.max(1));
+            ((desc.Width >> mip).max(1), (desc.Height >> mip).max(1))
+        };
+        if list.guest.kind != D3D12_COMMAND_LIST_TYPE_DIRECT
+            || src.SampleDesc.Count <= 1
+            || dst.SampleDesc.Count != 1
+            || texture::is_depth(src)
+            || texture::is_depth(dst)
+            || texture::view_format(src.Format, format) != Some(format)
+            || texture::view_format(dst.Format, format) != Some(format)
+            || source_index >= texture::subresource_count(src)
+            || destination_index >= texture::subresource_count(dst)
+            || extent(src, source_index) != extent(dst, destination_index)
+            || !texture::supports(
+                device,
+                format,
+                windows::Win32::Graphics::Direct3D12::D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE,
+            )
+        {
+            return None;
+        }
+        let recording = list.recording.lock().ok()?;
+        if recording.closed {
+            return None;
+        }
+        recording.allocator.hold_upload(source).ok()?;
+        recording.allocator.hold_upload(destination).ok()?;
+        unsafe {
+            list.host.ResolveSubresource(
+                destination,
+                destination_index,
+                source,
+                source_index,
+                format,
+            )
+        };
+        Some(())
+    };
+    if valid().is_none() {
+        unsupported_slot::<COMMAND_LIST, 19>();
+    }
 }
 
 unsafe extern "system" fn copy_texture_region(
