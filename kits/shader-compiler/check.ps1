@@ -8,7 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$crate = (Resolve-Path -LiteralPath (Join-Path $SxngRoot 'Engine/compat/shader-compiler')).ProviderPath
+$compat = (Resolve-Path -LiteralPath (Join-Path $SxngRoot 'Engine/compat')).ProviderPath -replace '\\', '/'
 $cargo = Get-Command cargo.exe -CommandType Application -ErrorAction SilentlyContinue
 if (-not $cargo) {
     $cargo = Get-Item -LiteralPath (Join-Path $env:USERPROFILE '.cargo/bin/cargo.exe')
@@ -32,8 +32,10 @@ $ToolsPath = (Resolve-Path -LiteralPath $ToolsPath).ProviderPath
 
 $target = 'x86_64-pc-windows-msvc'
 $buildTarget = Join-Path $PSScriptRoot 'target'
-$patch = "patch.crates-io.sxng-shader-compiler.path='$($crate -replace '\\', '/')'"
-$options = '--release', '--locked', '--target', $target, '--target-dir', $buildTarget, '--config', $patch
+$options = @('--release', '--locked', '--target', $target, '--target-dir', $buildTarget)
+foreach ($crate in 'shader-compiler', 'shader-ir', 'shader-translator') {
+    $options += '--config', "patch.crates-io.sxng-$crate.path='$compat/$crate'"
+}
 
 Push-Location -LiteralPath $PSScriptRoot
 try {
@@ -47,7 +49,8 @@ try {
     Pop-Location
 }
 
-$arguments = @('--tools', $ToolsPath)
+$rustc = Join-Path (Split-Path -Parent $(if ($cargo.Source) { $cargo.Source } else { $cargo.FullName })) 'rustc.exe'
+$arguments = @('--tools', $ToolsPath, '--rustc', $rustc)
 if ($Warp) { $arguments += '--warp' }
 if ($ValidateOnly) { $arguments += '--validate-only' }
 if ($Case) { $arguments += '--case', $Case }

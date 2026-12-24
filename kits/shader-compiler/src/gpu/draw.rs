@@ -5,7 +5,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::assets::description;
-use super::{Device, SINGLE_SAMPLE, borrow, buffer, bytecode, committed, read, transition};
+use super::{
+    Device, SINGLE_SAMPLE, USER_DATA, borrow, buffer, bytecode, committed, read, transition,
+};
 
 pub const SIZE: u32 = 8;
 const PITCH: u32 = 256;
@@ -115,6 +117,15 @@ impl Device {
             list.SetGraphicsRootConstantBufferView(0, buffers.constants.GetGPUVirtualAddress());
             list.SetGraphicsRootShaderResourceView(1, buffers.input.GetGPUVirtualAddress());
             list.SetGraphicsRootUnorderedAccessView(2, buffers.output.GetGPUVirtualAddress());
+            list.SetGraphicsRoot32BitConstants(
+                4,
+                USER_DATA as u32,
+                buffers.user_data.as_ptr().cast(),
+                0,
+            );
+            list.SetGraphicsRootConstantBufferView(5, buffers.input.GetGPUVirtualAddress());
+            list.SetGraphicsRootShaderResourceView(6, buffers.input.GetGPUVirtualAddress());
+            list.SetGraphicsRootUnorderedAccessView(7, buffers.output.GetGPUVirtualAddress());
             list.ClearRenderTargetView(first, &[0.0; 4], None);
             list.ClearRenderTargetView(second, &[0.0; 4], None);
             list.ClearDepthStencilView(depth_view, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);

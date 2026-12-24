@@ -49,7 +49,7 @@ impl Interface {
     }
 }
 
-fn varyings() -> Vec<Element> {
+pub fn varyings() -> Vec<Element> {
     Interface::new()
         .element(
             Semantic::Position,
@@ -163,7 +163,7 @@ fn pixel(
     shader_compiler::compile(&b.finish(), &Options::default())
 }
 
-fn targets() -> Vec<Element> {
+pub fn targets() -> Vec<Element> {
     let mut elements = Interface::new()
         .element(
             Semantic::Target,
@@ -184,25 +184,33 @@ fn targets() -> Vec<Element> {
     elements
 }
 
-struct Scene<'a> {
-    name: &'a str,
-    pixel: Vec<u8>,
-    depths: [f32; 2],
-    output: usize,
+pub fn depth_target() -> Element {
+    Element {
+        name: String::new(),
+        index: 0,
+        semantic: Semantic::Depth,
+        component: Component::Float32,
+        columns: 1,
+        register: None,
+        interpolation: Interpolation::Undefined,
+    }
+}
+
+pub struct Scene<'a> {
+    pub name: &'a str,
+    pub vertex: Vec<u8>,
+    pub pixel: Vec<u8>,
+    pub depths: [f32; 2],
+    pub output: usize,
 }
 
 impl Scene<'_> {
-    fn draw(&self, lab: &mut Lab) -> Result<Option<Frame>> {
-        let vertex = vertex().context("compile vertex")?;
-        let constants: Vec<u32> = self
-            .depths
-            .iter()
-            .flat_map(|depth| [depth.to_bits(), 0, 0, 0])
-            .collect();
+    pub fn draw(&self, lab: &mut Lab) -> Result<Option<Frame>> {
+        let constants = [self.depths[0].to_bits(), 0, 0, 0, self.depths[1].to_bits()];
         lab.draw(
             self.name,
             &Draw {
-                vertex: &vertex,
+                vertex: &self.vertex,
                 pixel: &self.pixel,
                 constants: &constants,
                 input: &[],
@@ -214,7 +222,7 @@ impl Scene<'_> {
     }
 }
 
-fn expect(
+pub fn expect(
     name: &str,
     frame: &Frame,
     color: impl Fn(u32, u32) -> [f32; 4],
@@ -241,7 +249,7 @@ fn expect(
     Ok(())
 }
 
-fn center(value: u32) -> f32 {
+pub fn center(value: u32) -> f32 {
     (value as f32 + 0.5) / SIZE as f32
 }
 
@@ -261,6 +269,7 @@ fn interpolation(lab: &mut Lab) -> Result<()> {
     .context("compile interpolation")?;
     let scene = Scene {
         name: "interpolation",
+        vertex: vertex().context("compile vertex")?,
         pixel,
         depths: [0.25, 0.75],
         output: 4,
@@ -297,6 +306,7 @@ fn discard(lab: &mut Lab) -> Result<()> {
     .context("compile discard")?;
     let scene = Scene {
         name: "discard",
+        vertex: vertex().context("compile vertex")?,
         pixel,
         depths: [0.25, 0.75],
         output: 4,
@@ -318,15 +328,7 @@ fn discard(lab: &mut Lab) -> Result<()> {
 
 fn depth(lab: &mut Lab) -> Result<()> {
     let mut outputs = targets();
-    outputs.push(Element {
-        name: String::new(),
-        index: 0,
-        semantic: Semantic::Depth,
-        component: Component::Float32,
-        columns: 1,
-        register: None,
-        interpolation: Interpolation::Undefined,
-    });
+    outputs.push(depth_target());
     let pixel = pixel(false, outputs, |b| {
         let x = input(b, 0, 0)?;
         let layer = input(b, 2, 0)?;
@@ -344,6 +346,7 @@ fn depth(lab: &mut Lab) -> Result<()> {
     .context("compile depth")?;
     let scene = Scene {
         name: "depth-output",
+        vertex: vertex().context("compile vertex")?,
         pixel,
         depths: [0.5, 0.5],
         output: 4,
@@ -411,6 +414,7 @@ fn resources(lab: &mut Lab) -> Result<()> {
     .context("compile resources")?;
     let scene = Scene {
         name: "pixel-resources",
+        vertex: vertex().context("compile vertex")?,
         pixel,
         depths: [0.25, 0.75],
         output: (SIZE * SIZE) as usize,
