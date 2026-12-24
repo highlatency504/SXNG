@@ -110,9 +110,6 @@ pub(super) fn publish(
         file.write_all(&encode_preamble(key, payload.len() as u64))?;
         file.write_all(digest.as_bytes())?;
         file.write_all(payload)?;
-        if let Some(directory) = destination.parent() {
-            fs::create_dir_all(directory)?;
-        }
         rename(&file, destination)
     })();
     if !matches!(race, Ok(Race::Won)) {
@@ -133,12 +130,24 @@ pub(super) fn remove(file: &File) -> io::Result<()> {
 
 pub(super) fn remove_abandoned_temporaries(staging: &Path) -> io::Result<()> {
     for entry in fs::read_dir(staging)?.map_while(Result::ok) {
-        if let Ok(file) = OpenOptions::new()
+        if entry
+            .path()
+            .extension()
+            .is_none_or(|extension| extension != "tmp")
+        {
+            continue;
+        }
+        let Ok(file) = OpenOptions::new()
             .access_mode(DELETE)
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(entry.path())
-        {
+        else {
+            continue;
+        };
+        if file.metadata().is_ok_and(|metadata| {
+            metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        }) {
             let _ = remove(&file);
         }
     }

@@ -5,4 +5,4 @@ mod space;
 
 pub use config::{CacheMode, EffectiveConfig, Origin, Overrides, Resolved, SettingsError};
 pub use identity::{Build, BuildChange, InstallationId};
-pub use space::{InstallationSpace, SpaceError};
+pub use space::{InstallationSpace, PendingInstallationSpace, SpaceError};

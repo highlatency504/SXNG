@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::windows::fs::OpenOptionsExt,
-    path::{self, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -57,14 +57,25 @@ pub struct InstallationSpace {
     cache: PathBuf,
     logs: PathBuf,
     settings: PathBuf,
-    _directories: [File; 5],
+    _directories: [File; 6],
     _lock: File,
 }
 
+#[derive(Debug)]
+pub struct PendingInstallationSpace(InstallationSpace);
+
 impl InstallationSpace {
     pub fn open(data_root: &Path, id: InstallationId, build: Build) -> Result<Self, SpaceError> {
-        let data_root = at(data_root, |root| path::absolute(root))?;
-        at(&data_root, require_directory)?;
+        Self::prepare(data_root, id, build)?.commit()
+    }
+
+    pub fn prepare(
+        data_root: &Path,
+        id: InstallationId,
+        build: Build,
+    ) -> Result<PendingInstallationSpace, SpaceError> {
+        let data_root = at(data_root, |root| fs::canonicalize(root))?;
+        let data_directory = at(&data_root, hold_directory)?;
         let installations = data_root.join("installations");
         let installations_directory = at(&installations, ensure_directory)?;
         let root = installations.join(id.to_string());
@@ -83,15 +94,9 @@ impl InstallationSpace {
             at(&logs, ensure_directory)?,
             root_directory,
             installations_directory,
+            data_directory,
         ];
-        if change != BuildChange::Unchanged {
-            let record = Record {
-                installation_id: id,
-                build,
-            };
-            at(&record_path, |path| document::publish(path, &record))?;
-        }
-        Ok(Self {
+        Ok(PendingInstallationSpace(Self {
             id,
             build,
             change,
@@ -102,7 +107,7 @@ impl InstallationSpace {
             logs,
             _directories: directories,
             _lock: lock,
-        })
+        }))
     }
 
     pub fn id(&self) -> InstallationId {
@@ -138,6 +143,26 @@ impl InstallationSpace {
     }
 }
 
+impl PendingInstallationSpace {
+    pub fn settings(&self) -> &Path {
+        self.0.settings()
+    }
+
+    pub fn commit(self) -> Result<InstallationSpace, SpaceError> {
+        let space = self.0;
+        if space.change != BuildChange::Unchanged {
+            let record = Record {
+                installation_id: space.id,
+                build: space.build,
+            };
+            at(&space.root.join("installation.json"), |path| {
+                document::publish(path, &record)
+            })?;
+        }
+        Ok(space)
+    }
+}
+
 fn at<T>(path: &Path, operation: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, SpaceError> {
     operation(path).map_err(|cause| SpaceError::Io {
         path: path.to_owned(),
@@ -145,18 +170,15 @@ fn at<T>(path: &Path, operation: impl FnOnce(&Path) -> io::Result<T>) -> Result<
     })
 }
 
-fn require_directory(path: &Path) -> io::Result<()> {
-    if fs::metadata(path)?.is_dir() {
-        return Ok(());
-    }
-    Err(io::ErrorKind::NotADirectory.into())
-}
-
 fn ensure_directory(path: &Path) -> io::Result<File> {
     match fs::create_dir(path) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
         _ => {}
     }
+    hold_directory(path)
+}
+
+fn hold_directory(path: &Path) -> io::Result<File> {
     let directory = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)

@@ -43,10 +43,11 @@ impl Request {
 
     pub(crate) fn prepare(self, image: &mut GuestImage) -> Result<Prepared, PrepareError> {
         let build = Build::of(&mut image.file).map_err(PrepareError::Image)?;
-        let space =
-            InstallationSpace::open(&self.data_dir, self.id, build).map_err(PrepareError::Space)?;
-        let config = EffectiveConfig::resolve(space.settings(), self.overrides)
+        let pending = InstallationSpace::prepare(&self.data_dir, self.id, build)
+            .map_err(PrepareError::Space)?;
+        let config = EffectiveConfig::resolve(pending.settings(), self.overrides)
             .map_err(PrepareError::Settings)?;
+        let space = pending.commit().map_err(PrepareError::Space)?;
         let mode = match config.cache_mode.value {
             CacheMode::ReadWrite => cache::Mode::ReadWrite,
             CacheMode::ReadOnly => cache::Mode::ReadOnly,

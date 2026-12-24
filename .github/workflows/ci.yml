@@ -60,3 +60,8 @@ jobs:
         env:
           SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
         run: ./dev.ps1 verify -Area Engine -Suite Guest
+      - name: Verify sessions and cache
+        if: ${{ hashFiles('Engine/src/session.rs') != '' }}
+        env:
+          SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
+        run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State

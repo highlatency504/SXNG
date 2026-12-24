@@ -1,20 +1,17 @@
+mod directory;
 mod entry;
 mod flight;
 mod key;
 
 use std::{
     ffi::OsString,
-    fs, io,
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
-    },
+    io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf, Prefix},
     sync::Arc,
 };
 
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
+use directory::Directory;
 use entry::{Access, Race};
 use flight::{Flights, Turn};
 
@@ -54,24 +51,21 @@ pub struct Fetched {
 
 pub struct Cache {
     mode: Mode,
-    entries: PathBuf,
-    staging: PathBuf,
+    root: PathBuf,
     staging_failure: Option<Arc<io::Error>>,
     flights: Flights,
 }
 
 impl Cache {
     pub fn open(root: &Path, mode: Mode) -> io::Result<Self> {
-        let entries = verbatim(root)?.join(LAYOUT);
-        let staging = entries.join(STAGING);
+        let root = verbatim(root)?;
         let staging_failure = match mode {
-            Mode::ReadWrite => prepare_staging(&entries, &staging).err().map(Arc::new),
+            Mode::ReadWrite => prepare_staging(&root).err().map(Arc::new),
             Mode::ReadOnly | Mode::Off => None,
         };
         Ok(Self {
             mode,
-            entries,
-            staging,
+            root,
             staging_failure,
             flights: Flights::default(),
         })
@@ -115,7 +109,12 @@ impl Cache {
             return Ok(false);
         }
         let _leader = self.flights.lead(*key.digest());
-        let file = match entry::open(&self.entry_path(key), Access::ReadAndRemove) {
+        let location = match self.entry_location(key) {
+            Ok(location) => location,
+            Err(error) if not_present(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let file = match entry::open(&location.path, Access::ReadAndRemove) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
@@ -131,8 +130,7 @@ impl Cache {
         key: &CacheKey,
         convert: impl FnOnce() -> Result<Vec<u8>, E>,
     ) -> Result<Fetched, E> {
-        let path = self.entry_path(key);
-        if let Some(bytes) = self.read(&path, key) {
+        if let Some(bytes) = self.read(key) {
             return Ok(Fetched {
                 bytes,
                 source: Source::Hit,
@@ -140,7 +138,7 @@ impl Cache {
             });
         }
         let bytes: Arc<[u8]> = convert()?.into();
-        let store = self.store(&path, key, &bytes);
+        let store = self.store(key, &bytes);
         Ok(Fetched {
             bytes,
             source: Source::Converted,
@@ -148,15 +146,16 @@ impl Cache {
         })
     }
 
-    fn read(&self, path: &Path, key: &CacheKey) -> Option<Arc<[u8]>> {
+    fn read(&self, key: &CacheKey) -> Option<Arc<[u8]>> {
+        let location = self.entry_location(key).ok()?;
         let access = if self.mode == Mode::ReadWrite && self.staging_failure.is_none() {
             Access::ReadAndRemove
         } else {
             Access::Read
         };
-        let file = entry::open(path, access)
+        let file = entry::open(&location.path, access)
             .or_else(|error| match error.kind() {
-                io::ErrorKind::PermissionDenied => entry::open(path, Access::Read),
+                io::ErrorKind::PermissionDenied => entry::open(&location.path, Access::Read),
                 _ => Err(error),
             })
             .ok()?;
@@ -167,49 +166,82 @@ impl Cache {
         payload
     }
 
-    fn store(&self, path: &Path, key: &CacheKey, bytes: &[u8]) -> Store {
+    fn store(&self, key: &CacheKey, bytes: &[u8]) -> Store {
         if self.mode != Mode::ReadWrite {
             return Store::Skipped;
         }
         if let Some(error) = &self.staging_failure {
             return Store::Failed(Arc::clone(error));
         }
-        let winner = match entry::publish(&self.staging, path, key.digest(), bytes) {
-            Ok(Race::Won) => return Store::Stored,
-            Ok(Race::Lost) => entry::open(path, Access::Read)
-                .and_then(|file| entry::validated_payload(&file, key.digest())),
-            Err(error) => Err(error),
-        };
-        match winner {
-            Ok(Some(_)) => Store::Present,
-            Ok(None) => Store::Failed(Arc::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "existing cache entry is damaged",
-            ))),
+        match self.publish(key, bytes) {
+            Ok(store) => store,
             Err(error) => Store::Failed(Arc::new(error)),
         }
     }
 
-    fn entry_path(&self, key: &CacheKey) -> PathBuf {
-        let digest = key.digest().to_string();
-        self.entries
-            .join(key.domain())
-            .join(&digest[..2])
-            .join(format!("{digest}.bin"))
+    fn publish(&self, key: &CacheKey, bytes: &[u8]) -> io::Result<Store> {
+        let directories = CacheDirectories::open(&self.root, false)?;
+        let staging = directories.entries.child(STAGING, false)?;
+        let location = directories.entry(key, true)?;
+        let winner = match entry::publish(staging.path(), &location.path, key.digest(), bytes)? {
+            Race::Won => return Ok(Store::Stored),
+            Race::Lost => entry::open(&location.path, Access::Read)
+                .and_then(|file| entry::validated_payload(&file, key.digest()))?,
+        };
+        match winner {
+            Some(_) => Ok(Store::Present),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "existing cache entry is damaged",
+            )),
+        }
+    }
+
+    fn entry_location(&self, key: &CacheKey) -> io::Result<EntryLocation> {
+        CacheDirectories::open(&self.root, false)?.entry(key, false)
     }
 }
 
-fn prepare_staging(entries: &Path, staging: &Path) -> io::Result<()> {
-    fs::create_dir_all(staging)?;
-    for directory in [entries, staging] {
-        if fs::symlink_metadata(directory)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cache directory must not be a reparse point",
-            ));
-        }
+struct CacheDirectories {
+    root: Directory,
+    entries: Directory,
+}
+
+impl CacheDirectories {
+    fn open(root: &Path, create: bool) -> io::Result<Self> {
+        let root = Directory::root(root, create)?;
+        let entries = root.child(LAYOUT, create)?;
+        Ok(Self { root, entries })
     }
-    entry::remove_abandoned_temporaries(staging)
+
+    fn entry(self, key: &CacheKey, create: bool) -> io::Result<EntryLocation> {
+        let digest = key.digest().to_string();
+        let domain = self.entries.child(key.domain(), create)?;
+        let shard = domain.child(&digest[..2], create)?;
+        let path = shard.path().join(format!("{digest}.bin"));
+        Ok(EntryLocation {
+            path,
+            _held: [self.root, self.entries, domain, shard],
+        })
+    }
+}
+
+struct EntryLocation {
+    path: PathBuf,
+    _held: [Directory; 4],
+}
+
+fn not_present(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn prepare_staging(root: &Path) -> io::Result<()> {
+    let directories = CacheDirectories::open(root, true)?;
+    let staging = directories.entries.child(STAGING, true)?;
+    entry::remove_abandoned_temporaries(staging.path())
 }
 
 fn verbatim(path: &Path) -> io::Result<PathBuf> {
