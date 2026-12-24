@@ -42,6 +42,10 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 """
 
+RAW_SOURCE_SHADER = SHADER.replace(b"Buffer<uint> seeds", b"ByteAddressBuffer seeds").replace(
+    b"seeds[id.x]", b"seeds.Load(id.x * 4)",
+)
+
 
 def reference_values(seeds, iterations, salt):
     result = []
@@ -409,7 +413,7 @@ class GpuReadback(views.DescriptorCompute):
         return self.create_object(11, views.PIPELINE, (PTR,), c.byref(desc))
 
     def record_address_dispatch(self, commands, root, pipeline, source, source_first, output, output_first,
-                                iterations, salt):
+                                iterations, salt, *, placed_source=None):
         constants = self.buffer(256, 2, 0xAC3)
         self.write_upload(constants, 0, struct.pack("<III", iterations, salt, 0))
         heap = self.heap(4, True)
@@ -423,7 +427,10 @@ class GpuReadback(views.DescriptorCompute):
         uav = (U32 * 10)(views.R32_UINT, views.BUFFER, output_first, 0, LANES)
         method(self.device, 17, None, PTR, views.ADDRESS)(self.device, c.byref(cbv), start)
         create_srv = method(self.device, 18, None, PTR, PTR, views.ADDRESS)
-        create_srv(self.device, source, c.byref(srv), start + views.STRIDE)
+        if placed_source is None:
+            create_srv(self.device, source, c.byref(srv), start + views.STRIDE)
+        else:
+            self.place_raw_srv(placed_source, source_first, start + views.STRIDE)
         null_view = (U32 * 10)(views.R32_UINT, views.BUFFER, views.DEFAULT_COMPONENT_MAPPING, 0, 0, 0, LANES)
         create_srv(self.device, None, c.byref(null_view), start + 2 * views.STRIDE)
         method(self.device, 19, None, PTR, PTR, PTR, views.ADDRESS)(
@@ -434,6 +441,17 @@ class GpuReadback(views.DescriptorCompute):
         method(commands, 33, None, PTR)(commands, root)
         method(commands, 35, None, U32, views.ADDRESS)(commands, 0, table)
         method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
+
+    def place_raw_srv(self, guest, first, handle):
+        create = method(self.device, 70, None, PTR, PTR, views.ADDRESS)
+        resource = views.AddressBufferDesc(1, 0, guest.COVERAGE, 1, 1, 1, 0, 1, 0, 1, 0x20004)
+        desc = (U32 * 16)(39, views.BUFFER, views.DEFAULT_COMPONENT_MAPPING, 0, first, 0,
+                          LANES, 0, 1, 0, guest.address & MASK, guest.address >> 32)
+        create(self.device, c.byref(resource), c.byref(desc), handle)
+        before = c.string_at(handle, views.STRIDE)
+        desc[4] = guest.COVERAGE // 4 - 1
+        self.assert_diagnostic(create, self.device, c.byref(resource), c.byref(desc), handle)
+        self.assertEqual(c.string_at(handle, views.STRIDE), before)
 
     def completion_event(self):
         kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -509,6 +527,12 @@ class GpuReadback(views.DescriptorCompute):
         self.exercise_pending_batches(False, invalidate=True)
 
     def test_address_uav_is_read_by_a_shader_on_another_queue(self):
+        self.exercise_cross_queue_shader_read(placed=False)
+
+    def test_placed_buffer_srv_reads_pending_gpu_bytes_on_another_queue(self):
+        self.exercise_cross_queue_shader_read(placed=True)
+
+    def exercise_cross_queue_shader_read(self, placed):
         guest, output = self.address_output()
         offset = guest.OFFSETS[0]
         prior = [(index * 129 + 7) & MASK for index in range(LANES)]
@@ -522,7 +546,7 @@ class GpuReadback(views.DescriptorCompute):
         root = self.root_signature()
         producer_pipeline = self.pipeline_for(root, SHADER.replace(b"results[offset + id.x] = value;",
                                                                    b"results[offset + id.x] ^= value;"))
-        consumer_pipeline = self.pipeline_for(root, SHADER)
+        consumer_pipeline = self.pipeline_for(root, RAW_SOURCE_SHADER if placed else SHADER)
         producer_queue, _, producer = self.queue_and_list(COMPUTE)
         consumer_queue, _, consumer = self.queue_and_list(COMPUTE)
         producer_iterations, producer_salt = 7011, 0xB34C8F12
@@ -532,7 +556,7 @@ class GpuReadback(views.DescriptorCompute):
         self.assertEqual(method(producer, 9, HR)(producer), 0)
         self.transition(consumer, consumer_output, COMMON, UNORDERED_ACCESS)
         self.record_address_dispatch(consumer, root, consumer_pipeline, output, offset // 4, consumer_output,
-                                     0, consumer_iterations, consumer_salt)
+                                     0, consumer_iterations, consumer_salt, placed_source=guest if placed else None)
         self.transition(consumer, consumer_output, UNORDERED_ACCESS, COPY_SOURCE)
         method(consumer, 15, None, PTR, U64, PTR, U64, U64)(consumer, download, 0, consumer_output, 0, HALF_BYTES)
         self.assertEqual(method(consumer, 9, HR)(consumer), 0)
@@ -562,6 +586,37 @@ class GpuReadback(views.DescriptorCompute):
         self.assertEqual(guest.contents(), expected)
         self.assertEqual(self.read(download, HALF_BYTES), reference_values(result_lanes, consumer_iterations, consumer_salt))
 
+    def test_placed_buffer_srv_reads_current_mapped_pages_without_a_resource_object(self):
+        guest = GuestMemory(self)
+        offset = guest.OFFSETS[0]
+        c.memset(guest.address - guest.GUARD, 0xB6, guest.COVERAGE + 2 * guest.GUARD)
+        queue, _, commands = self.queue_and_list(DIRECT)
+        root = self.root_signature()
+        pipeline = self.pipeline_for(root, RAW_SOURCE_SHADER)
+        output = self.buffer(HALF_BYTES, 1, COMMON, flags=4)
+        download = self.buffer(HALF_BYTES, 3, 0x400)
+        iterations, salt = 9, 0x83B410AE
+        self.transition(commands, output, COMMON, UNORDERED_ACCESS)
+        self.record_address_dispatch(commands, root, pipeline, None, offset // 4, output, 0,
+                                     iterations, salt, placed_source=guest)
+        self.transition(commands, output, UNORDERED_ACCESS, COPY_SOURCE)
+        method(commands, 15, None, PTR, U64, PTR, U64, U64)(commands, download, 0, output, 0, HALF_BYTES)
+        self.assertEqual(method(commands, 9, HR)(commands), 0)
+        guest.expected = guest.contents()
+        guest.replace_and_restore()
+        seeds = [(0xD43FA02C ^ (index * 0x97531)) & MASK for index in range(LANES)]
+        c.memmove(guest.address + offset, struct.pack(f"<{LANES}I", *seeds), HALF_BYTES)
+        guest.expected = guest.contents()
+        method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(commands))
+        finished = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        self.signal(queue, finished, 1)
+        event, wait_event = self.completion_event()
+        self.assertEqual(method(finished, 9, HR, U64, PTR)(finished, 1, event), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(method(finished, 8, U64)(finished), 1)
+        self.assertEqual(self.read(download, HALF_BYTES), reference_values(seeds, iterations, salt))
+        guest.assert_unchanged()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -578,6 +633,8 @@ if __name__ == "__main__":
         GpuReadback("test_address_uav_publication_order_across_queues"),
         GpuReadback("test_address_uav_rejects_reuse_of_an_invalidated_pending_mapping"),
         GpuReadback("test_address_uav_is_read_by_a_shader_on_another_queue"),
+        GpuReadback("test_placed_buffer_srv_reads_pending_gpu_bytes_on_another_queue"),
+        GpuReadback("test_placed_buffer_srv_reads_current_mapped_pages_without_a_resource_object"),
     ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)
