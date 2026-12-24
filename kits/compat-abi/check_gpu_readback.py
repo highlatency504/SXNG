@@ -64,9 +64,19 @@ class GuestMemory:
     GUARD = 16
     OFFSETS = (16, 544)
 
-    def __init__(self, test):
+    def __init__(self, test, private=False):
         self.test = test
         memory.XMEM = test.modules[0]
+        self.expected = b""
+        if private:
+            allocate = memory.bind("XMemVirtualAlloc", PTR, PTR, memory.SIZE_T, U32, U64, U32)
+            self.base = allocate(None, memory.PAGE_BYTES, memory.MEM_RESERVE_COMMIT, 3,
+                                 memory.PAGE_READWRITE)
+            test.assertTrue(self.base)
+            test.addCleanup(lambda: test.assertTrue(
+                memory.WIN32.VirtualFree(self.base, 0, memory.MEM_RELEASE)))
+            self.address = self.base + 128
+            return
         self.base = memory.reserve_graphics(2)
         test.addCleanup(lambda: test.assertTrue(memory.release_placeholder(self.base, 2)))
         self.pages = memory.physical_frames(3)
@@ -76,7 +86,6 @@ class GuestMemory:
         test.assertEqual(memory.map_frames(self.base, 2, self.original), self.base)
         test.addCleanup(lambda: test.assertEqual(memory.map_frames(self.base, 2), self.base))
         self.address = self.base + memory.PAGE_BYTES - 128
-        self.expected = b""
 
     def contents(self):
         return c.string_at(self.address - self.GUARD, self.COVERAGE + 2 * self.GUARD)
@@ -289,6 +298,79 @@ class GpuReadback(views.DescriptorCompute):
 
     def test_guest_publication_from_completed_cross_queue_readback(self):
         self.exercise(True, guest_publication=True)
+
+    def exercise_completion_values(self, remap, private=False):
+        guest = GuestMemory(self, private=private)
+        c.memset(guest.address - guest.GUARD, 0xA7, guest.COVERAGE + 2 * guest.GUARD)
+        guest.expected = guest.contents()
+        queue, allocator, first = self.queue_and_list(DIRECT)
+        _, _, second = self.queue_and_list(DIRECT, queue=queue)
+        write32 = method(first, 71, None, U64, U32, U32, U32)
+        write64 = method(first, 72, None, U64, U64, U32, U32)
+        first_address = guest.address + guest.OFFSETS[0]
+        second_address = guest.address + guest.OFFSETS[1]
+        self.assert_diagnostic(write32, first, first_address + 1, 0, 0, 0)
+        self.assert_diagnostic(write64, first, first_address + 4, 0, 0, 0)
+        self.assert_diagnostic(write32, first, first_address, 0, 0, 1)
+
+        payload = b"queue"
+        upload = self.buffer(16, 2, 0xAC3)
+        download = self.buffer(16, 3, 0x400)
+        self.write_upload(upload, 0, payload)
+        method(first, 15, None, PTR, U64, PTR, U64, U64)(
+            first, download, 0, upload, 0, len(payload))
+        if not remap:
+            write64(first, first_address, 0x12345678DEADBEEF, 0, 0)
+            write32(second, first_address + 4, 0xFEED0123, 0, 0)
+        write32(second, second_address, 0xAABBCCDD, 0, 0)
+        for commands in (first, second):
+            self.assertEqual(method(commands, 9, HR)(commands), 0)
+        self.assert_diagnostic(write32, second, first_address, 0, 0, 0)
+
+        gate, done = (self.create_object(36, FENCE, (U64, U32), 0, 0) for _ in range(2))
+        event, wait_event = self.completion_event()
+        self.assertEqual(method(queue, 17, HR, PTR, U64)(queue, gate, 1), 0)
+        try:
+            method(queue, 10, None, U32, PTR)(queue, 2, (PTR * 2)(first, second))
+            self.signal(queue, done, 1)
+            self.assertEqual(method(done, 9, HR, U64, PTR)(done, 1, event), 0)
+            self.assertEqual(wait_event(event, 15), 258)
+            guest.assert_unchanged()
+            if remap:
+                guest.replace_and_restore()
+        finally:
+            self.assertEqual(method(gate, 10, HR, U64)(gate, 1), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(self.read(download, len(payload)), payload)
+        if remap:
+            self.assertEqual(method(done, 8, U64)(done), (1 << 64) - 1)
+            guest.assert_unchanged()
+            return
+
+        self.assertEqual(method(done, 8, U64)(done), 1)
+        expected = bytearray(guest.expected)
+        struct.pack_into("<Q", expected, guest.GUARD + guest.OFFSETS[0], 0xFEED0123DEADBEEF)
+        struct.pack_into("<I", expected, guest.GUARD + guest.OFFSETS[1], 0xAABBCCDD)
+        self.assertEqual(guest.contents(), expected)
+
+        self.reset_commands(allocator, first)
+        c.memset(first_address, 0xBC, 8)
+        struct.pack_into("<Q", expected, guest.GUARD + guest.OFFSETS[0], 0xBCBCBCBCBCBCBCBC)
+        self.assertEqual(method(first, 9, HR)(first), 0)
+        method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(first))
+        self.signal(queue, done, 2)
+        self.assertEqual(method(done, 9, HR, U64, PTR)(done, 2, event), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(guest.contents(), expected)
+
+    def test_completion_value_writes_follow_the_gpu_and_recording_order(self):
+        self.exercise_completion_values(remap=False)
+
+    def test_completion_value_write_rejects_a_stale_mapping(self):
+        self.exercise_completion_values(remap=True)
+
+    def test_completion_values_reach_registered_private_graphics_memory(self):
+        self.exercise_completion_values(remap=False, private=True)
 
     def exercise_address(self, separate_queues, invalidate=False):
         guest = GuestMemory(self)
@@ -627,6 +709,9 @@ if __name__ == "__main__":
         GpuReadback("test_shader_write_and_readback_across_compute_and_copy_queues"),
         GpuReadback("test_guest_publication_from_completed_direct_queue_readback"),
         GpuReadback("test_guest_publication_from_completed_cross_queue_readback"),
+        GpuReadback("test_completion_value_writes_follow_the_gpu_and_recording_order"),
+        GpuReadback("test_completion_value_write_rejects_a_stale_mapping"),
+        GpuReadback("test_completion_values_reach_registered_private_graphics_memory"),
         GpuReadback("test_address_uav_automatically_publishes_to_guest_memory"),
         GpuReadback("test_address_uav_cross_queue_publication_detects_stale_mapping"),
         GpuReadback("test_address_uav_uses_pending_gpu_bytes_for_the_next_batch"),
