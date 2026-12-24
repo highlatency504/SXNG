@@ -8,7 +8,7 @@ use super::{
     writeback::ShadowUse,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::c_void,
     sync::{
         Mutex,
@@ -19,6 +19,7 @@ use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT};
 
 const TAG: u32 = u32::from_le_bytes(*b"vVIE");
 const CONSTANT: u32 = u32::from_le_bytes(*b"sCBV");
+const PLACED_BUFFER_SRV: u32 = u32::from_le_bytes(*b"pSRV");
 const BUFFER_VIEW: u32 = 1;
 const TEXTURE2D_VIEW: u32 = 4;
 type Words = [u32; 10];
@@ -70,6 +71,7 @@ struct Source {
 struct Registry {
     buffers: HashMap<u32, (Source, Shapes)>,
     native: BTreeMap<u64, u32>,
+    addresses: BTreeSet<(u64, u32)>,
     null: Shapes,
 }
 
@@ -93,11 +95,16 @@ impl ViewBook {
             desc: *desc,
             heap,
         };
-        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-            && let Backing::Committed(host) = backing
-        {
-            book.native
-                .insert(unsafe { host.GetGPUVirtualAddress() }, id);
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            match backing {
+                Backing::Committed(host) => {
+                    book.native
+                        .insert(unsafe { host.GetGPUVirtualAddress() }, id);
+                }
+                Backing::Address(address) => {
+                    book.addresses.insert((address.base() as u64, id));
+                }
+            }
         }
         book.buffers.insert(id, (source, Shapes::default()));
         Some(id)
@@ -107,10 +114,28 @@ impl ViewBook {
         let mut book = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((source, _)) = book.buffers.remove(&id)
             && source.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-            && let Backing::Committed(host) = source.backing
         {
-            book.native.remove(&unsafe { host.GetGPUVirtualAddress() });
+            match source.backing {
+                Backing::Committed(host) => {
+                    book.native.remove(&unsafe { host.GetGPUVirtualAddress() });
+                }
+                Backing::Address(address) => {
+                    book.addresses.remove(&(address.base() as u64, id));
+                }
+            }
         }
+    }
+
+    fn address_source(&self, address: u64, bytes: u64) -> Option<(Source, u64)> {
+        let book = self.0.lock().ok()?;
+        book.addresses
+            .range(..=(address, u32::MAX))
+            .rev()
+            .find_map(|&(base, id)| {
+                let (source, _) = book.buffers.get(&id)?;
+                let offset = address - base;
+                (offset.checked_add(bytes)? <= source.desc.Width).then(|| (source.clone(), offset))
+            })
     }
 
     fn record(&self, id: u32, shape: Shape) -> Option<Record> {
@@ -247,6 +272,62 @@ pub(super) unsafe extern "system" fn create_srv(
     }
 }
 
+pub(super) unsafe extern "system" fn create_placed_srv(
+    parent: *mut Device,
+    resource: *const u32,
+    view: *const u32,
+    handle: usize,
+) {
+    let device = unsafe { &*parent };
+    if resource.is_null() || view.is_null() || !resource.is_aligned() || !view.is_aligned() {
+        unsupported_slot::<DEVICE, 70>()
+    }
+    let data = unsafe { placed_buffer_srv(resource, view) };
+    if data
+        .and_then(|record| device.descriptors.write_view(handle, record))
+        .is_none()
+    {
+        unsupported_slot::<DEVICE, 70>()
+    }
+}
+
+unsafe fn placed_buffer_srv(resource: *const u32, view: *const u32) -> Option<Record> {
+    if unsafe { resource.read() } != BUFFER_VIEW
+        || unsafe { view.add(1).read() } != BUFFER_VIEW
+        || unsafe { view.add(2).read() } != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    {
+        return None;
+    }
+    let pair = |words: *const u32, index| {
+        u64::from(unsafe { words.add(index).read() })
+            | (u64::from(unsafe { words.add(index + 1).read() }) << 32)
+    };
+    let width = pair(resource, 4);
+    let format = unsafe { view.read() };
+    let first = pair(view, 4);
+    let [count, stride, flags] = std::array::from_fn(|index| unsafe { view.add(6 + index).read() });
+    let base = pair(view, 10);
+    let (offset, bytes) = buffer_span(format as i32, first, count, stride, flags as i32)?;
+    let address = base.checked_add(offset)?;
+    if base == 0
+        || !address.is_multiple_of(4)
+        || offset.checked_add(bytes)? > width
+        || !resource::graphics_range(address.try_into().ok()?, bytes.try_into().ok()?)
+    {
+        return None;
+    }
+    Some([
+        PLACED_BUFFER_SRV,
+        address as u32,
+        (address >> 32) as u32,
+        format,
+        count,
+        stride,
+        flags,
+        0,
+    ])
+}
+
 pub(super) unsafe extern "system" fn create_uav(
     parent: *mut Device,
     object: *const c_void,
@@ -331,6 +412,12 @@ impl Table {
         record: Record,
         kind: D3D12_DESCRIPTOR_RANGE_TYPE,
     ) -> Option<()> {
+        if record[0] == PLACED_BUFFER_SRV {
+            if kind != D3D12_DESCRIPTOR_RANGE_TYPE_SRV {
+                return None;
+            }
+            return self.write_placed_buffer_srv(device, at, record);
+        }
         if kind == D3D12_DESCRIPTOR_RANGE_TYPE_CBV {
             let [CONSTANT, lo, hi, size, ..] = record else {
                 return None;
@@ -438,28 +525,10 @@ impl Table {
                         {
                             return None;
                         }
-                        Some(match source.backing {
-                            Backing::Committed(host) => host,
-                            Backing::Address(address) => {
-                                if source
-                                    .desc
-                                    .Flags
-                                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                                    && device.supports_enhanced_barriers()
-                                {
-                                    let shadow = address.shadow(device).ok()?;
-                                    let usage = ShadowUse::new(shadow, offset, len, false)?;
-                                    self.shadow_uses.push_mut(usage).shadow.native.clone()
-                                } else {
-                                    let read = AddressRead::new(
-                                        device,
-                                        address.base().checked_add(offset as usize)?,
-                                        len as usize,
-                                    )
-                                    .ok()?;
-                                    buffer.FirstElement = 0;
-                                    self.reads.push_mut(read).resource.clone()
-                                }
+                        Some(match &source.backing {
+                            Backing::Committed(host) => host.clone(),
+                            Backing::Address(_) => {
+                                self.address_buffer_srv(device, &source, offset, len, buffer)?
                             }
                         })
                     }
@@ -526,6 +595,103 @@ impl Table {
         };
         self.resources.extend(native);
         Some(())
+    }
+
+    fn write_placed_buffer_srv(
+        &mut self,
+        device: &Device,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+        record: Record,
+    ) -> Option<()> {
+        let [_, lo, hi, format, count, stride, flags, 0] = record else {
+            return None;
+        };
+        let address = u64::from(lo) | (u64::from(hi) << 32);
+        let (_, bytes) = buffer_span(format as i32, 0, count, stride, flags as i32)?;
+        if address == 0
+            || !address.is_multiple_of(4)
+            || !resource::graphics_range(address.try_into().ok()?, bytes.try_into().ok()?)
+        {
+            return None;
+        }
+        let mut buffer = D3D12_BUFFER_SRV {
+            FirstElement: 0,
+            NumElements: count,
+            StructureByteStride: stride,
+            Flags: D3D12_BUFFER_SRV_FLAGS(flags as i32),
+        };
+        let step = bytes / u64::from(count);
+        let source = device.views.address_source(address, bytes);
+        let backing = match source {
+            Some((source, offset)) if offset.is_multiple_of(step) => {
+                self.address_buffer_srv(device, &source, offset, bytes, &mut buffer)?
+            }
+            _ => self.stage_buffer_srv(device, address, bytes)?,
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(format as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: buffer },
+        };
+        unsafe {
+            device
+                .host
+                .CreateShaderResourceView(&backing, Some(&desc), at)
+        };
+        self.resources.push(backing);
+        Some(())
+    }
+
+    fn address_buffer_srv(
+        &mut self,
+        device: &Device,
+        source: &Source,
+        offset: u64,
+        bytes: u64,
+        desc: &mut D3D12_BUFFER_SRV,
+    ) -> Option<ID3D12Resource> {
+        let Backing::Address(address) = &source.backing else {
+            return None;
+        };
+        if source
+            .desc
+            .Flags
+            .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        {
+            return None;
+        }
+        let shadow = match address.existing_shadow().ok()? {
+            Some(shadow) => Some(shadow),
+            None if source
+                .desc
+                .Flags
+                .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                && device.supports_enhanced_barriers() =>
+            {
+                Some(address.shadow(device).ok()?)
+            }
+            None => None,
+        };
+        if let Some(shadow) = shadow {
+            desc.FirstElement = offset / (bytes / u64::from(desc.NumElements));
+            let usage = ShadowUse::new(shadow, offset, bytes, false)?;
+            return Some(self.shadow_uses.push_mut(usage).shadow.native.clone());
+        }
+        desc.FirstElement = 0;
+        let start = (address.base() as u64).checked_add(offset)?;
+        self.stage_buffer_srv(device, start, bytes)
+    }
+
+    fn stage_buffer_srv(
+        &mut self,
+        device: &Device,
+        address: u64,
+        bytes: u64,
+    ) -> Option<ID3D12Resource> {
+        let read =
+            AddressRead::new(device, address.try_into().ok()?, bytes.try_into().ok()?).ok()?;
+        Some(self.reads.push_mut(read).resource.clone())
     }
 }
 
