@@ -1,11 +1,17 @@
 # Placed texture input
 
-A synthetic texture for checking shader resource views placed at a guest address. The kit provides the source image in guest layout, the samples a shader must return, the bytes of both descriptions and CPU checks of the memory that backs the view. It creates no graphics device.
+A synthetic texture for checking shader resource views placed at a guest address. The kit provides the source image in guest layout, the samples a shader must return, the bytes of both descriptions and CPU checks of the memory that backs the view.
 
 The checks need Windows x64 and Python 3.13. Build `sxng-xg-xs` and `sxng-xmem` in the product workspace, then pass the directory that contains `xg_xs.dll` and `xmem.dll`:
 
 ```powershell
 python -B kits/placed-texture-input/check.py $binaries
+```
+
+The device check also needs the matching Release engine build and a Windows D3D12 hardware adapter. It copies a placed descriptor into a shader-visible heap, samples every texel on the GPU and executes the same list again after the source address is remapped. It also checks that a misaligned address and an unmapped read fail before GPU work is submitted.
+
+```powershell
+python -B kits/placed-texture-input/gpu_check.py $binaries
 ```
 
 ## Image
