@@ -249,6 +249,32 @@ class XmemCheck(unittest.TestCase):
             self.assertTrue(free(BATCH_PAGES, pages))
         self.assertEqual(handle_count(), before)
 
+    def test_graphics_pool_maps_the_final_page_above_four_gibibytes(self):
+        allocate = bind("XMemAllocatePhysicalPages", wintypes.BOOL,
+                        ctypes.c_uint64, PAGE_POINTER, PAGE_POINTER)
+        previous = memory_statistics()
+        capacity = 0x185C0
+        count, pages = SIZE_T(capacity), (SIZE_T * capacity)()
+        self.assertTrue(allocate(0x380, ctypes.byref(count), pages), ctypes.get_last_error())
+        self.addCleanup(release_frames, pages)
+        self.assertEqual(count.value, capacity)
+        self.assertEqual(pages[-1] - pages[0], (capacity - 1) * 16)
+        pending = memory_statistics()
+        self.assertEqual(pending.backing_sections, previous.backing_sections + 1)
+        self.assertEqual(pending.backing_bytes, previous.backing_bytes + capacity * PAGE_BYTES)
+        self.assertEqual(pending.ready_bytes, previous.ready_bytes)
+
+        address = reserve_graphics(1)
+        self.addCleanup(release_placeholder, address, 1)
+        final_page = (SIZE_T * 1)(pages[-1])
+        self.assertEqual(map_frames(address, 1, final_page), address)
+        self.addCleanup(map_frames, address, 1)
+        self.assertEqual(ctypes.string_at(address, 1), b"\0")
+        ctypes.memmove(address, b"g", 1)
+        self.assertEqual(ctypes.string_at(address, 1), b"g")
+        mapped = memory_statistics()
+        self.assertEqual(mapped.ready_bytes, previous.ready_bytes + PAGE_BYTES)
+
     def test_physical_batches_stay_live_when_a_retired_id_is_freed_again(self):
         allocate = bind("XMemAllocatePhysicalPages", wintypes.BOOL, ctypes.c_uint64, PAGE_POINTER, PAGE_POINTER)
         free = bind("XMemFreePhysicalPages", wintypes.BOOL, SIZE_T, PAGE_POINTER)
