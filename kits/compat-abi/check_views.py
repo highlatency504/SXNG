@@ -51,6 +51,38 @@ RENDER_TARGET, DEPTH_WRITE, COPY_SOURCE = 0x4, 0x10, 0x800
 TARGET_STRIDE = 128
 
 
+CONSOLE_SAMPLER_SHADER = b"""
+Texture2D<float4> source : register(t0);
+SamplerState mip_zero_linear : register(s0);
+SamplerState point_mips : register(s1);
+SamplerState single_tap : register(s2);
+RWTexture2D<uint> target : register(u0);
+
+uint read(SamplerState state, float u, float level)
+{
+    return (uint)round(source.SampleLevel(state, float2(u, 0.5), level).r * 255);
+}
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    target[uint2(0, 0)] = read(mip_zero_linear, 0.25, 1);
+    target[uint2(1, 0)] = read(point_mips, 0.25, 1);
+    target[uint2(2, 0)] = read(mip_zero_linear, 0.5, 0);
+    target[uint2(3, 0)] = read(single_tap, 0.5, 1);
+}
+"""
+
+
+def console_sampler(magnify, minify, mip, address=3, minimum=0.0, maximum=100.0, anisotropy=0, compare=0):
+    words = (U32 * 27)()
+    words[1], words[2], words[3] = magnify, minify, mip
+    words[6] = words[7] = words[8] = address
+    words[9], words[10] = (struct.unpack("<I", struct.pack("<f", value))[0] for value in (minimum, maximum))
+    words[13], words[16] = anisotropy, compare
+    return words
+
+
 class ClearValue(c.Structure):
     _fields_ = [("format", U32), ("values", c.c_float * 4)]
 
@@ -768,6 +800,72 @@ class DescriptorCompute(unittest.TestCase):
         self.assertEqual([list(row) for row in depths], expected)
         shorts = [struct.unpack("<8H", row) for row in rows(4096, 8, 4, b"\0" * 2)]
         self.assertEqual(shorts, [(0,) * 8] + [(65535,) * 8] * 3)
+
+    def test_console_samplers_match_their_plain_equivalents(self):
+        device = self.device
+        root = self.root_signature((((0, 1, 0), (1, 1, 0)), ((3, 3, 0),)))
+        shader = compile_shader(CONSOLE_SAMPLER_SHADER)
+        desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
+        upload, readback = self.buffer(1024, 2, 0xAC3), self.buffer(256, 3, 0x400)
+        self.write_upload(upload, 0, b"".join(bytes((red, 0, 0, 255)) for red in (10, 30, 50, 70)))
+        self.write_upload(upload, 256, b"".join(bytes((red, 0, 0, 255)) for red in (10, 30, 50, 70)))
+        self.write_upload(upload, 512, b"".join(bytes((red, 0, 0, 255)) for red in (200, 220)))
+        source = self.texture(4, 2, 2, R8G8B8A8_UNORM, 0x400)
+        target = self.texture(4, 1, 1, R32_UINT, 8, flags=4)
+        views, samplers, staging = self.heap(2, True), self.heap(3, True, 1), self.heap(6, False, 1)
+        view_start = method(views, 10, ADDRESS)(views)
+        sampler_start = method(samplers, 10, ADDRESS)(samplers)
+        staging_start = method(staging, 9, ADDRESS)(staging)
+        method(device, 18, None, PTR, PTR, ADDRESS)(device, source, None, view_start)
+        method(device, 19, None, PTR, PTR, PTR, ADDRESS)(
+            device, target, None, c.byref((U32 * 10)(R32_UINT, TEXTURE2D_VIEW)), view_start + STRIDE)
+        create_sampler = method(device, 22, None, PTR, ADDRESS)
+        create_console = method(device, 61, None, PTR, ADDRESS)
+        create_console(device, c.byref(console_sampler(1, 1, 0, maximum=12.0)), staging_start)
+        create_sampler(device, c.byref(SamplerDesc(0, 3, 3, 3, 0, 1, 0, (c.c_float * 4)(), 0, 100)),
+                       staging_start + SAMPLER_STRIDE)
+        create_console(device, c.byref(console_sampler(2, 2, 1, anisotropy=1)), staging_start + 2 * SAMPLER_STRIDE)
+        create_console(device, c.byref(console_sampler(1, 1, 2)), staging_start + 3 * SAMPLER_STRIDE)
+        create_sampler(device, c.byref(SamplerDesc(0x15, 3, 3, 3, 0, 1, 1, (c.c_float * 4)(), 0, 100)),
+                       staging_start + 4 * SAMPLER_STRIDE)
+        self.assertEqual(c.string_at(staging_start + 3 * SAMPLER_STRIDE, SAMPLER_STRIDE),
+                         c.string_at(staging_start + 4 * SAMPLER_STRIDE, SAMPLER_STRIDE))
+        self.assertNotEqual(c.string_at(staging_start, SAMPLER_STRIDE),
+                            c.string_at(staging_start + 3 * SAMPLER_STRIDE, SAMPLER_STRIDE))
+        not_a_number = console_sampler(1, 1, 2)
+        not_a_number[9] = 0x7FC00000
+        for words, handle in (
+            (console_sampler(4, 1, 2), staging_start),
+            (console_sampler(1, 1, 3), staging_start),
+            (console_sampler(1, 1, 2, address=0), staging_start),
+            (console_sampler(1, 1, 2, compare=9), staging_start),
+            (not_a_number, staging_start),
+            (console_sampler(1, 1, 2), view_start),
+            (console_sampler(1, 1, 2), staging_start + 1),
+        ):
+            with self.subTest(words=list(words[:4]), handle=handle - staging_start):
+                self.assert_diagnostic(create_console, device, c.byref(words), handle)
+        self.assert_diagnostic(create_console, device, None, staging_start)
+        method(device, 24, None, U32, ADDRESS, ADDRESS, U32)(device, 3, sampler_start, staging_start, 1)
+
+        self.recorder()
+        commands = self.commands
+        self.copy_texture(subresource(source, 0), placed(upload, 0, 4, 2))
+        self.copy_texture(subresource(source, 1), placed(upload, 512, 2, 1))
+        self.transition(source, 0x400, 0x40)
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 2, (PTR * 2)(views, samplers))
+        set_table = method(commands, 35, None, U32, ADDRESS)
+        set_table(commands, 0, view_start)
+        set_table(commands, 1, sampler_start)
+        method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
+        self.transition(target, 8, 0x800)
+        self.copy_texture(placed(readback, 0, 4, 1, R32_UINT), subresource(target, 0))
+        self.submit(1)
+        self.finish(1)
+        self.assertEqual(struct.unpack("<4I", self.read(readback, 16)), (20, 200, 40, 220))
 
 
 if __name__ == "__main__":
