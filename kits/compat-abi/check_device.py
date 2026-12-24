@@ -487,6 +487,21 @@ class XboxDeviceCheck(unittest.TestCase):
                 self.assertEqual(parent.value, device.value)
                 self.assertEqual(method(parent, 2, U32)(parent), len(allocators))
 
+    def test_command_allocator_accepts_callback_registration_and_resets(self):
+        device = self.own(make_device(self.create))
+        allocator = self.command_allocator(device)
+        calls = []
+        callback = c.WINFUNCTYPE(None)(lambda: calls.append(True))
+        context = U32(123)
+        register = method(allocator, 9, HR, PTR, PTR)
+        self.assertEqual(register(allocator, c.cast(callback, PTR), c.byref(context)), OK)
+        commands = self.command_list_x(device, allocator)
+        self.assertEqual(method(commands, 9, HR)(commands), OK)
+        self.assertEqual(method(allocator, 8, HR)(allocator), OK)
+        self.assertEqual(register(allocator, None, None), OK)
+        self.assertEqual(calls, [])
+        self.assertEqual(context.value, 123)
+
     def test_command_allocator_rejects_bad_requests_and_clears_the_output(self):
         device = self.own(make_device(self.create))
         create = method(device, 9, HR, U32, PTR, OUT)
