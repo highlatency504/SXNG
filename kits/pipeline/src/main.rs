@@ -20,8 +20,10 @@ use windows::{
 
 use api::{
     Api, BIND_CONSTANTS, BIND_TABLE, BIND_VIEW, Binding, Blob, CACHE_DAMAGED, CACHE_DISABLED,
-    CACHE_HIT, CACHE_REJECTED, CACHE_STORED, Diagnostic, Factory, GraphicsRequest, NONE,
-    PHASE_BINDING, PHASE_CREATE, PHASE_ROOT, PHASE_SHADER, PHASE_STATE, PHASE_STREAM, S_OK,
+    CACHE_HIT, CACHE_REJECTED, CACHE_STORED, Diagnostic, Factory, GraphicsRequest, INPUT_LAYOUT,
+    InterfaceDesc, NONE, PHASE_BINDING, PHASE_CONFIG, PHASE_CREATE, PHASE_ROOT, PHASE_SHADER,
+    PHASE_STATE, PHASE_STREAM, RESOURCE_HEAP, RootView, S_OK, SAMPLER_HEAP, StageInterface,
+    VIEW_CBV, VIEW_SRV_TABLE,
 };
 use gpu::{Gpu, TARGET};
 use stream::Stream;
@@ -29,6 +31,7 @@ use stream::Stream;
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
 const E_BOUNDS: i32 = 0x8000_000B_u32 as i32;
+const INSUFFICIENT_BUFFER: i32 = 0x8007_007A_u32 as i32;
 const HEAP: u32 = 16;
 const ELEMENTS: u32 = 4096;
 const CONSTANTS: [u32; 2] = [3, 7];
@@ -338,12 +341,15 @@ fn draw_case(api: &Api, gpu: &mut Gpu, programs: &Programs) -> Result<()> {
         let pixels = gpu.draw(
             &pipeline.state()?,
             &pipeline.root()?,
-            TINT,
             &texture,
             &vertices,
             16,
             CLEAR,
             7,
+            |list, table| unsafe {
+                list.SetGraphicsRoot32BitConstants(0, 4, TINT.as_ptr().cast(), 0);
+                list.SetGraphicsRootDescriptorTable(1, table);
+            },
         )?;
         verify_draw(&pixels, blue).with_context(|| name.to_string())?;
     }
@@ -974,6 +980,251 @@ fn cost_case(api: &Api, gpu: &Gpu, programs: &Programs, directory: &Path) -> Res
     Ok(())
 }
 
+fn interface_desc(stages: &[StageInterface], views: &[RootView], flags: u32) -> InterfaceDesc {
+    InterfaceDesc {
+        version: 1,
+        flags,
+        stage_count: stages.len() as u32,
+        view_count: views.len() as u32,
+        stages: stages.as_ptr(),
+        views: if views.is_empty() {
+            std::ptr::null()
+        } else {
+            views.as_ptr()
+        },
+    }
+}
+
+fn interface_case(api: &Api, gpu: &mut Gpu) -> Result<()> {
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: D3D12_FLOAT32_MAX,
+        ShaderRegister: 9,
+        RegisterSpace: 9,
+        ..Default::default()
+    };
+    let stage =
+        |stage: u32, user_data: u32, samplers: &[D3D12_STATIC_SAMPLER_DESC]| StageInterface {
+            stage,
+            user_data,
+            sampler_count: samplers.len() as u32,
+            reserved: 0,
+            samplers: if samplers.is_empty() {
+                std::ptr::null()
+            } else {
+                samplers.as_ptr()
+            },
+        };
+    let samplers = [sampler];
+    let stages = [stage(1, 4, &[]), stage(2, 4, &samplers)];
+    let views = [
+        RootView {
+            kind: VIEW_SRV_TABLE,
+            register: 0,
+        },
+        RootView {
+            kind: VIEW_CBV,
+            register: 0,
+        },
+        RootView {
+            kind: VIEW_SRV_TABLE,
+            register: 0,
+        },
+    ];
+    let desc = interface_desc(&stages, &views, INPUT_LAYOUT);
+    let (code, _, size, diagnostic) = api.build_root(&desc, 4);
+    ensure!(
+        code == INSUFFICIENT_BUFFER && size > 4 && diagnostic.phase == 0,
+        "short buffer {code:#010x} {size}"
+    );
+    let (code, root, built, diagnostic) = api.build_root(&desc, size);
+    ensure!(
+        code == S_OK && built == size && root.len() == size,
+        "build {code:#010x} {diagnostic:?}"
+    );
+    let layout = gpu::describe_root(&root)?;
+    let constants = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS.0;
+    let expected = vec![
+        (constants, 0, 1000, 4, D3D12_SHADER_VISIBILITY_VERTEX.0),
+        (constants, 0, 1000, 4, D3D12_SHADER_VISIBILITY_PIXEL.0),
+        (
+            D3D12_ROOT_PARAMETER_TYPE_CBV.0,
+            0,
+            1001,
+            1,
+            D3D12_SHADER_VISIBILITY_ALL.0,
+        ),
+        (
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE.0,
+            0,
+            1001,
+            1,
+            D3D12_SHADER_VISIBILITY_ALL.0,
+        ),
+    ];
+    ensure!(
+        layout.parameters == expected,
+        "parameters {:?}",
+        layout.parameters
+    );
+    ensure!(
+        layout.samplers == vec![(0, 1002, D3D12_SHADER_VISIBILITY_PIXEL.0)],
+        "samplers {:?}",
+        layout.samplers
+    );
+    ensure!(
+        layout.flags == D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0 as u32,
+        "flags {:#x}",
+        layout.flags
+    );
+
+    let vertex = gpu::compile(include_str!("interface_vs.hlsl"), "main", "vs_5_1")?;
+    let pixel = gpu::compile(include_str!("interface_ps.hlsl"), "main", "ps_5_1")?;
+    let factory = api.factory(&gpu.device, None)?;
+    let elements = elements();
+    let state = stream::draw_state(&gpu::input_layout(&elements), stream::default_blend());
+    let outcome = factory.graphics(&GraphicsRequest::new(&root, &vertex, &pixel, &state.words));
+    let pipeline = match outcome.pipeline {
+        Some(pipeline) if outcome.code == S_OK => pipeline,
+        _ => bail!(
+            "interface pipeline {:#010x} {:?}",
+            outcome.code,
+            outcome.diagnostic
+        ),
+    };
+    let bias = gpu.upload(&CLEAR)?;
+    let address = unsafe { bias.GetGPUVirtualAddress() };
+    let bindings = [
+        Binding::new(0, BIND_CONSTANTS, 4, 0),
+        Binding::new(1, BIND_CONSTANTS, 4, 0),
+        Binding::new(2, BIND_VIEW, 0, address),
+        Binding::new(3, BIND_TABLE, 7, 0),
+    ];
+    let (code, diagnostic) = pipeline.check(&bindings, HEAP, 0);
+    ensure!(
+        code == S_OK,
+        "interface bindings {code:#010x} {diagnostic:?}"
+    );
+    let texture = gpu.texture(4, 4, &texels())?;
+    let quad: [[f32; 4]; 6] = [
+        [-1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0],
+        [1.0, -1.0, 1.0, 1.0],
+        [-1.0, 1.0, 0.0, 0.0],
+        [1.0, -1.0, 1.0, 1.0],
+        [-1.0, -1.0, 0.0, 1.0],
+    ];
+    let vertices = gpu.upload(&quad)?;
+    let transform = [1.0f32, 1.0, 0.0, 0.0];
+    let pixels = gpu.draw(
+        &pipeline.state()?,
+        &pipeline.root()?,
+        &texture,
+        &vertices,
+        16,
+        [0.0; 4],
+        7,
+        |list, table| unsafe {
+            list.SetGraphicsRoot32BitConstants(0, 4, transform.as_ptr().cast(), 0);
+            list.SetGraphicsRoot32BitConstants(1, 4, TINT.as_ptr().cast(), 0);
+            list.SetGraphicsRootConstantBufferView(2, address);
+            list.SetGraphicsRootDescriptorTable(3, table);
+        },
+    )?;
+    verify_draw(&pixels, 64).context("interface draw")?;
+
+    let compute_stage = [stage(6, 2, &[])];
+    let heaps = interface_desc(&compute_stage, &[], RESOURCE_HEAP | SAMPLER_HEAP);
+    let (code, compute_root, _, diagnostic) = api.build_root(&heaps, 4096);
+    ensure!(
+        code == S_OK,
+        "heap-indexed root {code:#010x} {diagnostic:?}"
+    );
+    let compute_layout = gpu::describe_root(&compute_root)?;
+    ensure!(
+        compute_layout.flags
+            == (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0
+                | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0) as u32
+            && compute_layout.parameters
+                == vec![(constants, 0, 1000, 2, D3D12_SHADER_VISIBILITY_ALL.0)],
+        "heap-indexed layout {:#x} {:?}",
+        compute_layout.flags,
+        compute_layout.parameters
+    );
+
+    let duplicate = [stage(1, 4, &[]), stage(1, 4, &[])];
+    let mixed = [stage(1, 4, &[]), stage(6, 4, &[])];
+    let unknown = [stage(7, 4, &[])];
+    let oversized = [stage(1, 65, &[])];
+    let single = [stage(1, 4, &[])];
+    let bad_view = [RootView {
+        kind: 9,
+        register: 0,
+    }];
+    let budget = [stage(1, 64, &[]), stage(2, 1, &[])];
+    let failures: Vec<(&str, InterfaceDesc, i32, u32, u32)> = vec![
+        (
+            "duplicate stage",
+            interface_desc(&duplicate, &[], 0),
+            E_INVALIDARG,
+            PHASE_CONFIG,
+            1,
+        ),
+        (
+            "mixed compute",
+            interface_desc(&mixed, &[], 0),
+            E_INVALIDARG,
+            PHASE_CONFIG,
+            1,
+        ),
+        (
+            "unknown stage",
+            interface_desc(&unknown, &[], 0),
+            E_INVALIDARG,
+            PHASE_CONFIG,
+            0,
+        ),
+        (
+            "user data",
+            interface_desc(&oversized, &[], 0),
+            E_INVALIDARG,
+            PHASE_CONFIG,
+            0,
+        ),
+        (
+            "view kind",
+            interface_desc(&single, &bad_view, 0),
+            E_INVALIDARG,
+            PHASE_CONFIG,
+            1,
+        ),
+        (
+            "budget",
+            interface_desc(&budget, &[], 0),
+            E_INVALIDARG,
+            PHASE_ROOT,
+            1,
+        ),
+    ];
+    for (name, desc, hresult, phase, parameter) in &failures {
+        let (code, _, _, diagnostic) = api.build_root(desc, 4096);
+        expect(code, diagnostic, *hresult, *phase, name)?;
+        ensure!(
+            diagnostic.parameter == *parameter,
+            "{name}: parameter {}",
+            diagnostic.parameter
+        );
+    }
+    println!(
+        "K07 interface=pass layout=vs4,ps4,cbv,srv-table samplers=ps:s0 heaps=indexed draw=pass errors={} size={size}B",
+        failures.len() + 1
+    );
+    Ok(())
+}
+
 fn run(directory: PathBuf, warp: bool) -> Result<()> {
     let api = Api::load(&directory)?;
     let mut gpu = Gpu::open(warp)?;
@@ -987,6 +1238,7 @@ fn run(directory: PathBuf, warp: bool) -> Result<()> {
     cache_case(&api, &gpu, &programs, &cache)?;
     errors_case(&api, &gpu, &programs)?;
     bindings_case(&api, &gpu, &programs)?;
+    interface_case(&api, &mut gpu)?;
     cost_case(&api, &gpu, &programs, &timing)
 }
 

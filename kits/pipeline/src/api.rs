@@ -12,6 +12,7 @@ use windows::{
 
 pub const S_OK: i32 = 0;
 
+pub const PHASE_CONFIG: u32 = 1;
 pub const PHASE_STREAM: u32 = 2;
 pub const PHASE_STATE: u32 = 3;
 pub const PHASE_ROOT: u32 = 4;
@@ -196,6 +197,50 @@ type CreateCompute = unsafe extern "system" fn(
 ) -> i32;
 type Lend = unsafe extern "system" fn(Raw, *mut Raw) -> i32;
 type Check = unsafe extern "system" fn(Raw, *const Binding, u32, u32, u32, *mut Diagnostic) -> i32;
+type BuildRoot = unsafe extern "system" fn(
+    *const InterfaceDesc,
+    *mut u8,
+    usize,
+    *mut usize,
+    *mut Diagnostic,
+) -> i32;
+
+pub const RESOURCE_HEAP: u32 = 1;
+pub const SAMPLER_HEAP: u32 = 2;
+pub const INPUT_LAYOUT: u32 = 4;
+pub const VIEW_CBV: u32 = 1;
+pub const VIEW_SRV_TABLE: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StageInterface {
+    pub stage: u32,
+    pub user_data: u32,
+    pub sampler_count: u32,
+    pub reserved: u32,
+    pub samplers: *const windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RootView {
+    pub kind: u32,
+    pub register: u32,
+}
+
+#[repr(C)]
+pub struct InterfaceDesc {
+    pub version: u32,
+    pub flags: u32,
+    pub stage_count: u32,
+    pub view_count: u32,
+    pub stages: *const StageInterface,
+    pub views: *const RootView,
+}
+
+const _: () = assert!(size_of::<StageInterface>() == 24);
+const _: () = assert!(size_of::<RootView>() == 8);
+const _: () = assert!(size_of::<InterfaceDesc>() == 32);
 
 pub struct Api {
     module: HMODULE,
@@ -209,6 +254,7 @@ pub struct Api {
     root: Lend,
     check: Check,
     destroy: Destroy,
+    build_root: BuildRoot,
 }
 
 unsafe fn symbol<T>(module: HMODULE, name: &str) -> Result<T> {
@@ -243,6 +289,7 @@ impl Api {
                     root: symbol(module, "SxngPipelineRootSignature")?,
                     check: symbol(module, "SxngPipelineCheckBindings")?,
                     destroy: symbol(module, "SxngPipelineDestroy")?,
+                    build_root: symbol(module, "SxngPipelineBuildRootSignature")?,
                 })
             })()
         };
@@ -250,6 +297,25 @@ impl Api {
             let _ = unsafe { FreeLibrary(module) };
         }
         loaded
+    }
+
+    pub fn build_root(
+        &self,
+        desc: &InterfaceDesc,
+        capacity: usize,
+    ) -> (i32, Vec<u8>, usize, Diagnostic) {
+        let mut buffer = vec![0u8; capacity];
+        let mut size = 0;
+        let mut diagnostic = Diagnostic::default();
+        let pointer = if capacity == 0 {
+            ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr()
+        };
+        let code =
+            unsafe { (self.build_root)(desc, pointer, capacity, &mut size, &mut diagnostic) };
+        buffer.truncate(size.min(capacity));
+        (code, buffer, size, diagnostic)
     }
 
     pub fn factory(&self, device: &ID3D12Device, cache: Option<&Path>) -> Result<Factory<'_>> {

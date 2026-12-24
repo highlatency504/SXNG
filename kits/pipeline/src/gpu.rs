@@ -515,12 +515,12 @@ impl Gpu {
         &mut self,
         pipeline: &ID3D12PipelineState,
         root: &ID3D12RootSignature,
-        tint: [f32; 4],
         texture: &ID3D12Resource,
         vertices: &ID3D12Resource,
         stride: u32,
         clear: [f32; 4],
         table: u32,
+        bind: impl Fn(&ID3D12GraphicsCommandList, D3D12_GPU_DESCRIPTOR_HANDLE),
     ) -> Result<Vec<u8>> {
         let target_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -576,8 +576,7 @@ impl Gpu {
             list.SetDescriptorHeaps(&[Some(views.heap.clone())]);
             list.SetGraphicsRootSignature(root);
             list.SetPipelineState(pipeline);
-            list.SetGraphicsRoot32BitConstants(0, 4, tint.as_ptr().cast(), 0);
-            list.SetGraphicsRootDescriptorTable(1, views.gpu(table));
+            bind(list, views.gpu(table));
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -652,4 +651,82 @@ pub fn input_layout(elements: &[D3D12_INPUT_ELEMENT_DESC]) -> D3D12_INPUT_LAYOUT
         pInputElementDescs: elements.as_ptr(),
         NumElements: elements.len() as u32,
     }
+}
+
+pub struct RootLayout {
+    pub flags: u32,
+    pub parameters: Vec<(i32, u32, u32, u32, i32)>,
+    pub samplers: Vec<(u32, u32, i32)>,
+}
+
+pub fn describe_root(blob: &[u8]) -> Result<RootLayout> {
+    let mut raw = ptr::null_mut();
+    unsafe {
+        D3D12CreateVersionedRootSignatureDeserializer(
+            blob.as_ptr().cast(),
+            blob.len(),
+            &ID3D12VersionedRootSignatureDeserializer::IID,
+            &mut raw,
+        )
+    }?;
+    let deserializer = unsafe { ID3D12VersionedRootSignatureDeserializer::from_raw(raw) };
+    let desc =
+        unsafe { deserializer.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) }?;
+    let desc = unsafe { (*desc).Anonymous.Desc_1_1 };
+    let parameters =
+        unsafe { std::slice::from_raw_parts(desc.pParameters, desc.NumParameters as usize) };
+    let parameters = parameters
+        .iter()
+        .map(|parameter| unsafe {
+            let (register, space, count) = match parameter.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let constants = parameter.Anonymous.Constants;
+                    (
+                        constants.ShaderRegister,
+                        constants.RegisterSpace,
+                        constants.Num32BitValues,
+                    )
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let table = parameter.Anonymous.DescriptorTable;
+                    let range = *table.pDescriptorRanges;
+                    (
+                        range.BaseShaderRegister,
+                        range.RegisterSpace,
+                        range.NumDescriptors,
+                    )
+                }
+                _ => {
+                    let view = parameter.Anonymous.Descriptor;
+                    (view.ShaderRegister, view.RegisterSpace, 1)
+                }
+            };
+            (
+                parameter.ParameterType.0,
+                register,
+                space,
+                count,
+                parameter.ShaderVisibility.0,
+            )
+        })
+        .collect();
+    let samplers = if desc.NumStaticSamplers == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize) }
+            .iter()
+            .map(|sampler| {
+                (
+                    sampler.ShaderRegister,
+                    sampler.RegisterSpace,
+                    sampler.ShaderVisibility.0,
+                )
+            })
+            .collect()
+    };
+    Ok(RootLayout {
+        flags: desc.Flags.0 as u32,
+        parameters,
+        samplers,
+    })
 }
