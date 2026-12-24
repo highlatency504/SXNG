@@ -12,6 +12,8 @@ use windows::Win32::Graphics::{
 };
 
 use super::{COMMAND_LIST, List, resource, unsupported_slot};
+
+pub(super) const EXECUTE_SLOT: usize = 61;
 use crate::{
     device::Device,
     resource::Backing,
@@ -205,7 +207,7 @@ pub(super) unsafe extern "system" fn execute(
     }
     .is_none()
     {
-        unsupported_slot::<COMMAND_LIST, 59>();
+        unsupported_slot::<COMMAND_LIST, EXECUTE_SLOT>();
     }
 }
 
