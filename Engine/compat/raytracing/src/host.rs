@@ -306,6 +306,12 @@ pub struct Inactive {
     _scratch: ID3D12Resource,
 }
 
+impl Inactive {
+    pub fn resource(&self) -> &ID3D12Resource {
+        &self._structure
+    }
+}
+
 pub fn inactive_structure(
     device: &ID3D12Device5,
     list: &ID3D12GraphicsCommandList4,

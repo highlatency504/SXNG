@@ -64,6 +64,7 @@ pub(super) struct Device {
     pub(super) views: views::ViewBook,
     pub(super) samplers: samplers::SamplerBook,
     pub(super) commands: submission::Commands,
+    pub(super) bvh: OnceLock<super::bvh::Raytracing>,
 }
 
 impl Device {
@@ -85,6 +86,15 @@ impl Device {
 pub(super) struct DeviceRef(*mut Device);
 
 impl DeviceRef {
+    pub(super) unsafe fn acquire(device: *mut Device) -> Option<Self> {
+        let vtable = device.cast::<*const Vtable<160>>();
+        if vtable.is_null() || !vtable.is_aligned() || unsafe { vtable.read() } != &raw const VTABLE
+        {
+            return None;
+        }
+        Some(unsafe { Self::retain(device) })
+    }
+
     pub(super) unsafe fn retain(device: *mut Device) -> Self {
         unsafe { retain(device) };
         Self(device)
@@ -262,6 +272,7 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
         views: views::ViewBook::default(),
         samplers: samplers::SamplerBook::default(),
         commands,
+        bvh: OnceLock::new(),
     });
     unsafe { out.write(Box::into_raw(device).cast()) };
     S_OK

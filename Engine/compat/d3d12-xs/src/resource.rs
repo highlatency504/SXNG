@@ -60,9 +60,17 @@ struct Resource {
 
 impl Drop for Resource {
     fn drop(&mut self) {
-        unsafe { &*self.parent.as_ptr() }
-            .views
-            .remove(self.generation);
+        let device = unsafe { &*self.parent.as_ptr() };
+        if self.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            && let Backing::Committed(buffer) = &self.backing
+        {
+            super::bvh::release_buffer(
+                device,
+                unsafe { buffer.GetGPUVirtualAddress() },
+                self.desc.Width,
+            );
+        }
+        device.views.remove(self.generation);
     }
 }
 

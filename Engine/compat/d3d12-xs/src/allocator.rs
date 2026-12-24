@@ -41,6 +41,7 @@ struct Allocator {
 struct Resources {
     uploads: Vec<ID3D12Resource>,
     shader_work: Vec<Arc<ShaderWork>>,
+    bvh_inactive: Vec<sxng_raytracing::host::Inactive>,
 }
 
 pub(super) struct AllocatorRef(*mut Allocator);
@@ -102,6 +103,19 @@ impl AllocatorRef {
             .try_reserve(1)
             .map_err(|_| E_OUTOFMEMORY)?;
         resources.uploads.push(upload.clone());
+        Ok(())
+    }
+
+    pub(super) fn hold_inactive(
+        &self,
+        inactive: sxng_raytracing::host::Inactive,
+    ) -> Result<(), i32> {
+        let mut resources = unsafe { &(*self.0).resources }.lock().map_err(|_| E_FAIL)?;
+        resources
+            .bvh_inactive
+            .try_reserve(1)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        resources.bvh_inactive.push(inactive);
         Ok(())
     }
 
@@ -274,5 +288,6 @@ unsafe extern "system" fn reset(this: *const Allocator) -> i32 {
     }
     resources.uploads.clear();
     resources.shader_work.clear();
+    resources.bvh_inactive.clear();
     S_OK
 }

@@ -2,6 +2,7 @@
 
 mod allocation;
 mod allocator;
+mod bvh;
 mod command_list;
 mod compute;
 mod descriptor;

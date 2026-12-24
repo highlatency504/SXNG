@@ -317,6 +317,20 @@ impl<B> Registry<B> {
         Ok(())
     }
 
+    pub fn release_range(&mut self, start: u64, length: u64) {
+        let Some(end) = start.checked_add(length) else {
+            return;
+        };
+        while let Some((&guest, block)) = self.blocks.range(start..end).next() {
+            if block.end() > end {
+                break;
+            }
+            if self.release(guest).is_err() {
+                break;
+            }
+        }
+    }
+
     pub fn structures(&self) -> usize {
         self.structures.len()
     }
