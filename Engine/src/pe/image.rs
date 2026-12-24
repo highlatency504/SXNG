@@ -157,7 +157,7 @@ impl Image {
                 "data directory count exceeds the optional header",
             ));
         }
-        for index in 0..directory_count.min((super::TLS_DIRECTORY + 1) as u64) {
+        for index in 0..directory_count.min((super::DELAY_IMPORT_DIRECTORY + 1) as u64) {
             let offset =
                 optional_offset + OPTIONAL_HEADER_SIZE as u64 + index * DIRECTORY_SIZE as u64;
             let bytes = self.read_at::<DIRECTORY_SIZE>(offset, "headers")?;
