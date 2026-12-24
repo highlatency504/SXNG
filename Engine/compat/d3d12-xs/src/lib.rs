@@ -8,6 +8,7 @@ mod compute;
 mod descriptor;
 mod device;
 mod display_budget;
+mod display_memory;
 mod fence;
 mod frame;
 mod graphics;
