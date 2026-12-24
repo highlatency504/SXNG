@@ -3,7 +3,6 @@ import ctypes as c
 from pathlib import Path
 import struct
 import unittest
-from unittest.mock import patch
 
 import check_views as views
 import check_xmem as memory
@@ -166,8 +165,7 @@ class GpuReadback(views.DescriptorCompute):
 
     def exercise(self, separate_queues, guest_publication=False):
         root = self.root_signature()
-        with patch.object(views, "SHADER", SHADER):
-            shader = views.compile_shader()
+        shader = views.compile_shader(SHADER)
         pipeline_desc = views.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
         pipeline = self.create_object(11, views.PIPELINE, (PTR,), c.byref(pipeline_desc))
         constants = self.buffer(256, 2, 0xAC3)
