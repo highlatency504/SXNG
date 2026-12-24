@@ -16,6 +16,7 @@ mod query_heap;
 mod queue;
 mod resource;
 mod samplers;
+mod signature;
 mod submission;
 mod texture;
 mod upload;
