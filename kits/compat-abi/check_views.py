@@ -211,7 +211,7 @@ class Transition(c.Structure):
     ]
 
 
-def compile_shader(source=SHADER):
+def compile_shader(source=SHADER, profile=b"cs_5_1"):
     compiler = c.WinDLL("d3dcompiler_47.dll", winmode=0x800)
     compile_hlsl = bind(
         compiler, "D3DCompile", HR, c.c_char_p, ADDRESS, c.c_char_p, PTR, PTR,
@@ -220,7 +220,7 @@ def compile_shader(source=SHADER):
     result, errors = PTR(), PTR()
     status = compile_hlsl(
         source, len(source), b"sxng-descriptor-check.hlsl", None, None,
-        b"main", b"cs_5_1", 1 << 11, 0, c.byref(result), c.byref(errors),
+        b"main", profile, 1 << 11, 0, c.byref(result), c.byref(errors),
     )
     details = blob_bytes(errors).decode(errors="replace") if errors.value else ""
     if status != 0:
@@ -811,6 +811,7 @@ class DescriptorCompute(unittest.TestCase):
         readback = self.buffer(1024, 3, 0x400)
         self.copy_texture(placed(readback, 0, 8, 4), subresource(texture, 0))
         self.submit(1)
+        self.finish(1)
         actual = self.read(readback, 1024)
         for row in range(4):
             self.assertEqual(actual[row * 256:row * 256 + 32], bytes((64, 128, 255, 255)) * 8)
