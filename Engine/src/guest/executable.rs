@@ -30,16 +30,15 @@ use super::{
     wire::{self, Outcome},
 };
 
-const SESSION_LIMIT: Duration = Duration::from_secs(8);
-
 pub(super) fn run(
     image: &Path,
     files: Files,
+    time_limit: Duration,
     trace: impl Fn(&'static str),
 ) -> Result<(u32, u32, Outcome), RunError> {
     trace("process");
     let mut child = GuestProcess::start(image).map_err(RunError::Load)?;
-    let deadline = Instant::now() + SESSION_LIMIT;
+    let deadline = Instant::now() + time_limit;
     let process_id = child.process.id();
     let input = child
         .process
