@@ -314,7 +314,7 @@ impl Lowerer<'_> {
                     self.set_scalar(target, &[Content { form, value }])?;
                     return Ok(true);
                 }
-                (op::S_ADDC_U32, Form::PointerHigh(_)) => {
+                (op::S_ADDC_U32, Form::PointerHigh { .. }) => {
                     self.set_condition(none);
                     self.set_scalar(target, &[Content { form, value: None }])?;
                     return Ok(true);
@@ -406,6 +406,16 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn scalar(&mut self, instruction: &Instruction) -> Built<()> {
+        if let Some(form) = self.forms.strided(instruction) {
+            if instruction.traits.has(Traits::SCC_OUT) {
+                let none = self.e.bit(false);
+                self.set_condition(none);
+            }
+            return self.set_scalar(
+                instruction.destinations[0].value,
+                &[Content { form, value: None }],
+            );
+        }
         if let Some(bitwise) = bitwise(instruction.opcode) {
             return self.logical(instruction, bitwise);
         }
@@ -445,7 +455,7 @@ impl Lowerer<'_> {
                     value: Some(self.e.word(next)),
                 };
                 let high = Content {
-                    form: Form::PointerHigh(region),
+                    form: Form::PointerHigh { region, stride: 0 },
                     value: None,
                 };
                 self.set_scalar(instruction.destinations[0].value, &[low, high])

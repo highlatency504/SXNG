@@ -1,0 +1,14 @@
+[package]
+name = "sxng-guest-shader"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "guest_shader"
+
+[dependencies]
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+sxng-shader-compiler = { path = "../shader-compiler" }
+sxng-shader-ir = { path = "../shader-ir" }
+sxng-shader-translator = { path = "../shader-translator" }
