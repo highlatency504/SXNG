@@ -24,6 +24,10 @@ The initial command subset covers global synchronization and supported cache ope
 
 `ResourceBarrier` receives a 32-byte discriminated record. Transition and UAV descriptors read only the fields of the selected union member. Resource-specific UAV barriers require an unordered-access-capable native resource, while a null resource denotes a global UAV barrier. Both forms are restricted to direct and compute lists. Unsupported flags and aliasing or split barrier requests are diagnosed before recording.
 
+## Indirect command signatures
+
+Device slot 41 accepts a 24-byte, eight-byte-aligned description with the record stride, count, argument pointer and node mask. A single Draw, DrawIndexed, Dispatch or DispatchMesh argument creates a native command signature when the host supports the action. The guest single-pass dispatch form uses the native dispatch layout when its option word is zero. The guest supplies a readable 16-byte argument record. The adapter reads the action and its option word when applicable, then initializes unused native union fields independently. It validates the minimum stride, four-byte granularity, single-node mask and interface before host creation. The pageable wrapper retains its guest device and native signature. Multi-argument layouts, root mutations and indirect list submission have separate compatibility contracts.
+
 ## Occlusion and timing queries
 
 Device slot 39 takes a readable 12-byte, four-byte-aligned heap description and returns a pageable guest query heap for occlusion or timestamps. The description includes the heap type, element count and node mask. The output is cleared on failure. The heap retains its parent, and the guest keeps the pointer valid until its last release.
