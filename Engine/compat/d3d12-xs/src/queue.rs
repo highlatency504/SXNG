@@ -1,12 +1,13 @@
 use std::{ffi::c_void, ptr, slice};
 
+use sxng_command_state::QueueId;
 use windows::{
     Win32::Graphics::Direct3D12::{
         D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
         D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS,
         D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, ID3D12CommandQueue,
     },
-    core::{Interface, PCWSTR},
+    core::PCWSTR,
 };
 use windows_sys::{
     Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK},
@@ -18,6 +19,7 @@ use super::{
     device::{Device, DeviceRef},
     fence,
     object::{Header, QUEUE, Vtable, pageable_interface, unsupported_slot, unsupported_slots},
+    submission,
 };
 
 const COMMAND_QUEUE: GUID = GUID::from_u128(0x0ec870a6_5d7e_4c22_8cfc_5baae07616ed);
@@ -37,6 +39,15 @@ struct Queue {
     desc: D3D12_COMMAND_QUEUE_DESC,
     host: ID3D12CommandQueue,
     parent: DeviceRef,
+    id: QueueId,
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        unsafe { &*self.parent.as_ptr() }
+            .commands
+            .retired_queue(self.id);
+    }
 }
 
 const _: () = {
@@ -126,12 +137,26 @@ unsafe fn create_with<Desc>(
         Ok(host) => host,
         Err(error) => return error.code().0,
     };
+    let id = {
+        let mut commands = match unsafe { &*parent }.commands.lock() {
+            Ok(commands) => commands,
+            Err(error) => return error,
+        };
+        let Some(kind) = submission::kind(desc.Type) else {
+            return E_INVALIDARG;
+        };
+        match commands.register_queue(&host, kind) {
+            Ok(id) => id,
+            Err(error) => return error,
+        }
+    };
     let queue = Box::new(Queue {
         object: Header::new(&VTABLE),
         kind: desc.Type.0,
         desc,
         host,
         parent: unsafe { DeviceRef::retain(parent) },
+        id,
     });
     unsafe { out.write(Box::into_raw(queue).cast()) };
     S_OK
@@ -208,33 +233,45 @@ unsafe fn submit<const SLOT: usize>(this: *const Queue, count: u32, lists: *cons
     }
     let queue = unsafe { &*this };
     let guests = unsafe { slice::from_raw_parts(lists, count as usize) };
-    let mut inline = [ptr::null_mut(); 16];
-    let mut overflow = Vec::new();
-    let native = if let Some(inline) = inline.get_mut(..guests.len()) {
-        inline
-    } else {
-        if overflow.try_reserve_exact(guests.len()).is_err() {
-            unsupported_slot::<QUEUE, SLOT>();
-        }
-        overflow.resize(guests.len(), ptr::null_mut());
-        &mut overflow[..]
-    };
-    for (out, guest) in native.iter_mut().zip(guests) {
+    let mut native = Vec::new();
+    if native.try_reserve_exact(guests.len()).is_err() {
+        unsupported_slot::<QUEUE, SLOT>();
+    }
+    for guest in guests {
         let Some(list) = (unsafe {
             command_list::native_for_execution(*guest, queue.parent.as_ptr(), queue.desc.Type)
         }) else {
+            drop(native);
             unsupported_slot::<QUEUE, SLOT>();
         };
-        *out = list;
+        native.push(list);
     }
-    let host = &queue.host;
-    unsafe { (host.vtable().ExecuteCommandLists)(host.as_raw(), count, native.as_ptr()) };
+    let commands = &unsafe { &*queue.parent.as_ptr() }.commands;
+    if commands.start_worker().is_err() {
+        drop(native);
+        unsupported_slot::<QUEUE, SLOT>();
+    }
+    let result = match commands.lock() {
+        Ok(mut runtime) => runtime.execute(queue.id, &queue.host, native, commands.signal_event()),
+        Err(error) => {
+            drop(native);
+            Err(error)
+        }
+    };
+    commands.wake();
+    if result.is_err() {
+        unsupported_slot::<QUEUE, SLOT>();
+    }
 }
 
 unsafe extern "system" fn signal(this: *const Queue, fence: *const c_void, value: u64) -> i32 {
     let queue = unsafe { &*this };
     let Some(fence) = (unsafe { fence::native_for(fence, &queue.parent) }) else {
         return E_INVALIDARG;
+    };
+    let _commands = match unsafe { &*queue.parent.as_ptr() }.commands.lock() {
+        Ok(commands) => commands,
+        Err(error) => return error,
     };
     unsafe { queue.host.Signal(fence, value) }.map_or_else(|error| error.code().0, |()| S_OK)
 }
@@ -243,6 +280,10 @@ unsafe extern "system" fn wait(this: *const Queue, fence: *const c_void, value: 
     let queue = unsafe { &*this };
     let Some(fence) = (unsafe { fence::native_for(fence, &queue.parent) }) else {
         return E_INVALIDARG;
+    };
+    let _commands = match unsafe { &*queue.parent.as_ptr() }.commands.lock() {
+        Ok(commands) => commands,
+        Err(error) => return error,
     };
     unsafe { queue.host.Wait(fence, value) }.map_or_else(|error| error.code().0, |()| S_OK)
 }

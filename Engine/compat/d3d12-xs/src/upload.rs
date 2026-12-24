@@ -13,6 +13,7 @@ unsafe extern "system" {
     fn SxngReadGraphicsRange(address: usize, bytes: usize, out: *mut c_void) -> i32;
 }
 
+#[derive(Clone)]
 pub(super) struct AddressRead {
     pub resource: ID3D12Resource,
     address: usize,

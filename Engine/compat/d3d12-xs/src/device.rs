@@ -29,7 +29,7 @@ use windows_sys::{
 use super::{
     allocator, command_list, compute, descriptor, fence, frame,
     object::{DEVICE, Header, IUNKNOWN, Vtable, same_interface, unsupported_slots},
-    queue, resource, samplers, views,
+    queue, resource, samplers, submission, views,
 };
 
 const XBOX_DEVICE11: GUID = GUID::from_u128(0x5405c344_d457_444e_b4dd_2366e45aee39);
@@ -61,6 +61,7 @@ pub(super) struct Device {
     pub(super) descriptors: descriptor::DescriptorHeaps,
     pub(super) views: views::ViewBook,
     pub(super) samplers: samplers::SamplerBook,
+    pub(super) commands: submission::Commands,
 }
 
 impl Device {
@@ -235,6 +236,10 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
     }
     let mut out_of_line = [0; 16];
     out_of_line[0] = 1;
+    let commands = match submission::Commands::new(&host) {
+        Ok(commands) => commands,
+        Err(error) => return error,
+    };
     let device = Box::new(Device {
         guest: GuestHeader {
             object: Header::new(&VTABLE),
@@ -247,6 +252,7 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
         descriptors: descriptor::DescriptorHeaps::default(),
         views: views::ViewBook::default(),
         samplers: samplers::SamplerBook::default(),
+        commands,
     });
     unsafe { out.write(Box::into_raw(device).cast()) };
     S_OK
