@@ -1,3 +1,4 @@
+mod assembler;
 mod cases;
 mod gpu;
 mod guest;
@@ -7,8 +8,9 @@ mod validator;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use assembler::Assembler;
 use gpu::{Adapter, Device, Dispatch, Draw, Frame};
-use guest::Assembler;
+
 use validator::Validator;
 
 pub struct Lab {

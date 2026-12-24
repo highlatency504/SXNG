@@ -9,7 +9,8 @@ use shader_translator::{ErrorKind, translate};
 use super::super::Expected::Exact;
 use super::{Case, Failures, execute};
 use crate::Lab;
-use crate::guest::{bytes, compute};
+use crate::assembler::bytes;
+use crate::guest::compute;
 
 const PROGRAMS: u32 = 96;
 const ATTEMPTS: u32 = 60_000;
