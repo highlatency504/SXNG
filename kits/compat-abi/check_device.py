@@ -519,6 +519,45 @@ class XboxDeviceCheck(unittest.TestCase):
         self.assertEqual(wait_event(event, 5000), 0)
         self.assertEqual(method(done, 8, c.c_uint64)(done), 9)
 
+    def test_guest_fence_events_survive_queue_release_and_rewind(self):
+        device = self.own(make_device(self.create))
+        gate = self.fence(device, 0)
+        done = self.fence(device, 0)
+        final = self.fence(device, 0)
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        event = bind(kernel, "CreateEventW", PTR, PTR, c.c_int, c.c_int, c.c_wchar_p)(None, 0, 0, None)
+        self.assertTrue(event, c.get_last_error())
+        self.addCleanup(bind(kernel, "CloseHandle", c.c_int, PTR), event)
+        wait_event = bind(kernel, "WaitForSingleObject", U32, PTR, U32)
+        queue = PTR()
+        create = method(device, 8, HR, PTR, PTR, OUT)
+        self.assertEqual(create(device, c.byref(QueueDesc(0, 0, 0, 1)), guid(COMMAND_QUEUE), c.byref(queue)), OK)
+        queue_wait = method(queue, 17, HR, PTR, c.c_uint64)
+        queue_signal = method(queue, 16, HR, PTR, c.c_uint64)
+        cpu_signal = method(gate, 10, HR, c.c_uint64)
+        try:
+            try:
+                self.assertEqual(queue_wait(queue, gate, 1), OK)
+                self.assertEqual(queue_signal(queue, done, 9), OK)
+                self.assertEqual(queue_wait(queue, gate, 2), OK)
+                self.assertEqual(queue_signal(queue, done, 3), OK)
+                self.assertEqual(queue_signal(queue, final, 1), OK)
+                self.assertEqual(method(done, 9, HR, c.c_uint64, PTR)(done, 9, event), OK)
+            finally:
+                self.assertEqual(method(queue, 2, U32)(queue), 0)
+            self.assertEqual(wait_event(event, 0), 0x102)
+            self.assertEqual(cpu_signal(gate, 1), OK)
+            self.assertEqual(wait_event(event, 5000), 0)
+            self.assertEqual(method(done, 8, c.c_uint64)(done), 9)
+            self.assertEqual(method(final, 9, HR, c.c_uint64, PTR)(final, 1, event), OK)
+            self.assertEqual(wait_event(event, 0), 0x102)
+        finally:
+            self.assertEqual(cpu_signal(gate, 2), OK)
+        self.assertEqual(wait_event(event, 5000), 0)
+        self.assertEqual(method(done, 8, c.c_uint64)(done), 3)
+        self.assertEqual(method(done, 10, HR, c.c_uint64)(done, 7), OK)
+        self.assertEqual(method(done, 8, c.c_uint64)(done), 7)
+
     def test_unimplemented_abi_slot_stops_with_a_diagnostic_exception(self):
         child = subprocess.run(
             [sys.executable, "-B", __file__, str(DIRECTORY), "--unsupported"], capture_output=True,
