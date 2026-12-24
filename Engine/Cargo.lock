@@ -134,6 +134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxng-presentation"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "sxng-shader-ir"
 version = "0.1.0"
 
