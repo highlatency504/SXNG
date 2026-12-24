@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub struct Builder {
     shader: Shader,
     interned: HashMap<(Type, Definition), Value>,
+    phis: HashMap<Value, (BlockId, usize)>,
     current: BlockId,
 }
 
@@ -26,6 +27,7 @@ impl Builder {
                 blocks: vec![Block::default()],
             },
             interned: HashMap::new(),
+            phis: HashMap::new(),
             current: Shader::ENTRY,
         }
     }
@@ -96,23 +98,23 @@ impl Builder {
 
     pub fn phi(&mut self, ty: Type) -> Value {
         let result = self.define(ty, Definition::Computed);
-        self.block_mut().phis.push(Phi {
+        let block = self.current;
+        let phis = &mut self.block_mut().phis;
+        phis.push(Phi {
             result,
             incoming: Vec::new(),
         });
+        let index = phis.len() - 1;
+        self.phis.insert(result, (block, index));
         result
     }
 
     pub fn incoming(&mut self, phi: Value, from: BlockId, value: Value) -> Result<(), Error> {
-        let found = self
-            .shader
-            .blocks
-            .iter_mut()
-            .flat_map(|block| &mut block.phis)
-            .find(|candidate| candidate.result == phi);
-        match found {
-            Some(phi) => {
-                phi.incoming.push((from, value));
+        match self.phis.get(&phi) {
+            Some(&(block, index)) => {
+                self.shader.blocks[block.0 as usize].phis[index]
+                    .incoming
+                    .push((from, value));
                 Ok(())
             }
             None => Err(self.error(ErrorKind::PhiMismatch(phi))),

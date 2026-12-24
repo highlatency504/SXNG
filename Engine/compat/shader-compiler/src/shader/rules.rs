@@ -413,6 +413,14 @@ impl Rules<'_> {
                 self.all(values, Type::I32)?;
                 Ok(vec![Type::I32, Type::Bool])
             }
+            Operation::JoinDouble(words) => {
+                self.all(words, Type::I32)?;
+                single(Type::F64)
+            }
+            Operation::SplitDouble(value) => {
+                self.expect(*value, Type::F64)?;
+                Ok(vec![Type::I32; 2])
+            }
             Operation::CompareInteger(_, values) => {
                 let ty = self.same(values)?;
                 support(ty, ty.is_integer())?;
