@@ -485,7 +485,7 @@
       "areas": [
         "ui"
       ],
-      "title": "WinUI session UI and F10 menu",
+      "title": "Tauri launcher and F10 runtime menu",
       "summary": "Develop the session client, library and runtime controls. Connect them to the verified runner integration."
     },
     {
@@ -498,10 +498,10 @@
       "areas": [
         "ui"
       ],
-      "title": "WinUI session client and library",
-      "summary": "Planned scope: UI/SXNG.Launcher/Services/SessionClient.cs, UI/SXNG.Launcher/Pages/SessionsPage.xaml and SessionsPage.xaml.cs, and lab/kits/launcher-session. Consume a versioned runner process and event contract.",
+      "title": "Tauri session client and library",
+      "summary": "Planned scope: UI/SXNG.Tauri and lab/kits/launcher-tauri. Use Tauri 2.13, Svelte 5, strict TypeScript and a Rust launcher core to consume the versioned runner process and event contract.",
       "acceptance": [
-        "Launch, exit, failure and cancellation of a test process reach an identified WinUI session",
+        "Launch, exit, failure and cancellation of a test process reach an identified launcher session",
         "Process events dispatch to the UI and teardown releases pending callbacks and resources",
         "Library identity, preferences and local data access are preserved"
       ]

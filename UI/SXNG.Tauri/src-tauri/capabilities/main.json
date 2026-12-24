@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Local launcher window and file picker",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "dialog:allow-open"
+  ]
+}
