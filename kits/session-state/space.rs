@@ -169,6 +169,35 @@ fn run(suite: &mut Suite) {
         }
     });
 
+    suite.case(
+        "pending space owns the lock without publishing the record",
+        |root| {
+            let pending = InstallationSpace::prepare(root, id(A), build("v1")).unwrap();
+            let record = pending.settings().with_file_name("installation.json");
+            assert!(!record.exists());
+            assert!(matches!(
+                InstallationSpace::open(root, id(A), build("v1")),
+                Err(SpaceError::Busy)
+            ));
+            drop(pending);
+            assert!(!record.exists());
+            let space = InstallationSpace::open(root, id(A), build("v1")).unwrap();
+            assert_eq!(space.change(), BuildChange::First);
+            let previous = fs::read(&record).unwrap();
+            drop(space);
+            let pending = InstallationSpace::prepare(root, id(A), build("v2")).unwrap();
+            assert_eq!(fs::read(&record).unwrap(), previous);
+            let space = pending.commit().unwrap();
+            assert_eq!(
+                space.change(),
+                BuildChange::Updated {
+                    previous: build("v1")
+                }
+            );
+            assert_ne!(fs::read(&record).unwrap(), previous);
+        },
+    );
+
     suite.case("lock errors other than sharing are not busy", |root| {
         let folder = root.join("installations").join(A);
         fs::create_dir_all(folder.join("session.lock")).unwrap();
@@ -195,13 +224,15 @@ fn run(suite: &mut Suite) {
         fs::create_dir(&real).unwrap();
         let link = root.join("link");
         assert!(mklink("/J", &link, &real));
-        InstallationSpace::open(&link, id(A), build("v1")).unwrap();
+        let space = InstallationSpace::open(&link, id(A), build("v1")).unwrap();
+        assert!(space.root().starts_with(fs::canonicalize(&real).unwrap()));
         assert!(
             real.join("installations")
                 .join(A)
                 .join("installation.json")
                 .is_file()
         );
+        drop(space);
         fs::remove_dir(&link).unwrap();
     });
 

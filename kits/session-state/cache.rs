@@ -64,6 +64,18 @@ fn main() {
             reparse_tagged_entry_is_replaced,
         ),
         ("junction_staging_is_refused", junction_staging_is_refused),
+        (
+            "junction_entry_directories_are_refused",
+            junction_entry_directories_are_refused,
+        ),
+        (
+            "staging_replacement_is_refused",
+            staging_replacement_is_refused,
+        ),
+        (
+            "staging_keeps_unrelated_files",
+            staging_keeps_unrelated_files,
+        ),
         ("huge_sparse_entry", huge_sparse_entry),
         ("directory_in_place_of_entry", directory_in_place_of_entry),
         ("locked_entry_is_a_miss", locked_entry_is_a_miss),
@@ -623,9 +635,14 @@ fn junction_staging_is_refused(root: &Path) {
     let victim = root.join("victim");
     fs::create_dir_all(&victim).unwrap();
     fs::write(victim.join("document.txt"), b"keep").unwrap();
-    for name in ["v1", "v1/staging"] {
-        let root = root.join(name.replace('/', "-"));
-        let link = root.join(name);
+    let before = snapshot(&victim);
+    for (name, relative) in [("root", ""), ("version", "v1"), ("staging", "v1/staging")] {
+        let root = root.join(name);
+        let link = if relative.is_empty() {
+            root.clone()
+        } else {
+            root.join(relative)
+        };
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         let linked = Command::new("cmd")
             .args(["/c", "mklink", "/J"])
@@ -640,7 +657,94 @@ fn junction_staging_is_refused(root: &Path) {
         failure(&get(&cache, &key(1), b"payload").store);
         fs::remove_dir(&link).unwrap();
     }
-    assert_eq!(fs::read(victim.join("document.txt")).unwrap(), b"keep");
+    assert_eq!(snapshot(&victim), before);
+}
+
+fn junction(link: &Path, target: &Path) {
+    let status = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link.components().collect::<PathBuf>())
+        .arg(target.components().collect::<PathBuf>())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn junction_entry_directories_are_refused(root: &Path) {
+    let external = root.join("external");
+    let key = key(1);
+    get(&open(&external), &key, b"external entry");
+    let external_entry = entry_path(&external, &key);
+    let external_shard = external_entry.parent().unwrap();
+    let before = snapshot(&external);
+    for (name, target) in [
+        ("domain", external_shard.parent().unwrap()),
+        ("shard", external_shard),
+    ] {
+        let owned = root.join(name);
+        let cache = open(&owned);
+        let owned_entry = entry_path(&owned, &key);
+        let owned_shard = owned_entry.parent().unwrap();
+        let link = if name == "domain" {
+            owned_shard.parent().unwrap()
+        } else {
+            owned_shard
+        };
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        junction(link, target);
+        let readonly = Cache::open(&owned, Mode::ReadOnly).unwrap();
+        let read = get(&readonly, &key, b"local entry");
+        assert_eq!(&*read.bytes, b"local entry");
+        assert!(matches!(
+            (read.source, read.store),
+            (Source::Converted, Store::Skipped)
+        ));
+        let written = get(&cache, &key, b"local entry");
+        assert_eq!(&*written.bytes, b"local entry");
+        assert_eq!(failure(&written.store).kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            cache.discard(&key, b"external entry").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        fs::remove_dir(link).unwrap();
+        assert_eq!(snapshot(&external), before);
+    }
+}
+
+fn staging_replacement_is_refused(root: &Path) {
+    let external = root.join("external");
+    fs::create_dir(&external).unwrap();
+    fs::write(external.join("keep.tmp"), b"unrelated").unwrap();
+    let before = snapshot(&external);
+    let owned = root.join("owned");
+    let cache = open(&owned);
+    let staging = owned.join("v1/staging");
+    fs::remove_dir(&staging).unwrap();
+    junction(&staging, &external);
+    let key = key(1);
+    let fetched = get(&cache, &key, b"local entry");
+    assert_eq!(&*fetched.bytes, b"local entry");
+    assert_eq!(failure(&fetched.store).kind(), io::ErrorKind::InvalidInput);
+    assert!(!entry_path(&owned, &key).exists());
+    fs::remove_dir(&staging).unwrap();
+    assert_eq!(snapshot(&external), before);
+    fs::create_dir(&staging).unwrap();
+    assert!(matches!(
+        get(&cache, &key, b"local entry").store,
+        Store::Stored
+    ));
+}
+
+fn staging_keeps_unrelated_files(root: &Path) {
+    drop(open(root));
+    let staging = root.join("v1/staging");
+    let unrelated = staging.join("notes.txt");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    fs::write(staging.join("abandoned.tmp"), b"abandoned").unwrap();
+    drop(open(root));
+    assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    assert_eq!(staged(root), 1);
 }
 
 fn huge_sparse_entry(root: &Path) {

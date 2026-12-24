@@ -140,7 +140,8 @@ class SessionStateCheck(unittest.TestCase):
             for name in ("root", "saves", "cache", "logs"):
                 path = Path(report["session"]["paths"][name])
                 self.assertTrue(path.is_dir())
-                self.assertTrue(path.resolve().is_relative_to(self.space(installation).resolve()))
+                expected = self.space(installation) if name == "root" else self.space(installation) / name
+                self.assertTrue(path.samefile(expected))
         self.assertEqual({path.name for path in (self.data / "installations").iterdir()}, set(payloads))
 
     def test_s02_title_update_keeps_saves_settings_and_cache(self):
@@ -300,6 +301,32 @@ class SessionStateCheck(unittest.TestCase):
         self.assertEqual(report["guestExitCode"], 7)
         self.assertTrue(report["session"]["cacheError"])
         self.assertEqual((self.space() / "cache/v1").read_bytes(), b"not a directory")
+
+    def test_s13_rejected_settings_do_not_consume_a_build_change(self):
+        self.seed(FIRST, b"kept")
+        initial = self.accepted("session")["session"]
+        record = self.space() / "installation.json"
+        previous = record.read_bytes()
+        settings = self.space() / "settings.json"
+        settings.write_text("{", encoding="utf-8")
+        self.update_title()
+        self.rejected(6, "settings", "session")
+        self.assertEqual(record.read_bytes(), previous)
+        self.assertEqual((self.space() / "saves/seed.bin").read_bytes(), b"kept")
+        settings.write_text('{"schemaVersion":1,"values":{}}', encoding="utf-8")
+        updated = self.accepted("session")["session"]
+        self.assertEqual(updated["buildChange"], {"kind": "updated", "previous": initial["build"]})
+        self.assertEqual(updated["build"]["sha256"], hashlib.sha256(self.image.read_bytes()).hexdigest())
+        self.assertEqual(self.accepted("session")["session"]["buildChange"]["kind"], "unchanged")
+
+        fresh = self.space(SECOND)
+        fresh.mkdir()
+        fresh_settings = fresh / "settings.json"
+        fresh_settings.write_text("{", encoding="utf-8")
+        self.rejected(6, "settings", "session", SECOND)
+        self.assertFalse((fresh / "installation.json").exists())
+        fresh_settings.write_text('{"schemaVersion":1,"values":{}}', encoding="utf-8")
+        self.assertEqual(self.accepted("session", SECOND)["session"]["buildChange"]["kind"], "first")
 
 
 if __name__ == "__main__":
