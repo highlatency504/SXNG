@@ -10,6 +10,8 @@ The device contains a 0x58-byte guest header, with vtable at offset 0, reference
 
 `GetCustomHeapProperties` (slot 26) writes five 32-bit fields to a 4-byte aligned output. Node masks 0 and 1 map to the single device node. DEFAULT, UPLOAD and READBACK use host properties. Invalid node or heap selections report CUSTOM with unknown CPU property and pool.
 
+`GetResourceAllocationInfo` (slot 25) writes size and alignment to a 16-byte result passed as the first argument of the x64 ABI. It places each description in order at its required alignment and reports the highest alignment with a 64 KiB baseline. Buffer sizes round up to 64 KiB. Texture sizes use the same XG layout plan as `XGCreateTextureComputer`, with only storage-relevant flags contributing to the layout. A larger requested alignment applies to that texture's allocation. The guest supplies a readable array of 56-byte descriptions and a writable result. Invalid descriptions or exhausted size arithmetic return an all-ones size and zero alignment. [D3D12 allocation query contract](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getresourceallocationinfo%28uint_uint_constd3d12_resource_desc%29)
+
 ## Queues, fences and command recording
 
 `CreateCommandQueue` accepts a 16-byte descriptor for DIRECT, COMPUTE or COPY queues. `CreateCommandQueueX` reads four u32 fields for type, flags, engine and queue index. It shares the creation path, translates to a normal-priority queue on node 1 and delegates physical engine selection to Windows. Queue objects expose 38 entries.
