@@ -8,6 +8,7 @@ mod device;
 mod fence;
 mod frame;
 mod object;
+mod presentation;
 mod queue;
 mod resource;
 mod samplers;
