@@ -1,0 +1,25 @@
+{
+  "name": "sxng-launcher",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "@tauri-apps/plugin-dialog": "2.9.0",
+    "svelte": "5.63.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "@tauri-apps/cli": "2.13.1",
+    "svelte-check": "4.8.2",
+    "typescript": "5.9.3",
+    "vite": "8.4.5"
+  },
+  "packageManager": "pnpm@10.7.0"
+}

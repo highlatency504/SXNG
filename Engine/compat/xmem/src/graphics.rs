@@ -8,9 +8,9 @@ use windows_sys::Win32::{
     System::{
         Memory::{
             MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0,
-            MEM_EXTENDED_PARAMETER_1, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+            MEM_EXTENDED_PARAMETER_1, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
             MEM_RESERVE_PLACEHOLDER, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
-            PAGE_READONLY, PAGE_READWRITE, VirtualAlloc2,
+            PAGE_READONLY, PAGE_READWRITE, VirtualAlloc2, VirtualFree,
         },
         SystemInformation::{GetSystemInfo, SYSTEM_INFO},
     },
@@ -163,8 +163,16 @@ pub(super) fn allocate(
             1,
         )
     };
-    if placeholder && !address.is_null() {
-        super::physical::register_reservation(address.addr(), size);
+    if !address.is_null() {
+        let registered = if placeholder {
+            super::physical::register_reservation(address.addr(), size)
+        } else {
+            super::virtual_allocations::register(address.addr(), size)
+        };
+        if let Err(code) = registered {
+            unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+            return super::error(code);
+        }
     }
     address
 }

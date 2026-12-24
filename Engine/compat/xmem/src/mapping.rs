@@ -6,25 +6,35 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_ADDRESS, GetLastError, INVALID_HANDLE_VALUE},
+    Foundation::{
+        ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY, GetLastError, INVALID_HANDLE_VALUE,
+    },
     System::{
         Memory::{
             MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-            MEM_RESERVE, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-            PAGE_READWRITE, UnmapViewOfFile2, VirtualAlloc, VirtualFree, VirtualQuery,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_READWRITE, UnmapViewOfFile2,
+            VirtualAlloc, VirtualFree,
         },
         SystemServices::MEM_COALESCE_PLACEHOLDERS,
     },
 };
 
-use super::XBOX_PHYSICAL_PAGE_BYTES as PAGE;
+use super::{
+    XBOX_PHYSICAL_PAGE_BYTES as PAGE,
+    host::{self, Region, RegionSignature},
+};
 
 const MAX_VIEW_PAGES: usize = 64;
 
 #[derive(Clone)]
 pub(super) struct SectionPage {
-    pub section: Arc<OwnedHandle>,
+    pub section: Arc<Section>,
     pub index: usize,
+}
+
+pub(super) struct Section {
+    pub handle: OwnedHandle,
+    pub pages: usize,
 }
 
 impl SectionPage {
@@ -44,11 +54,74 @@ impl SectionPage {
 struct View {
     first: SectionPage,
     pages: usize,
+    ready: bool,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Reservation {
+    end: usize,
+    signature: RegionSignature,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Requirement {
+    Owned,
+    Mapped,
+    Placeholder,
+}
+
+enum SpanState {
+    Placeholder,
+    Mapped { base: usize },
+    Lost,
+}
+
+struct ObservedSpan {
+    end: usize,
+    state: SpanState,
+}
+
+pub(super) struct Usage {
+    pub reservations: usize,
+    pub reserved_bytes: usize,
+    pub views: usize,
+    pub mapped_bytes: usize,
+    pub ready_bytes: usize,
+}
+
+pub(super) struct SectionUsage {
+    pub pages: usize,
+    pub mapped: Vec<(usize, usize)>,
+}
+
+impl SectionUsage {
+    pub fn new(pages: usize) -> Self {
+        Self {
+            pages,
+            mapped: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct CapturedView {
+    base: usize,
+    generation: u64,
+    pub section: usize,
+    pub first_page: usize,
+    pub end_page: usize,
+}
+
+pub(super) struct CapturedRange {
+    pub address: usize,
+    pub bytes: usize,
+    pub views: Vec<CapturedView>,
 }
 
 pub(super) struct Mappings {
-    reservations: BTreeMap<usize, usize>,
+    reservations: BTreeMap<usize, Reservation>,
     views: BTreeMap<usize, View>,
+    next_generation: u64,
 }
 
 impl Mappings {
@@ -56,37 +129,305 @@ impl Mappings {
         Self {
             reservations: BTreeMap::new(),
             views: BTreeMap::new(),
+            next_generation: 1,
         }
     }
 
-    pub(super) fn reserve(&mut self, base: usize, bytes: usize) {
-        let end = base + bytes;
+    pub(super) fn reserve(&mut self, base: usize, bytes: usize) -> Result<(), u32> {
+        let end = base.checked_add(bytes).ok_or(ERROR_INVALID_ADDRESS)?;
+        let signature = Region::placeholder_signature(base, bytes)?;
+        self.retire_range(base, end);
         self.reservations
-            .retain(|start, stop| *stop <= base || *start >= end);
-        self.reservations.insert(base, end);
+            .insert(base, Reservation { end, signature });
+        Ok(())
     }
 
-    pub(super) fn contains(&self, base: usize, bytes: usize) -> bool {
+    fn reservation_at(&self, address: usize) -> Option<(usize, Reservation)> {
+        self.reservations
+            .range(..=address)
+            .next_back()
+            .filter(|&(_, reservation)| address < reservation.end)
+            .map(|(&base, &reservation)| (base, reservation))
+    }
+
+    fn recorded_contains(&self, base: usize, bytes: usize) -> bool {
         base.checked_add(bytes).is_some_and(|end| {
-            self.reservations
-                .range(..=base)
-                .next_back()
-                .is_some_and(|(_, reserved_end)| end <= *reserved_end)
+            self.reservation_at(base)
+                .is_some_and(|(_, reservation)| end <= reservation.end)
         })
     }
 
-    pub(super) fn mapped(&self, base: usize, bytes: usize) -> bool {
-        let Some(end) = base.checked_add(bytes) else {
+    fn retire_views(&mut self, start: usize, end: usize) {
+        loop {
+            let next = self
+                .view_at(start)
+                .map(|(base, _)| base)
+                .or_else(|| self.views.range(start..end).next().map(|(&base, _)| base));
+            let Some(base) = next else { break };
+            self.views.remove(&base);
+        }
+    }
+
+    fn retire_range(&mut self, start: usize, end: usize) {
+        self.retire_views(start, end);
+        loop {
+            let next = self.reservation_at(start).or_else(|| {
+                self.reservations
+                    .range(start..end)
+                    .next()
+                    .map(|(&base, &reservation)| (base, reservation))
+            });
+            let Some((base, reservation)) = next else {
+                break;
+            };
+            self.reservations.remove(&base);
+            if base < start {
+                self.reservations.insert(
+                    base,
+                    Reservation {
+                        end: start,
+                        ..reservation
+                    },
+                );
+            }
+            if reservation.end > end {
+                self.reservations.insert(end, reservation);
+                break;
+            }
+        }
+    }
+
+    pub(super) fn validate(&mut self, base: usize, bytes: usize, mapped_only: bool) -> bool {
+        self.validate_requirement(
+            base,
+            bytes,
+            if mapped_only {
+                Requirement::Mapped
+            } else {
+                Requirement::Owned
+            },
+        )
+    }
+
+    pub(super) fn capture(&mut self, address: usize, bytes: usize) -> Result<CapturedRange, u32> {
+        if !self.validate(address, bytes, true) {
+            return Err(ERROR_INVALID_ADDRESS);
+        }
+        let mut views = Vec::new();
+        let end = address + bytes;
+        let mut cursor = address;
+        while cursor < end {
+            let (base, view) = self.view_at(cursor).ok_or(ERROR_INVALID_ADDRESS)?;
+            let stop = end.min(base + view.pages * PAGE);
+            views.try_reserve(1).map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+            views.push(CapturedView {
+                base,
+                generation: view.generation,
+                section: Arc::as_ptr(&view.first.section).addr(),
+                first_page: view.first.index + (cursor - base) / PAGE,
+                end_page: view.first.index + (stop - base).div_ceil(PAGE),
+            });
+            cursor = stop;
+        }
+        Ok(CapturedRange {
+            address,
+            bytes,
+            views,
+        })
+    }
+
+    pub(super) fn matches_capture(&mut self, capture: &CapturedRange) -> bool {
+        self.validate(capture.address, capture.bytes, true)
+            && capture.views.iter().all(|captured| {
+                self.views
+                    .get(&captured.base)
+                    .is_some_and(|view| view.generation == captured.generation)
+            })
+    }
+
+    fn validate_requirement(
+        &mut self,
+        base: usize,
+        bytes: usize,
+        requirement: Requirement,
+    ) -> bool {
+        let Some(end) = base.checked_add(bytes).filter(|&end| end > base) else {
             return false;
         };
+        let Some((_, reservation)) = self.reservation_at(base) else {
+            return false;
+        };
+        if end > reservation.end {
+            return false;
+        }
         let mut next = base;
         while next < end {
-            let Some((start, view)) = self.view_at(next) else {
+            let Some(span) = self.observe(next, reservation.signature) else {
                 return false;
             };
-            next = start + view.pages * PAGE;
+            let stop = span.end.min(end);
+            match (requirement, span.state) {
+                (Requirement::Owned, SpanState::Placeholder | SpanState::Mapped { .. })
+                | (Requirement::Placeholder, SpanState::Placeholder) => {}
+                (Requirement::Mapped, SpanState::Mapped { base }) => {
+                    if !self.check_ready(base, next, stop, span.end) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            next = stop;
         }
         true
+    }
+
+    fn observe(&mut self, address: usize, signature: RegionSignature) -> Option<ObservedSpan> {
+        let region = match Region::query(address) {
+            Ok(region) => region,
+            Err(_) => {
+                if let Some((start, end)) = host::free_span(address) {
+                    self.retire_range(start, end);
+                    return Some(ObservedSpan {
+                        end,
+                        state: SpanState::Lost,
+                    });
+                }
+                if let Some((base, _)) = self.view_at(address)
+                    && let Some(view) = self.views.get_mut(&base)
+                {
+                    view.ready = false;
+                }
+                return None;
+            }
+        };
+        let state = if let Some((base, view)) = self.view_at(address)
+            && region.is_pagefile_view(base, base + view.pages * PAGE)
+        {
+            SpanState::Mapped { base }
+        } else if region.is_placeholder(signature) {
+            self.retire_views(region.base, region.end);
+            SpanState::Placeholder
+        } else {
+            self.retire_range(region.base, region.end);
+            SpanState::Lost
+        };
+        Some(ObservedSpan {
+            end: region.end,
+            state,
+        })
+    }
+
+    fn check_ready(&mut self, base: usize, start: usize, end: usize, view_end: usize) -> bool {
+        let ready = host::is_committed_view(start, end, base);
+        if (!ready || (start == base && end == view_end))
+            && let Some(view) = self.views.get_mut(&base)
+        {
+            view.ready = ready;
+        }
+        ready
+    }
+
+    fn reconcile(&mut self) {
+        let mut address = 0;
+        loop {
+            let next = self.reservation_at(address).or_else(|| {
+                self.reservations
+                    .range(address..)
+                    .next()
+                    .map(|(&base, &reservation)| (base, reservation))
+            });
+            let Some((base, reservation)) = next else {
+                break;
+            };
+            let start = address.max(base);
+            address = self
+                .observe(start, reservation.signature)
+                .map_or(reservation.end, |span| span.end.min(reservation.end));
+        }
+    }
+
+    pub(super) fn retire_stale_section(&mut self, section: &Arc<Section>) {
+        let affected: Vec<_> = self
+            .views
+            .iter()
+            .filter(|(_, view)| Arc::ptr_eq(&view.first.section, section))
+            .map(|(&base, view)| (base, view.pages * PAGE))
+            .collect();
+        for (base, bytes) in affected {
+            self.validate(base, bytes, false);
+        }
+    }
+
+    pub(super) fn usage(
+        &mut self,
+        sections: &mut BTreeMap<usize, SectionUsage>,
+        check_readiness: bool,
+    ) -> Usage {
+        self.reconcile();
+        for (&base, view) in &mut self.views {
+            let section = &view.first.section;
+            sections
+                .entry(Arc::as_ptr(section).addr())
+                .or_insert_with(|| SectionUsage::new(section.pages))
+                .mapped
+                .push((view.first.index, view.first.index + view.pages));
+            if check_readiness {
+                view.ready = host::is_committed_view(base, base + view.pages * PAGE, base);
+            }
+        }
+        Usage {
+            reservations: self.reservations.len(),
+            reserved_bytes: self
+                .reservations
+                .iter()
+                .map(|(&base, reservation)| reservation.end - base)
+                .sum(),
+            views: self.views.len(),
+            mapped_bytes: self.views.values().map(|view| view.pages * PAGE).sum(),
+            ready_bytes: self
+                .views
+                .values()
+                .filter(|view| view.ready)
+                .map(|view| view.pages * PAGE)
+                .sum(),
+        }
+    }
+
+    pub(super) fn validate_span(&mut self, mut start: usize, end: usize) -> bool {
+        while start < end {
+            let Some((_, reservation)) = self.reservation_at(start) else {
+                return false;
+            };
+            let stop = end.min(reservation.end);
+            if !self.validate(start, stop - start, false) {
+                return false;
+            }
+            start = stop;
+        }
+        true
+    }
+
+    fn validate_changes(&mut self, changes: &BTreeMap<usize, Option<SectionPage>>) -> bool {
+        let mut pending = None;
+        for &address in changes.keys() {
+            let Some(end) = address.checked_add(PAGE) else {
+                return false;
+            };
+            if !address.is_multiple_of(PAGE) {
+                return false;
+            }
+            if let Some((start, stop)) = pending {
+                if address == stop {
+                    pending = Some((start, end));
+                    continue;
+                }
+                if !self.validate_span(start, stop) {
+                    return false;
+                }
+            }
+            pending = Some((address, end));
+        }
+        pending.is_none_or(|(start, stop)| self.validate_span(start, stop))
     }
 
     fn view_at(&self, address: usize) -> Option<(usize, &View)> {
@@ -97,14 +438,27 @@ impl Mappings {
             .map(|(&base, view)| (base, view))
     }
 
+    pub(super) fn equivalent(
+        &self,
+        address: usize,
+        desired: Option<(&Arc<Section>, usize)>,
+    ) -> bool {
+        match (self.view_at(address), desired) {
+            (None, None) => true,
+            (Some((base, view)), Some((section, index))) => {
+                view.ready
+                    && Arc::ptr_eq(&view.first.section, section)
+                    && view.first.index + (address - base) / PAGE == index
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn update(
         &mut self,
         mut changes: BTreeMap<usize, Option<SectionPage>>,
     ) -> Result<(), u32> {
-        if changes
-            .keys()
-            .any(|&address| !address.is_multiple_of(PAGE) || !self.contains(address, PAGE))
-        {
+        if !self.validate_changes(&changes) {
             return Err(ERROR_INVALID_ADDRESS);
         }
         let mut previous = BTreeMap::new();
@@ -113,7 +467,10 @@ impl Mappings {
                 (None, None) => false,
                 (None, Some(_)) => true,
                 (Some((base, view)), page) => {
-                    if page.is_some_and(|page| view.first.matches(page, (address - base) / PAGE)) {
+                    if view.ready
+                        && page
+                            .is_some_and(|page| view.first.matches(page, (address - base) / PAGE))
+                    {
                         return false;
                     }
                     previous.entry(base).or_insert_with(|| view.clone());
@@ -157,6 +514,11 @@ impl Mappings {
     }
 
     fn unmap(&mut self, base: usize) -> Result<(), u32> {
+        let bytes = self.views.get(&base).ok_or(ERROR_INVALID_ADDRESS)?.pages * PAGE;
+        if !Region::query(base).is_ok_and(|region| region.is_pagefile_view(base, base + bytes)) {
+            self.validate(base, bytes, false);
+            return Err(ERROR_INVALID_ADDRESS);
+        }
         restore_placeholder(base)?;
         self.views.remove(&base);
         Ok(())
@@ -164,13 +526,15 @@ impl Mappings {
 
     fn map(&mut self, base: usize, view: &View) -> Result<(), u32> {
         let bytes = view.pages * PAGE;
-        if !self.contains(base, bytes) || !is_reserved(base, bytes) {
+        if !self.validate_requirement(base, bytes, Requirement::Placeholder) {
             return Err(ERROR_INVALID_ADDRESS);
         }
+        let generation = self.next_generation;
+        self.next_generation = generation.checked_add(1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
         let replace = || {
             unsafe {
                 MapViewOfFile3(
-                    view.first.section.as_raw_handle(),
+                    view.first.section.handle.as_raw_handle(),
                     INVALID_HANDLE_VALUE,
                     ptr::with_exposed_provenance(base),
                     (view.first.index * PAGE) as u64,
@@ -208,12 +572,26 @@ impl Mappings {
         if unsafe { VirtualAlloc(address, bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
             let error = unsafe { GetLastError() };
             if restore_placeholder(base).is_err() {
-                self.views.insert(base, view.clone());
+                self.views.insert(
+                    base,
+                    View {
+                        ready: false,
+                        generation,
+                        ..view.clone()
+                    },
+                );
             }
             return Err(error);
         }
 
-        self.views.insert(base, view.clone());
+        self.views.insert(
+            base,
+            View {
+                ready: true,
+                generation,
+                ..view.clone()
+            },
+        );
         Ok(())
     }
 
@@ -225,7 +603,7 @@ impl Mappings {
                 && view.pages < MAX_VIEW_PAGES
                 && *base + view.pages * PAGE == address
                 && view.first.matches(&page, view.pages)
-                && self.contains(*base, (view.pages + 1) * PAGE)
+                && self.recorded_contains(*base, (view.pages + 1) * PAGE)
             {
                 view.pages += 1;
             } else {
@@ -234,6 +612,8 @@ impl Mappings {
                     View {
                         first: page,
                         pages: 1,
+                        ready: false,
+                        generation: 0,
                     },
                 ));
             }
@@ -250,26 +630,6 @@ fn split_placeholder(base: usize, bytes: usize) -> bool {
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
         )
     }) != 0
-}
-
-fn is_reserved(base: usize, bytes: usize) -> bool {
-    let mut address = base;
-    while address < base + bytes {
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        if unsafe {
-            VirtualQuery(
-                ptr::with_exposed_provenance(address),
-                &mut info,
-                size_of_val(&info),
-            )
-        } == 0
-            || info.State != MEM_RESERVE
-        {
-            return false;
-        }
-        address = info.BaseAddress.addr() + info.RegionSize;
-    }
-    true
 }
 
 fn restore_placeholder(base: usize) -> Result<(), u32> {

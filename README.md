@@ -8,7 +8,7 @@
   [![MIT License](https://img.shields.io/badge/license-MIT-13bca4?style=flat-square)](LICENSE)
   [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)](#build-from-source)
   [![Rust](https://img.shields.io/badge/engine-Rust%202024-dea584?style=flat-square&logo=rust&logoColor=white)](Engine/)
-  [![WinUI](https://img.shields.io/badge/launcher-WinUI%203-7952b3?style=flat-square&logo=dotnet&logoColor=white)](UI/)
+  [![Tauri](https://img.shields.io/badge/launcher-Tauri%202.13-24c8db?style=flat-square&logo=tauri&logoColor=white)](UI/)
   [![Stage](https://img.shields.io/badge/stage-early%20development-f0ae42?style=flat-square)](docs/STATUS.md)
 
   **[Get started](#get-started) · [Roadmap](https://github.com/highlatency504/SXNG/issues/1) · [Build](#build-from-source) · [Contribute](#contribute) · [Architecture](docs/ARCHITECTURE.md)**
@@ -16,7 +16,7 @@
 
 ---
 
-SXNG combines a native Rust engine, a Windows D3D12 backend and a WinUI launcher. Our aim is faithful execution, accurate graphics and predictable frame times through explicit interfaces, reproducible tests and measurable performance improvements.
+SXNG combines a native Rust engine, a Windows D3D12 backend and a Tauri launcher. Our aim is faithful execution, accurate graphics and predictable frame times through explicit interfaces, reproducible tests and measurable performance improvements.
 
 > [!IMPORTANT]
 > SXNG is in active early development. The launcher can import and inspect local software, and the engine can execute synthetic x64 guests through verified services. Graphics support is experimental. Commercial game playability and a general-purpose release are still in development.
@@ -26,11 +26,11 @@ SXNG combines a native Rust engine, a Windows D3D12 backend and a WinUI launcher
 For users exploring the current development build:
 
 1. [Build SXNG](#build-from-source) and open the launcher.
-2. Go to **Library → Add game** and select a folder or executable from your own local installation.
+2. Go to **Library** and use **Add folder** or **File** to select your local installation.
 3. Select an entry and choose **Inspect executable** to review its PE headers and imported modules. The inspection is read-only.
 4. Follow [current development status](docs/STATUS.md) and report reproducible problems in [Issues](https://github.com/highlatency504/SXNG/issues).
 
-The launcher has library, controller navigation and local preferences. Guest execution is available to developers through `sxng-runner`. The Play action will be connected as the end-to-end session path matures. See the [launcher guide](UI/README.md).
+The launcher has library, controller navigation, local preferences and experimental sessions for synthetic guests through `sxng-runner`. See the [launcher guide](UI/README.md).
 
 ## What's being built
 
@@ -46,7 +46,7 @@ The launcher has library, controller navigation and local preferences. Guest exe
 
 ```mermaid
 flowchart LR
-    UI[WinUI launcher] --> RUN[Session runner]
+    UI[Tauri / Svelte launcher] --> RUN[Session runner]
     RUN --> PE[PE loader & inspection]
     RUN --> HLE[Compatibility services]
     HLE --> MEM[Memory & storage]
@@ -66,9 +66,11 @@ The engine separates guest ABI, session ownership and native host resources. Rea
 | Windows x64 | Host platform (a recent Windows 11 build is recommended for development) |
 | Git with SHA-256 repository support | Clone and contribute |
 | PowerShell 7 | Unified development commands |
-| .NET 10 SDK | WinUI launcher |
+| Node.js 24 and pnpm 10.7.0 | Tauri launcher frontend |
+| WebView2 runtime | Windows launcher window |
+| .NET 10 SDK | Existing WinUI integration checks |
 | Rustup and MSVC x64 C++ Build Tools with Windows SDK | Rust engine and native guest fixtures. The toolchain is pinned in `Engine/rust-toolchain.toml`. |
-| Node.js and Python 3 | Roadmap validation and laboratory tests |
+| Python 3 | Laboratory tests |
 
 ### Clone, build and run
 
@@ -77,11 +79,11 @@ git clone https://github.com/highlatency504/SXNG.git
 Set-Location SXNG
 git rev-parse --show-object-format
 ./dev.ps1 status
-./dev.ps1 build -Profile Release
-./UI/SXNG.Launcher/bin/x64/Release/net10.0-windows10.0.26100.0/SXNG.exe
+./UI/SXNG.Tauri/dev.ps1 build -Profile Release
+./UI/SXNG.Tauri/target/x86_64-pc-windows-msvc/release/sxng-launcher.exe
 ```
 
-The first build resolves the pinned Rust dependencies and restores the .NET packages. Subsequent builds reuse that checkout's intermediate files. `dev.ps1` also supports `-Area Engine` and `-Area Launcher` for focused work.
+The first build resolves the pinned Rust and frontend dependencies. Subsequent builds reuse that checkout's intermediate files. The shared `dev.ps1` still supports engine and existing WinUI builds during the launcher integration.
 
 ### Verify and reproduce
 
@@ -95,6 +97,7 @@ The separate [lab branch](https://github.com/highlatency504/SXNG/tree/lab) conta
 git clone --branch lab --single-branch https://github.com/highlatency504/SXNG.git ../SXNG-Lab
 ./dev.ps1 verify -Area Engine -Profile Release -Suite Guest
 ./dev.ps1 verify -Area Launcher -Suite Library
+./UI/SXNG.Tauri/dev.ps1 verify -LabRoot ../SXNG-Lab
 ./dev.ps1 verify -Suite Metadata
 ```
 

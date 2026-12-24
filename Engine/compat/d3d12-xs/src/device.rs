@@ -29,7 +29,7 @@ use windows_sys::{
 use super::{
     allocator, command_list, compute, descriptor, fence, frame,
     object::{DEVICE, Header, IUNKNOWN, Vtable, same_interface, unsupported_slots},
-    queue, resource, views,
+    queue, resource, samplers, views,
 };
 
 const XBOX_DEVICE11: GUID = GUID::from_u128(0x5405c344_d457_444e_b4dd_2366e45aee39);
@@ -60,6 +60,7 @@ pub(super) struct Device {
     pub(super) frame_clock: frame::FrameClock,
     pub(super) descriptors: descriptor::DescriptorHeaps,
     pub(super) views: views::ViewBook,
+    pub(super) samplers: samplers::SamplerBook,
 }
 
 impl Device {
@@ -140,14 +141,19 @@ static VTABLE: Vtable<160> = {
     slots[17] = views::create_cbv as *const ();
     slots[18] = views::create_srv as *const ();
     slots[19] = views::create_uav as *const ();
+    slots[20] = views::create_rtv as *const ();
+    slots[21] = views::create_dsv as *const ();
+    slots[22] = samplers::create as *const ();
     slots[23] = descriptor::copy_ranges as *const ();
     slots[24] = descriptor::copy_simple as *const ();
     slots[26] = custom_heap_properties as *const ();
     slots[27] = resource::create_committed as *const ();
     slots[36] = fence::create as *const ();
+    slots[38] = resource::copyable_footprints as *const ();
     slots[37] = removed_reason as *const ();
     slots[43] = adapter_luid as *const ();
     slots[48] = queue::create_x as *const ();
+    slots[61] = samplers::create_x as *const ();
     slots[73] = command_list::create_x as *const ();
     slots[78] = frame::set_interval as *const ();
     slots[79] = frame::schedule as *const ();
@@ -240,6 +246,7 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
         frame_clock: frame::FrameClock::default(),
         descriptors: descriptor::DescriptorHeaps::default(),
         views: views::ViewBook::default(),
+        samplers: samplers::SamplerBook::default(),
     });
     unsafe { out.write(Box::into_raw(device).cast()) };
     S_OK
