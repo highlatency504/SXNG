@@ -7,8 +7,15 @@ use super::{Buffers, SINGLE_SAMPLE, borrow, committed, transition};
 pub const READABLE: u32 = 11;
 pub const WRITABLE: u32 = 3;
 
+const BUFFER_VIEWS: u32 = 5;
 const TYPED_INPUT: u32 = 6;
 pub const TYPED_OUTPUT: u32 = READABLE + 1;
+pub const STRUCTURED_INPUT: u32 = READABLE + WRITABLE;
+pub const STRUCTURED_OUTPUT: u32 = STRUCTURED_INPUT + 1;
+pub const RAW_INPUT: u32 = STRUCTURED_INPUT + 2;
+pub const RAW_OUTPUT: u32 = STRUCTURED_INPUT + 3;
+pub const CONSTANT_INPUT: u32 = STRUCTURED_INPUT + 4;
+pub const STRIDE: u32 = 16;
 const HEAP_FILTERS: [D3D12_FILTER; 2] = [
     D3D12_FILTER_MIN_MAG_MIP_POINT,
     D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
@@ -104,7 +111,7 @@ impl Assets {
         let heap = visible_heap(
             device,
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            READABLE + WRITABLE,
+            READABLE + WRITABLE + BUFFER_VIEWS,
         )?;
         let samplers = visible_heap(
             device,
@@ -190,36 +197,78 @@ impl Assets {
     }
 
     pub fn bind(&self, device: &ID3D12Device, buffers: &Buffers, input: usize, output: usize) {
-        let input = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32G32B32A32_UINT,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_SRV {
-                    NumElements: (input as u32 / 4).max(1),
-                    ..Default::default()
+        let (input, output) = (input.max(4) as u32, output.max(4) as u32);
+        for (slot, format, elements, stride) in [
+            (TYPED_INPUT, DXGI_FORMAT_R32G32B32A32_UINT, input / 4, 0),
+            (
+                STRUCTURED_INPUT,
+                DXGI_FORMAT_UNKNOWN,
+                input * 4 / STRIDE,
+                STRIDE,
+            ),
+            (RAW_INPUT, DXGI_FORMAT_R32_TYPELESS, input, 0),
+        ] {
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        NumElements: elements,
+                        StructureByteStride: stride,
+                        Flags: if slot == RAW_INPUT {
+                            D3D12_BUFFER_SRV_FLAG_RAW
+                        } else {
+                            D3D12_BUFFER_SRV_FLAG_NONE
+                        },
+                        ..Default::default()
+                    },
                 },
-            },
-        };
-        let output = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: (output as u32).max(4),
-                    ..Default::default()
-                },
-            },
-        };
-        unsafe {
-            device.CreateShaderResourceView(&buffers.input, Some(&input), self.slot(TYPED_INPUT));
-            device.CreateUnorderedAccessView(
-                &buffers.output,
-                None,
-                Some(&output),
-                self.slot(TYPED_OUTPUT),
-            );
+            };
+            unsafe {
+                device.CreateShaderResourceView(&buffers.input, Some(&view), self.slot(slot));
+            }
         }
+        for (slot, format, elements, stride) in [
+            (TYPED_OUTPUT, DXGI_FORMAT_R32_UINT, output, 0),
+            (
+                STRUCTURED_OUTPUT,
+                DXGI_FORMAT_UNKNOWN,
+                output * 4 / STRIDE,
+                STRIDE,
+            ),
+            (RAW_OUTPUT, DXGI_FORMAT_R32_TYPELESS, output, 0),
+        ] {
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: elements,
+                        StructureByteStride: stride,
+                        Flags: if slot == RAW_OUTPUT {
+                            D3D12_BUFFER_UAV_FLAG_RAW
+                        } else {
+                            D3D12_BUFFER_UAV_FLAG_NONE
+                        },
+                        ..Default::default()
+                    },
+                },
+            };
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    &buffers.output,
+                    None,
+                    Some(&view),
+                    self.slot(slot),
+                );
+            }
+        }
+        let constants = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: unsafe { buffers.input.GetGPUVirtualAddress() },
+            SizeInBytes: super::CONSTANT_BYTES as u32,
+        };
+        unsafe { device.CreateConstantBufferView(Some(&constants), self.slot(CONSTANT_INPUT)) };
     }
 }
 

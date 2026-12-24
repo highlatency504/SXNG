@@ -1,5 +1,6 @@
 mod cases;
 mod gpu;
+mod guest;
 mod kernel;
 mod validator;
 
@@ -7,9 +8,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use gpu::{Adapter, Device, Dispatch, Draw, Frame};
+use guest::Assembler;
 use validator::Validator;
 
 pub struct Lab {
+    pub assembler: Assembler,
     validator: Validator,
     device: Option<Device>,
     dump: Option<PathBuf>,
@@ -58,11 +61,11 @@ impl Lab {
         self.when(|device| matches!(device.adapter, Adapter::Hardware), run)
     }
 
-    pub fn with_lanes(
+    pub fn with_lanes<T>(
         &mut self,
         lanes: u32,
-        run: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<()> {
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         self.when(
             |device| {
                 let [minimum, maximum] = device.capabilities.lanes;
@@ -72,11 +75,11 @@ impl Lab {
         )
     }
 
-    fn when(
+    fn when<T>(
         &mut self,
         supported: impl FnOnce(&Device) -> bool,
-        run: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<()> {
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let device = self.device.take_if(|device| !supported(device));
         let outcome = run(self);
         self.device = self.device.take().or(device);
@@ -106,6 +109,7 @@ fn main() -> Result<()> {
     let mut adapter = Some(Adapter::Hardware);
     let mut tools = None;
     let mut dump = None;
+    let mut rustc = PathBuf::from("rustc");
     let mut filter = None;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
@@ -113,6 +117,9 @@ fn main() -> Result<()> {
             Some("--warp") => adapter = Some(Adapter::Warp),
             Some("--validate-only") => adapter = None,
             Some("--tools") => tools = arguments.next().map(PathBuf::from),
+            Some("--rustc") => {
+                rustc = arguments.next().context("--rustc <path>")?.into();
+            }
             Some("--dump") => dump = arguments.next().map(PathBuf::from),
             Some("--case") => filter = arguments.next(),
             _ => bail!("unknown argument {}", argument.display()),
@@ -126,6 +133,7 @@ fn main() -> Result<()> {
         None => println!("adapter: none"),
     }
     let mut lab = Lab {
+        assembler: Assembler::new(rustc),
         validator: Validator::open(&tools)?,
         device,
         dump,

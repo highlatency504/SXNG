@@ -7,6 +7,7 @@ pub mod graphics;
 pub mod integer;
 pub mod memory;
 pub mod texture;
+pub mod translation;
 pub mod wave;
 
 use anyhow::{Context, Result, ensure};
@@ -30,6 +31,15 @@ pub const ALL: &[(&str, Run)] = &[
     ("graphics", graphics::run),
     ("coverage", coverage::run),
     ("contract", contract::run),
+    ("translate-vector", translation::vector::run),
+    ("translate-scalar", translation::scalar::run),
+    ("translate-flow", translation::flow::run),
+    ("translate-wave", translation::wave::run),
+    ("translate-memory", translation::memory::run),
+    ("translate-image", translation::image::run),
+    ("translate-graphics", translation::graphics::run),
+    ("translate-random", translation::random::run),
+    ("translate-contract", translation::contract::run),
 ];
 
 #[derive(Clone, Copy, Debug)]

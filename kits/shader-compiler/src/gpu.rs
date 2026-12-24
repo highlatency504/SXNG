@@ -12,8 +12,13 @@ use windows::Win32::Graphics::Dxgi::{self, Common::DXGI_SAMPLE_DESC};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, Owned};
 
+use shader_translator::interface::{SAMPLER_SPACE, USER_DATA_SPACE, VIEW_SPACE};
+
 use assets::Assets;
-pub use assets::{TYPED_OUTPUT, shadow, texel};
+pub use assets::{
+    CONSTANT_INPUT, RAW_INPUT, RAW_OUTPUT, STRIDE, STRUCTURED_INPUT, STRUCTURED_OUTPUT,
+    TYPED_OUTPUT, shadow, texel,
+};
 pub use draw::{Draw, Frame, SIZE};
 
 const DEADLINE_MS: u32 = 10_000;
@@ -159,6 +164,10 @@ impl Device {
             list.SetComputeRootConstantBufferView(0, buffers.constants.GetGPUVirtualAddress());
             list.SetComputeRootShaderResourceView(1, buffers.input.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(2, buffers.output.GetGPUVirtualAddress());
+            list.SetComputeRootConstantBufferView(4, buffers.constants.GetGPUVirtualAddress());
+            list.SetComputeRootConstantBufferView(5, buffers.input.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(6, buffers.input.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(7, buffers.output.GetGPUVirtualAddress());
             list.Dispatch(dispatch.groups, 1, 1);
             buffers.collect(list);
         })?;
@@ -169,7 +178,7 @@ impl Device {
         let mut padded = constants.to_vec();
         padded.resize(CONSTANT_BYTES / 4, 0);
         let mut source = input.to_vec();
-        source.resize(input.len().max(4), 0);
+        source.resize(input.len().max(CONSTANT_BYTES / 4), 0);
         let bytes = output.max(4) * 4;
         let device = &self.device;
         Ok(Buffers {
@@ -387,11 +396,14 @@ fn capabilities(device: &ID3D12Device) -> Result<Capabilities> {
 }
 
 fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
-    let view = |ty| D3D12_ROOT_PARAMETER {
+    let view = |ty, space| D3D12_ROOT_PARAMETER {
         ParameterType: ty,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
-            Descriptor: D3D12_ROOT_DESCRIPTOR::default(),
+            Descriptor: D3D12_ROOT_DESCRIPTOR {
+                RegisterSpace: space,
+                ..Default::default()
+            },
         },
     };
     let range = |ty, count, offset| D3D12_DESCRIPTOR_RANGE {
@@ -420,12 +432,16 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         },
     };
     let parameters = [
-        view(D3D12_ROOT_PARAMETER_TYPE_CBV),
-        view(D3D12_ROOT_PARAMETER_TYPE_SRV),
-        view(D3D12_ROOT_PARAMETER_TYPE_UAV),
+        view(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+        view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
         table,
+        view(D3D12_ROOT_PARAMETER_TYPE_CBV, USER_DATA_SPACE),
+        view(D3D12_ROOT_PARAMETER_TYPE_CBV, VIEW_SPACE),
+        view(D3D12_ROOT_PARAMETER_TYPE_SRV, VIEW_SPACE),
+        view(D3D12_ROOT_PARAMETER_TYPE_UAV, VIEW_SPACE),
     ];
-    let sampler = |register, filter| D3D12_STATIC_SAMPLER_DESC {
+    let sampler = |space, register, filter| D3D12_STATIC_SAMPLER_DESC {
         Filter: filter,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -433,13 +449,16 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
         MaxLOD: D3D12_FLOAT32_MAX,
         ShaderRegister: register,
+        RegisterSpace: space,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         ..Default::default()
     };
     let samplers = [
-        sampler(0, D3D12_FILTER_MIN_MAG_MIP_POINT),
-        sampler(1, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT),
-        sampler(2, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT),
+        sampler(0, 0, D3D12_FILTER_MIN_MAG_MIP_POINT),
+        sampler(0, 1, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT),
+        sampler(0, 2, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT),
+        sampler(SAMPLER_SPACE, 0, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT),
+        sampler(SAMPLER_SPACE, 1, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT),
     ];
     let description = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
