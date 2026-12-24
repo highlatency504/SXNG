@@ -308,7 +308,7 @@ class FirstFrame(views.DescriptorCompute):
             with self.subTest(slot=slot):
                 self.draw_triangle(slot, request, root)
 
-    def draw_triangle(self, slot, request, root):
+    def draw_triangle(self, slot, request, root, *, topology=True):
         device = self.device
         create = method(device, slot, HR, PTR, PTR, c.POINTER(PTR))
         pipeline = PTR(1)
@@ -341,11 +341,12 @@ class FirstFrame(views.DescriptorCompute):
         method(commands, 34, None, PTR)(commands, root)
         method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
         method(commands, 36, None, U32, views.ADDRESS)(commands, 0, gpu)
-        method(commands, 20, None, U32)(commands, 4)
+        if topology:
+            method(commands, 20, None, U32)(commands, 4)
         method(commands, 21, None, U32, PTR)(
             commands, 1, c.byref(Viewport(0, 0, WIDTH, HEIGHT, 0, 1)))
         method(commands, 22, None, U32, PTR)(commands, 1, c.byref(views.Rect(18, 9, 47, 30)))
-        method(commands, 12, None, U32, U32, U32, U32)(commands, 3, 1, 0, 0)
+        self.issue_triangle(commands)
         self.drop(pipeline)
         self.drop(render_heap)
 
@@ -362,6 +363,10 @@ class FirstFrame(views.DescriptorCompute):
             for y in range(HEIGHT)
         ]
         self.assertEqual(self.rows(readback), expected)
+
+
+    def issue_triangle(self, commands):
+        method(commands, 12, None, U32, U32, U32, U32)(commands, 3, 1, 0, 0)
 
 
 class Report(unittest.TextTestResult):
