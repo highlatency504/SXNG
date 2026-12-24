@@ -19,6 +19,7 @@ MIB = 1 << 20
 STAGING_BYTES = 16 * MIB
 CPUS = os.cpu_count() or 1
 BULK_WORKERS = min(max((CPUS + 1) // 2, 6), 9) - 1
+WORKER_BYTES = (BULK_WORKERS + 1) * (320 << 10)
 GUARD = b"\xa5" * 64
 FACTORY = None
 
@@ -308,6 +309,35 @@ class QueueCheck(StorageCase):
             queue.enqueue(request)
             self.assertEqual(self.finish(queue), expected)
 
+    def test_inaccessible_ranges_fail_without_stopping_the_queue(self):
+        page, reserve, commit, read_only = 4096, 0x2000, 0x1000, 2
+        address = abi.kernel.VirtualAlloc(None, 3 * page, reserve, 1)
+        self.addCleanup(abi.kernel.VirtualFree, address, 0, 0x8000)
+        self.assertTrue(abi.kernel.VirtualAlloc(address, page, commit, 4))
+        self.assertTrue(abi.kernel.VirtualAlloc(address + 2 * page, page, commit, read_only))
+        plain, scratch = noise(2 * page), Target(2 * page)
+        packed = zlib.compress(plain)
+        partial, constant = Target(1), Target(1)
+        partial.address, partial.size = address, 2 * page
+        constant.address, constant.size = address + 2 * page, page
+        file, queue, memory = self.file(packed), self.queue(), self.memory_queue()
+        unreadable = copy(plain, scratch)
+        unreadable.source = address
+        packed_page = zlib.compress(plain[:page])
+        cases = [(queue, read(file, 0, len(packed), partial, ZLIB)), (queue, read(file, 0, 2 * page, partial)),
+                 (queue, read(file, 0, page, constant)), (memory, copy(plain, partial)),
+                 (memory, copy(packed, partial, ZLIB)), (memory, copy(packed_page, constant, ZLIB)),
+                 (memory, unreadable)]
+        for index, (target, request) in enumerate(cases):
+            with self.subTest(index):
+                target.enqueue(request)
+                self.assertEqual(self.finish(target), abi.NO_ACCESS)
+        readable = Target(page)
+        request = copy(bytes(page), readable)
+        request.source = address + 2 * page
+        memory.enqueue(request)
+        self.assertEqual((self.finish(memory), readable.data()), (OK, bytes(page)))
+
     def test_nothing_starts_before_submission(self):
         file, queue, statuses = self.file(noise(4096)), self.queue(), self.statuses()
         target = Target(4096)
@@ -563,15 +593,15 @@ class PressureCheck(StorageCase):
         until(lambda: FACTORY.stats().staging_stalls > before.staging_stalls)
         until(lambda: FACTORY.stats().storage_pending == 4)
         stats = FACTORY.stats()
-        self.assertEqual(stats.memory, STAGING_BYTES)
+        self.assertEqual(stats.memory, STAGING_BYTES + WORKER_BYTES)
         self.assertGreaterEqual(stats.decompression_pending, 5)
         self.assertEqual(stats.priorities[NORMAL + 1].pending, stats.decompression_pending)
         release()
         self.assertEqual(self.finish(queue), OK)
         self.assertTrue(all(target.data() == plain for target in targets))
         after = FACTORY.stats()
-        self.assertLessEqual(after.max_memory, STAGING_BYTES)
-        self.assertGreater(after.memory, 0)
+        self.assertLessEqual(after.max_memory, STAGING_BYTES + WORKER_BYTES)
+        self.assertGreater(after.memory, WORKER_BYTES)
         self.assertEqual((after.storage_pending, after.decompression_pending), (0, 0))
 
     def test_priorities_share_bandwidth_by_weight(self):
@@ -652,9 +682,9 @@ class PressureCheck(StorageCase):
                          [800] * 4)
         self.assertEqual([level.pending for level in after.priorities], [0] * 4)
         self.assertEqual((after.errors, after.storage_errors), (before.errors, before.storage_errors))
-        self.assertLessEqual(after.max_memory, STAGING_BYTES)
+        self.assertLessEqual(after.max_memory, STAGING_BYTES + WORKER_BYTES)
 
-    def test_idle_factory_retains_no_storage_memory(self):
+    def test_idle_factory_retains_only_worker_memory(self):
         def exercise():
             packed = zlib.compress(noise(MIB))
             result, out = FACTORY.open_file(self.write(packed))
@@ -663,13 +693,14 @@ class PressureCheck(StorageCase):
             statuses = abi.StatusArray(FACTORY.create_status_array(1)[1])
             queue.enqueue(read(file, 0, len(packed), target, ZLIB))
             self.assertEqual(self.finish(queue, statuses), OK)
-            self.assertGreater(FACTORY.stats().memory, 0)
+            self.assertGreater(FACTORY.stats().memory, WORKER_BYTES)
             return queue, file, statuses
 
         for item in exercise():
             self.assertEqual(item.release(), 0)
         stats = FACTORY.stats()
-        self.assertEqual((stats.memory, stats.files, [level.queues for level in stats.priorities]), (0, 0, [0] * 4))
+        self.assertEqual((stats.memory, stats.files, [level.queues for level in stats.priorities]),
+                         (WORKER_BYTES, 0, [0] * 4))
         self.assertGreater(stats.opened_files, 0)
 
     def write(self, content):

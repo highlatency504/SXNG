@@ -35,6 +35,7 @@ UNEXPECTED = hresult(0x8000FFFF)
 INVALID_ARGUMENT = hresult(0x80070057)
 INVALID_HANDLE = win32(6)
 INVALID_DATA = win32(13)
+NO_ACCESS = win32(998)
 LOCK_VIOLATION = win32(33)
 END_OF_FILE = win32(38)
 
@@ -102,6 +103,9 @@ class Stats(c.Structure):
 kernel = c.WinDLL("kernel32", use_last_error=True)
 kernel.CreateEventW.restype = w.HANDLE
 kernel.CreateEventW.argtypes = PTR, w.BOOL, w.BOOL, w.LPCWSTR
+kernel.VirtualAlloc.restype = PTR
+kernel.VirtualAlloc.argtypes = PTR, c.c_size_t, w.DWORD, w.DWORD
+kernel.VirtualFree.argtypes = PTR, c.c_size_t, w.DWORD
 kernel.WaitForSingleObject.argtypes = w.HANDLE, w.DWORD
 kernel.CloseHandle.argtypes = w.HANDLE,
 kernel.LockFileEx.argtypes = w.HANDLE, w.DWORD, w.DWORD, w.DWORD, w.DWORD, PTR
