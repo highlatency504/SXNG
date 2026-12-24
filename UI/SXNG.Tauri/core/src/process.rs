@@ -96,9 +96,11 @@ impl Runner {
         game: &GameInstallation,
         data_root: &Path,
         profile: &TitleProfile,
+        controls: &Path,
         cancel: &AtomicBool,
     ) -> Result<Value, RunnerError> {
         let mut command = self.installation_command("run", game, data_root, profile);
+        command.arg("--input-profile").arg(controls);
         let report = execute(&mut command, cancel, None)?;
         if report
             .get("guestExitCode")
@@ -186,6 +188,47 @@ fn capture(
     })
 }
 
+#[cfg(windows)]
+mod job {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+    use std::ptr;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    pub struct Job(#[expect(dead_code)] OwnedHandle);
+
+    impl Job {
+        pub fn contain(child: &Child) -> io::Result<Self> {
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let owner = Self(unsafe { OwnedHandle::from_raw_handle(job) });
+            let contained = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    ptr::from_ref(&limits).cast(),
+                    size_of_val(&limits) as u32,
+                ) != 0
+                    && AssignProcessToJobObject(job, child.as_raw_handle()) != 0
+            };
+            if contained {
+                Ok(owner)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    }
+}
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
@@ -213,6 +256,8 @@ fn execute(
             .spawn()?,
     );
     let child = &mut guard.0;
+    #[cfg(windows)]
+    let _job = job::Job::contain(child)?;
     let stdout = capture(child.stdout.take().expect("piped stdout"));
     let stderr = capture(child.stderr.take().expect("piped stderr"));
     let start = Instant::now();

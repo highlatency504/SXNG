@@ -1,9 +1,12 @@
-use crate::presets::PresetSettings;
-use crate::storage::{LauncherError, Result};
+use crate::presets::{PresetSettings, Presets};
+use crate::storage::{LauncherError, Result, write};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 const INPUT_CODE_LIMIT: usize = 24;
+const INPUT_PROFILE: &str = "launcher-input-profile.json";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,4 +235,24 @@ impl PresetSettings for ControlSettings {
             ))
         }
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InputProfile {
+    schema_version: u32,
+    #[serde(flatten)]
+    settings: ControlSettings,
+}
+
+pub(crate) fn publish_input_profile(root: &Path, installation: Uuid) -> Result<PathBuf> {
+    let settings = Presets::<ControlSettings>::new(root)
+        .load()?
+        .for_installation(installation);
+    let profile = InputProfile {
+        schema_version: 1,
+        settings,
+    };
+    write(root, INPUT_PROFILE, &profile)?;
+    Ok(root.join(INPUT_PROFILE))
 }

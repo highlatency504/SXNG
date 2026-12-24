@@ -125,8 +125,8 @@
 <div class="notice">
   <Icon name="info" /><span
     >{t(
-      "El motor todavía no lee mando, teclado ni ratón. Puedes preparar y probar tus perfiles aquí; no cambian el juego hasta entonces.",
-      "The engine does not read controllers, keyboard or mouse yet. You can prepare and test profiles here; they do not affect games until then.",
+      "Cada juego usa el perfil que tiene asignado, o el predeterminado. Los cambios se aplican la próxima vez que lo inicies.",
+      "Each game uses its assigned profile, or the default one. Changes apply the next time you start it.",
     )}</span
   >
 </div>

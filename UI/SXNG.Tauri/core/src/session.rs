@@ -1,4 +1,5 @@
 use crate::activity;
+use crate::controls::publish_input_profile;
 use crate::storage::{lock, read, write};
 use crate::{
     Activities, EffectiveProfile, GameInstallation, LauncherError, Result, Runner, RunnerError,
@@ -155,6 +156,7 @@ impl SessionSupervisor {
         }
         let gate = lock(&self.root, "launcher-session.lock")?;
         let profile = launch_profile(&self.root, game.id)?;
+        let controls = publish_input_profile(&self.root, game.id)?;
         let session = Session {
             id: Uuid::new_v4(),
             installation_id: game.id,
@@ -176,7 +178,7 @@ impl SessionSupervisor {
         let worker = thread::Builder::new()
             .name("sxng-session".into())
             .spawn(move || {
-                let result = runner.run(&game, &root, &profile, &cancellation);
+                let result = runner.run(&game, &root, &profile, &controls, &cancellation);
                 completed.ended_at = Some(Utc::now().to_rfc3339());
                 match result {
                     Ok(report) => {
