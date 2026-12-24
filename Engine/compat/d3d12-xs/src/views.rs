@@ -188,7 +188,7 @@ unsafe fn create_view(
     let words = if desc.is_null() {
         None
     } else {
-        Some(unsafe { read_view_words(desc, counter.is_some()) }?)
+        Some(unsafe { read_view_words(desc, counter.is_some(), id == 0) }?)
     };
     let shape = match counter {
         None => Shape::Shader(words),
@@ -198,7 +198,11 @@ unsafe fn create_view(
     device.descriptors.write_view(handle, record)
 }
 
-unsafe fn read_view_words(desc: *const Words, unordered: bool) -> Option<Words> {
+unsafe fn read_view_words(
+    desc: *const Words,
+    unordered: bool,
+    null_resource: bool,
+) -> Option<Words> {
     let input = desc.cast::<u32>();
     let mut words = [0; 10];
     words[0] = unsafe { input.read_unaligned() };
@@ -208,6 +212,19 @@ unsafe fn read_view_words(desc: *const Words, unordered: bool) -> Option<Words> 
         (BUFFER_VIEW, true) => (2, 9),
         (TEXTURE2D_VIEW, false) => (4, 8),
         (TEXTURE2D_VIEW, true) => (2, 4),
+        (dimension, false)
+            if null_resource
+                && null_texture_fields(D3D12_SRV_DIMENSION(dimension as i32)).is_some() =>
+        {
+            (4, 4)
+        }
+        (dimension, true)
+            if null_resource
+                && null_unordered_texture_fields(D3D12_UAV_DIMENSION(dimension as i32))
+                    .is_some() =>
+        {
+            (2, 2)
+        }
         _ => return None,
     };
     if !unordered {
@@ -335,6 +352,52 @@ impl Table {
             return Some(());
         }
         let (source, shape) = device.views.resolve(record)?;
+        if source.is_none()
+            && kind == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+            && let Shape::Shader(Some(words)) = shape
+            && let Some(fields) = null_texture_fields(D3D12_SRV_DIMENSION(words[1] as i32))
+        {
+            let format = DXGI_FORMAT(words[0] as i32);
+            if !valid_mapping(words[2])
+                || !texture::supports(device, format, D3D12_FORMAT_SUPPORT1_SHADER_LOAD)
+            {
+                return None;
+            }
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION(words[1] as i32),
+                Shader4ComponentMapping: words[2],
+                Anonymous: fields,
+            };
+            unsafe { device.host.CreateShaderResourceView(None, Some(&desc), at) };
+            return Some(());
+        }
+        if source.is_none()
+            && kind == D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+            && let Shape::Unordered(Some(words), 0) = shape
+            && let Some(fields) =
+                null_unordered_texture_fields(D3D12_UAV_DIMENSION(words[1] as i32))
+        {
+            let format = DXGI_FORMAT(words[0] as i32);
+            if !texture::supports(
+                device,
+                format,
+                D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            ) {
+                return None;
+            }
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION(words[1] as i32),
+                Anonymous: fields,
+            };
+            unsafe {
+                device
+                    .host
+                    .CreateUnorderedAccessView(None, None, Some(&desc), at)
+            };
+            return Some(());
+        }
         let is_texture = match (&source, shape) {
             (Some(source), _) => source.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             (None, Shape::Shader(Some(words)) | Shape::Unordered(Some(words), _)) => {
@@ -464,6 +527,93 @@ impl Table {
         self.resources.extend(native);
         Some(())
     }
+}
+
+fn null_texture_fields(
+    dimension: D3D12_SRV_DIMENSION,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC_0> {
+    let fields = match dimension {
+        D3D12_SRV_DIMENSION_TEXTURE1D => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture1D: D3D12_TEX1D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                MipLevels: 1,
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                MipLevels: 1,
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2DMS => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DMS: D3D12_TEX2DMS_SRV::default(),
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV {
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURE3D => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURECUBE => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCube: D3D12_TEXCUBE_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                MipLevels: 1,
+                NumCubes: 1,
+                ..Default::default()
+            },
+        },
+        _ => return None,
+    };
+    Some(fields)
+}
+
+fn null_unordered_texture_fields(
+    dimension: D3D12_UAV_DIMENSION,
+) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC_0> {
+    let fields = match dimension {
+        D3D12_UAV_DIMENSION_TEXTURE1D => D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture1D: D3D12_TEX1D_UAV::default(),
+        },
+        D3D12_UAV_DIMENSION_TEXTURE1DARRAY => D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_UAV_DIMENSION_TEXTURE3D => D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_UAV {
+                WSize: 1,
+                ..Default::default()
+            },
+        },
+        _ => return None,
+    };
+    Some(fields)
 }
 
 fn write_texture(
