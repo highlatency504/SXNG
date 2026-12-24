@@ -2,6 +2,7 @@ use super::{
     device::Device,
     object::{DEVICE, unsupported_slot},
     resource::{self, Backing},
+    texture,
     upload::AddressRead,
 };
 use std::{
@@ -16,6 +17,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 const TAG: u32 = u32::from_le_bytes(*b"vVIE");
 const CONSTANT: u32 = u32::from_le_bytes(*b"sCBV");
+const BUFFER_VIEW: u32 = 1;
+const TEXTURE2D_VIEW: u32 = 4;
 type Words = [u32; 10];
 type Record = [u32; 8];
 
@@ -48,8 +51,7 @@ impl Shapes {
 #[derive(Clone)]
 struct Source {
     backing: Backing,
-    width: u64,
-    flags: D3D12_RESOURCE_FLAGS,
+    desc: D3D12_RESOURCE_DESC,
     heap: D3D12_HEAP_TYPE,
 }
 
@@ -77,11 +79,12 @@ impl ViewBook {
         let mut book = self.0.lock().ok()?;
         let source = Source {
             backing: backing.clone(),
-            width: desc.Width,
-            flags: desc.Flags,
+            desc: *desc,
             heap,
         };
-        if let Backing::Committed(host) = backing {
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            && let Backing::Committed(host) = backing
+        {
             book.native
                 .insert(unsafe { host.GetGPUVirtualAddress() }, id);
         }
@@ -92,6 +95,7 @@ impl ViewBook {
     pub(super) fn remove(&self, id: u32) {
         let mut book = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((source, _)) = book.buffers.remove(&id)
+            && source.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
             && let Backing::Committed(host) = source.backing
         {
             book.native.remove(&unsafe { host.GetGPUVirtualAddress() });
@@ -127,7 +131,7 @@ impl ViewBook {
         let (&start, id) = book.native.range(..=address).next_back()?;
         let source = &book.buffers.get(id)?.0;
         if source.heap == D3D12_HEAP_TYPE_READBACK
-            || (address - start).checked_add(u64::from(size))? > source.width
+            || (address - start).checked_add(u64::from(size))? > source.desc.Width
         {
             return None;
         }
@@ -166,12 +170,16 @@ unsafe fn create_view(
     let device = unsafe { &*parent };
     let id = unsafe { resource::generation(object, parent) }?;
     let mut words = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() });
-    if let Some(w) = &mut words
-        && w[1] == 1
-    {
-        w[9] = 0;
-        if counter.is_none() {
-            w[3] = 0
+    if let Some(w) = &mut words {
+        match (w[1], counter) {
+            (BUFFER_VIEW, None) => (w[3], w[9]) = (0, 0),
+            (BUFFER_VIEW, Some(_)) => w[9] = 0,
+            (TEXTURE2D_VIEW, None) => {
+                w[3] = 0;
+                w[8..].fill(0)
+            }
+            (TEXTURE2D_VIEW, Some(_)) => w[4..].fill(0),
+            _ => {}
         }
     }
     let shape = match counter {
@@ -207,6 +215,8 @@ pub(super) unsafe extern "system" fn create_uav(
 
 const _: () = {
     assert!(size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>() == size_of::<Words>());
+    assert!(D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 == TEXTURE2D_VIEW);
+    assert!(D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 == TEXTURE2D_VIEW);
     assert!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == size_of::<Words>());
 };
 
@@ -286,6 +296,18 @@ impl Table {
             return Some(());
         }
         let (source, shape) = device.views.resolve(record)?;
+        let is_texture = match (&source, shape) {
+            (Some(source), _) => source.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            (None, Shape::Shader(Some(words)) | Shape::Unordered(Some(words), _)) => {
+                words[1] == TEXTURE2D_VIEW
+            }
+            _ => false,
+        };
+        if is_texture {
+            self.resources
+                .extend(write_texture(device, at, source, shape, kind)?);
+            return Some(());
+        }
         let native = match (kind, shape) {
             (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, Shape::Shader(Some(words))) => {
                 let mut desc = unsafe {
@@ -309,7 +331,7 @@ impl Table {
                 let host = match source {
                     None => None,
                     Some(source) => {
-                        if offset.checked_add(len)? > source.width
+                        if offset.checked_add(len)? > source.desc.Width
                             || source.heap == D3D12_HEAP_TYPE_READBACK
                         {
                             return None;
@@ -359,9 +381,10 @@ impl Table {
                 let host = match source {
                     None => None,
                     Some(source) => {
-                        if offset.checked_add(len)? > source.width
+                        if offset.checked_add(len)? > source.desc.Width
                             || !source
-                                .flags
+                                .desc
+                                .Flags
                                 .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                         {
                             return None;
@@ -387,4 +410,122 @@ impl Table {
         self.resources.extend(native);
         Some(())
     }
+}
+
+fn write_texture(
+    device: &Device,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    source: Option<Source>,
+    shape: Shape,
+    kind: D3D12_DESCRIPTOR_RANGE_TYPE,
+) -> Option<Option<ID3D12Resource>> {
+    let desc = source.as_ref().map(|source| source.desc);
+    let host = match source.map(|source| source.backing) {
+        None => None,
+        Some(Backing::Committed(host)) => Some(host),
+        Some(Backing::Address(_)) => return None,
+    };
+    let format = |view| match &desc {
+        Some(desc) => texture::view_format(desc.Format, view),
+        None => Some(view),
+    };
+    let mips = desc.map_or(1, |desc| u32::from(desc.MipLevels));
+    match (kind, shape) {
+        (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, Shape::Shader(words)) => {
+            let view = match words {
+                Some(words) => {
+                    let mut view = unsafe {
+                        (&raw const words)
+                            .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
+                            .read_unaligned()
+                    };
+                    if view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D
+                        || !valid_mapping(view.Shader4ComponentMapping)
+                    {
+                        return None;
+                    }
+                    let range = unsafe { view.Anonymous.Texture2D };
+                    let available = mips.checked_sub(range.MostDetailedMip)?;
+                    if available == 0
+                        || range.MipLevels == 0
+                        || (range.MipLevels != u32::MAX && range.MipLevels > available)
+                        || range.PlaneSlice != 0
+                        || range.ResourceMinLODClamp.is_nan()
+                    {
+                        return None;
+                    }
+                    view.Format = format(view.Format)?;
+                    Some(view)
+                }
+                None => None,
+            };
+            let format = match view {
+                Some(view) => view.Format,
+                None => desc?.Format,
+            };
+            if !texture::supports(device, format, D3D12_FORMAT_SUPPORT1_SHADER_LOAD) {
+                return None;
+            }
+            unsafe {
+                device.host.CreateShaderResourceView(
+                    host.as_ref(),
+                    view.as_ref().map(std::ptr::from_ref),
+                    at,
+                )
+            };
+        }
+        (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, Shape::Unordered(words, 0)) => {
+            if desc.is_some_and(|desc| {
+                !desc
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            }) {
+                return None;
+            }
+            let view = match words {
+                Some(words) => {
+                    let mut view = unsafe {
+                        (&raw const words)
+                            .cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>()
+                            .read_unaligned()
+                    };
+                    if view.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D {
+                        return None;
+                    }
+                    let slice = unsafe { view.Anonymous.Texture2D };
+                    if slice.MipSlice >= mips || slice.PlaneSlice != 0 {
+                        return None;
+                    }
+                    view.Format = format(view.Format)?;
+                    Some(view)
+                }
+                None => None,
+            };
+            let format = match view {
+                Some(view) => view.Format,
+                None => desc?.Format,
+            };
+            if !texture::supports(
+                device,
+                format,
+                D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            ) {
+                return None;
+            }
+            unsafe {
+                device.host.CreateUnorderedAccessView(
+                    host.as_ref(),
+                    None::<&ID3D12Resource>,
+                    view.as_ref().map(std::ptr::from_ref),
+                    at,
+                )
+            };
+        }
+        _ => return None,
+    }
+    Some(host)
+}
+
+fn valid_mapping(mapping: u32) -> bool {
+    mapping >> 12 == 1 && (0..4).all(|channel| (mapping >> (channel * 3)) & 7 <= 5)
 }

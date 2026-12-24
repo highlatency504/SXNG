@@ -10,6 +10,8 @@ mod frame;
 mod object;
 mod queue;
 mod resource;
+mod samplers;
+mod texture;
 mod upload;
 mod views;
 

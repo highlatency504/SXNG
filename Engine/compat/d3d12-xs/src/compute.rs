@@ -5,6 +5,7 @@ use super::{
         DEVICE_CHILD, Header, IUNKNOWN, OBJECT, Vtable, pageable_interface, same_interface,
         unsupported_slots,
     },
+    samplers::{self, SamplerRecord},
     views::Table,
 };
 use std::{ffi::c_void, mem::ManuallyDrop, ptr, sync::Arc};
@@ -19,11 +20,18 @@ const PIPELINE: GUID = GUID::from_u128(0x765a30f3_f624_4c6f_a828_ace948622445);
 const COMPUTE: usize = 7;
 type Output = *mut *mut c_void;
 const MAX_VIEWS: usize = 1_000_000;
+const MAX_SAMPLERS: usize = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE as usize;
 
 struct Layout {
     host: ID3D12RootSignature,
     ranges: Vec<D3D12_DESCRIPTOR_RANGE_TYPE>,
-    offsets: Vec<usize>,
+    tables: Vec<Span>,
+}
+
+struct Span {
+    samplers: bool,
+    start: usize,
+    len: usize,
 }
 
 struct Program {
@@ -140,7 +148,8 @@ fn layout(device: &Device, nodes: u32, blob: &[u8]) -> Result<Layout, i32> {
     let params =
         unsafe { std::slice::from_raw_parts(desc.pParameters, desc.NumParameters as usize) };
     let mut ranges = Vec::new();
-    let mut offsets = Vec::new();
+    let mut sampler_count = 0;
+    let mut tables = Vec::new();
     for param in params {
         if param.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
             || param.ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL
@@ -151,34 +160,55 @@ fn layout(device: &Device, nodes: u32, blob: &[u8]) -> Result<Layout, i32> {
         if table.NumDescriptorRanges == 0 {
             return Err(E_INVALIDARG);
         }
-        let start = ranges.len();
-        offsets.push(start);
-        for range in unsafe {
+        let entries = unsafe {
             std::slice::from_raw_parts(table.pDescriptorRanges, table.NumDescriptorRanges as usize)
-        } {
-            if !matches!(
-                range.RangeType,
-                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
-                    | D3D12_DESCRIPTOR_RANGE_TYPE_UAV
-                    | D3D12_DESCRIPTOR_RANGE_TYPE_CBV
-            ) || range.NumDescriptors == 0
-                || ranges.len() + range.NumDescriptors as usize > MAX_VIEWS
+        };
+        let samplers = entries[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        let (start, limit) = if samplers {
+            (sampler_count, MAX_SAMPLERS)
+        } else {
+            (ranges.len(), MAX_VIEWS)
+        };
+        let mut len = 0;
+        for range in entries {
+            let count = range.NumDescriptors as usize;
+            let supported = if samplers {
+                range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER
+            } else {
+                matches!(
+                    range.RangeType,
+                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                        | D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                        | D3D12_DESCRIPTOR_RANGE_TYPE_CBV
+                )
+            };
+            if !supported
+                || count == 0
+                || start + len + count > limit
                 || !(range.OffsetInDescriptorsFromTableStart == u32::MAX
-                    || range.OffsetInDescriptorsFromTableStart as usize == ranges.len() - start)
+                    || range.OffsetInDescriptorsFromTableStart as usize == len)
             {
                 return Err(E_NOTIMPL);
             }
-            ranges.resize(
-                ranges.len() + range.NumDescriptors as usize,
-                range.RangeType,
-            );
+            len += count;
+            if !samplers {
+                ranges.resize(start + len, range.RangeType);
+            }
         }
+        if samplers {
+            sampler_count += len;
+        }
+        tables.push(Span {
+            samplers,
+            start,
+            len,
+        });
     }
     let host = unsafe { device.host.CreateRootSignature(nodes, blob) }.map_err(|e| e.code().0)?;
     Ok(Layout {
         host,
         ranges,
-        offsets,
+        tables,
     })
 }
 
@@ -263,14 +293,17 @@ pub(super) unsafe extern "system" fn create_pipeline(
 pub(super) struct Bindings {
     layout: Option<Arc<Layout>>,
     program: Option<Arc<Program>>,
-    heap: Option<BoundHeap>,
+    views: Option<BoundHeap>,
+    samplers: Option<BoundHeap>,
     handles: Vec<usize>,
 }
 
 pub(super) struct Dispatch {
     program: Arc<Program>,
     table: Table,
-    step: u64,
+    samplers: Option<ID3D12DescriptorHeap>,
+    view_step: u64,
+    sampler_step: u64,
 }
 
 impl Bindings {
@@ -300,7 +333,7 @@ impl Bindings {
             .as_ref()
             .is_some_and(|previous| Arc::ptr_eq(previous, layout))
         {
-            self.handles = vec![0; layout.offsets.len()];
+            self.handles = vec![0; layout.tables.len()];
             self.layout = Some(layout.clone());
         }
         Some(())
@@ -312,22 +345,40 @@ impl Bindings {
         count: u32,
         objects: *const *mut c_void,
     ) -> Option<()> {
-        let heap = match count {
-            0 => None,
-            1 if !objects.is_null() && objects.is_aligned() => {
-                Some(unsafe { BoundHeap::acquire(parent, objects.read()) }?)
+        if count > 2 || (count != 0 && (objects.is_null() || !objects.is_aligned())) {
+            return None;
+        }
+        let (mut views, mut samplers) = (None, None);
+        for index in 0..count as usize {
+            let heap = unsafe { BoundHeap::acquire(parent, objects.add(index).read()) }?;
+            let slot = if heap.is_sampler() {
+                &mut samplers
+            } else {
+                &mut views
+            };
+            if slot.replace(heap).is_some() {
+                return None;
             }
-            _ => return None,
-        };
-        if self.heap != heap {
+        }
+        if self.views != views || self.samplers != samplers {
             self.handles.fill(0)
         }
-        self.heap = heap;
+        self.views = views;
+        self.samplers = samplers;
         Some(())
     }
 
+    fn heap(&self, samplers: bool) -> Option<&BoundHeap> {
+        if samplers {
+            self.samplers.as_ref()
+        } else {
+            self.views.as_ref()
+        }
+    }
+
     pub(super) fn table(&mut self, slot: u32, start: usize) -> Option<()> {
-        self.heap.as_ref()?;
+        let span = self.layout.as_ref()?.tables.get(slot as usize)?;
+        self.heap(span.samplers)?;
         *self.handles.get_mut(slot as usize)? = start;
         Some(())
     }
@@ -338,26 +389,29 @@ impl Bindings {
         if !Arc::ptr_eq(layout, &program.layout) {
             return None;
         }
-        let heap = self.heap.as_ref()?;
-        let mut records = Vec::with_capacity(layout.ranges.len());
-        for (i, &handle) in self.handles.iter().enumerate() {
-            let end = layout
-                .offsets
-                .get(i + 1)
-                .copied()
-                .unwrap_or(layout.ranges.len());
-            records.extend(heap.records(handle, end - layout.offsets[i])?);
+        let mut views = Vec::with_capacity(layout.ranges.len());
+        let mut sampled: Vec<SamplerRecord> = Vec::new();
+        for (&handle, span) in self.handles.iter().zip(&layout.tables) {
+            let heap = self.heap(span.samplers)?;
+            if span.samplers {
+                sampled.extend(heap.records::<4>(handle, span.len)?);
+            } else {
+                views.extend(heap.records::<8>(handle, span.len)?);
+            }
         }
-        let table = Table::build(device, &records, &layout.ranges)?;
-        let step = unsafe {
-            device
-                .host
-                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        let table = Table::build(device, &views, &layout.ranges)?;
+        let samplers = if sampled.is_empty() {
+            None
+        } else {
+            Some(samplers::native_heap(device, &sampled)?)
         };
+        let step = |kind| u64::from(unsafe { device.host.GetDescriptorHandleIncrementSize(kind) });
         Some(Dispatch {
             program: program.clone(),
             table,
-            step: u64::from(step),
+            samplers,
+            view_step: step(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            sampler_step: step(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
         })
     }
 }
@@ -372,13 +426,26 @@ impl Dispatch {
         unsafe {
             list.SetPipelineState(&self.program.host);
             list.SetComputeRootSignature(&layout.host);
-            list.SetDescriptorHeaps(&[Some(self.table.heap.clone())]);
-            let base = self.table.heap.GetGPUDescriptorHandleForHeapStart().ptr;
-            for (slot, &offset) in layout.offsets.iter().enumerate() {
+            let views = Some(self.table.heap.clone());
+            match &self.samplers {
+                Some(samplers) => list.SetDescriptorHeaps(&[views, Some(samplers.clone())]),
+                None => list.SetDescriptorHeaps(&[views]),
+            }
+            let view_base = self.table.heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            let sampler_base = self
+                .samplers
+                .as_ref()
+                .map_or(0, |heap| heap.GetGPUDescriptorHandleForHeapStart().ptr);
+            for (slot, span) in layout.tables.iter().enumerate() {
+                let (base, step) = if span.samplers {
+                    (sampler_base, self.sampler_step)
+                } else {
+                    (view_base, self.view_step)
+                };
                 list.SetComputeRootDescriptorTable(
                     slot as u32,
                     D3D12_GPU_DESCRIPTOR_HANDLE {
-                        ptr: base + offset as u64 * self.step,
+                        ptr: base + span.start as u64 * step,
                     },
                 );
             }

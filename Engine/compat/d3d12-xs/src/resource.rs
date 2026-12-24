@@ -5,10 +5,10 @@ use windows::{
         D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_HEAP_FLAG_NONE,
         D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
         D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ID3D12Resource,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Resource,
     },
     core::PCWSTR,
 };
@@ -20,6 +20,7 @@ use windows_sys::{
 use super::{
     device::{Device, DeviceRef},
     object::{Header, RESOURCE, Vtable, pageable_interface, unsupported_slot, unsupported_slots},
+    texture,
 };
 
 const RESOURCE_IID: GUID = GUID::from_u128(0x696442be_a72e_4059_bc79_5b5c98040fad);
@@ -37,7 +38,7 @@ pub(super) enum Backing {
 }
 
 #[repr(C)]
-struct Buffer {
+struct Resource {
     object: Header<32>,
     generation: u32,
     backing: Backing,
@@ -46,7 +47,7 @@ struct Buffer {
     parent: DeviceRef,
 }
 
-impl Drop for Buffer {
+impl Drop for Resource {
     fn drop(&mut self) {
         unsafe { &*self.parent.as_ptr() }
             .views
@@ -58,25 +59,50 @@ pub(super) unsafe fn generation(object: *const c_void, parent: *mut Device) -> O
     if object.is_null() {
         return Some(0);
     }
-    unsafe { buffer_for_copy(object, parent, 0, 0) }.map(|buffer| buffer.generation)
+    unsafe { acquire(object, parent) }.map(|resource| resource.generation)
 }
 
-pub(super) unsafe fn transition_buffer<'a>(
+pub(super) unsafe fn transition_target<'a>(
     object: *const c_void,
     parent: *mut Device,
+    subresource: u32,
 ) -> Option<&'a ID3D12Resource> {
-    let buffer = unsafe { buffer_for_copy(object, parent, 0, 0) }?;
-    if buffer.heap.Type != D3D12_HEAP_TYPE_DEFAULT {
+    let resource = unsafe { acquire(object, parent) }?;
+    let count = if resource.is_buffer() {
+        1
+    } else {
+        texture::subresource_count(&resource.desc)
+    };
+    if resource.heap.Type != D3D12_HEAP_TYPE_DEFAULT
+        || !(subresource == u32::MAX || subresource < count)
+    {
         return None;
     }
-    match &buffer.backing {
+    match &resource.backing {
         Backing::Committed(host) => Some(host),
         Backing::Address(_) => None,
     }
 }
 
+pub(super) unsafe fn copy_texture<'a>(
+    object: *const c_void,
+    parent: *mut Device,
+) -> Option<(&'a ID3D12Resource, &'a D3D12_RESOURCE_DESC)> {
+    let resource = unsafe { acquire(object, parent) }?;
+    match &resource.backing {
+        Backing::Committed(host) if !resource.is_buffer() => Some((host, &resource.desc)),
+        _ => None,
+    }
+}
+
+impl Resource {
+    fn is_buffer(&self) -> bool {
+        self.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+    }
+}
+
 const _: () = {
-    assert!(std::mem::offset_of!(Buffer, object) == 0);
+    assert!(std::mem::offset_of!(Resource, object) == 0);
     assert!(size_of::<D3D12_RESOURCE_DESC>() == 56);
     assert!(std::mem::offset_of!(D3D12_RESOURCE_DESC, Width) == 0x10);
     assert!(size_of::<D3D12_HEAP_PROPERTIES>() == 20);
@@ -134,6 +160,22 @@ pub(super) unsafe extern "system" fn create_committed(
         return E_INVALIDARG;
     }
     let (heap, desc) = unsafe { (&*heap, &*desc) };
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && heap_flags == D3D12_HEAP_FLAG_NONE.0
+        && clear.is_null()
+    {
+        let device = unsafe { &*parent };
+        if let Err(error) = texture::validate(device, heap.Type, desc, state) {
+            return error;
+        }
+        let host = match committed_native(device, heap, desc, D3D12_RESOURCE_STATES(state)) {
+            Ok(host) => host,
+            Err(error) => return error,
+        };
+        let mut desc = *desc;
+        desc.MipLevels = unsafe { host.GetDesc() }.MipLevels;
+        return unsafe { publish(parent, desc, *heap, Backing::Committed(host), out) };
+    }
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
         || (desc.Flags != D3D12_RESOURCE_FLAG_NONE
             && !(heap.Type == D3D12_HEAP_TYPE_DEFAULT
@@ -265,7 +307,7 @@ unsafe fn publish(
     else {
         return E_FAIL;
     };
-    let buffer = Box::new(Buffer {
+    let buffer = Box::new(Resource {
         object: Header::new(&VTABLE),
         generation,
         backing,
@@ -277,19 +319,24 @@ unsafe fn publish(
     S_OK
 }
 
+unsafe fn acquire<'a>(object: *const c_void, parent: *mut Device) -> Option<&'a Resource> {
+    let table = object.cast::<*const Vtable<32>>();
+    if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
+        return None;
+    }
+    let resource = unsafe { &*object.cast::<Resource>() };
+    (resource.parent.as_ptr() == parent).then_some(resource)
+}
+
 unsafe fn buffer_for_copy<'a>(
     object: *const c_void,
     parent: *mut Device,
     offset: u64,
     bytes: u64,
-) -> Option<&'a Buffer> {
-    let table = object.cast::<*const Vtable<32>>();
-    if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
-        return None;
-    }
-    let buffer = unsafe { &*object.cast::<Buffer>() };
+) -> Option<&'a Resource> {
+    let buffer = unsafe { acquire(object, parent) }?;
     let end = offset.checked_add(bytes)?;
-    (buffer.parent.as_ptr() == parent && end <= buffer.desc.Width).then_some(buffer)
+    (buffer.is_buffer() && end <= buffer.desc.Width).then_some(buffer)
 }
 
 pub(super) unsafe fn copy_destination<'a>(
@@ -300,7 +347,14 @@ pub(super) unsafe fn copy_destination<'a>(
 ) -> Option<&'a ID3D12Resource> {
     let buffer = unsafe { buffer_for_copy(object, parent, offset, bytes) }?;
     match &buffer.backing {
-        Backing::Committed(host) if buffer.heap.Type == D3D12_HEAP_TYPE_READBACK => Some(host),
+        Backing::Committed(host)
+            if matches!(
+                buffer.heap.Type,
+                D3D12_HEAP_TYPE_READBACK | D3D12_HEAP_TYPE_DEFAULT
+            ) =>
+        {
+            Some(host)
+        }
         _ => None,
     }
 }
@@ -331,7 +385,11 @@ pub(super) unsafe fn copy_source<'a>(
     }
 }
 
-unsafe extern "system" fn query(this: *mut Buffer, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+unsafe extern "system" fn query(
+    this: *mut Resource,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
     let result = unsafe { validate_request(iid, out) };
     if result != S_OK {
         return result;
@@ -343,11 +401,11 @@ unsafe extern "system" fn query(this: *mut Buffer, iid: *const GUID, out: *mut *
     S_OK
 }
 
-unsafe extern "system" fn retain(this: *const Buffer) -> u32 {
+unsafe extern "system" fn retain(this: *const Resource) -> u32 {
     unsafe { (*this).object.retain() }
 }
 
-unsafe extern "system" fn release(this: *mut Buffer) -> u32 {
+unsafe extern "system" fn release(this: *mut Resource) -> u32 {
     let remaining = unsafe { (*this).object.release() };
     if remaining == 0 {
         drop(unsafe { Box::from_raw(this) });
@@ -355,7 +413,7 @@ unsafe extern "system" fn release(this: *mut Buffer) -> u32 {
     remaining
 }
 
-unsafe extern "system" fn rename(this: *const Buffer, name: *const u16) -> i32 {
+unsafe extern "system" fn rename(this: *const Resource, name: *const u16) -> i32 {
     if name.is_null() {
         return E_INVALIDARG;
     }
@@ -368,7 +426,7 @@ unsafe extern "system" fn rename(this: *const Buffer, name: *const u16) -> i32 {
 }
 
 unsafe extern "system" fn get_device(
-    this: *const Buffer,
+    this: *const Resource,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -387,7 +445,7 @@ unsafe fn valid_range(range: *const D3D12_RANGE, width: u64) -> bool {
 }
 
 unsafe extern "system" fn map(
-    this: *const Buffer,
+    this: *const Resource,
     subresource: u32,
     range: *const D3D12_RANGE,
     out: *mut *mut c_void,
@@ -399,7 +457,8 @@ unsafe extern "system" fn map(
         unsafe { out.write(ptr::null_mut()) };
     }
     let buffer = unsafe { &*this };
-    if subresource != 0 || !unsafe { valid_range(range, buffer.desc.Width) } {
+    if !buffer.is_buffer() || subresource != 0 || !unsafe { valid_range(range, buffer.desc.Width) }
+    {
         return E_INVALIDARG;
     }
     match &buffer.backing {
@@ -430,9 +489,14 @@ unsafe extern "system" fn map(
     }
 }
 
-unsafe extern "system" fn unmap(this: *const Buffer, subresource: u32, range: *const D3D12_RANGE) {
+unsafe extern "system" fn unmap(
+    this: *const Resource,
+    subresource: u32,
+    range: *const D3D12_RANGE,
+) {
     let buffer = unsafe { &*this };
-    if subresource != 0 || !unsafe { valid_range(range, buffer.desc.Width) } {
+    if !buffer.is_buffer() || subresource != 0 || !unsafe { valid_range(range, buffer.desc.Width) }
+    {
         unsupported_slot::<RESOURCE, 9>();
     }
     if let Backing::Committed(host) = &buffer.backing {
@@ -440,13 +504,13 @@ unsafe extern "system" fn unmap(this: *const Buffer, subresource: u32, range: *c
     }
 }
 
-unsafe extern "system" fn get_desc(this: *const Buffer, out: *mut D3D12_RESOURCE_DESC) {
+unsafe extern "system" fn get_desc(this: *const Resource, out: *mut D3D12_RESOURCE_DESC) {
     if !out.is_null() && out.is_aligned() {
         unsafe { out.write((*this).desc) };
     }
 }
 
-unsafe extern "system" fn gpu_address(this: *const Buffer) -> u64 {
+unsafe extern "system" fn gpu_address(this: *const Resource) -> u64 {
     match &unsafe { &*this }.backing {
         Backing::Committed(host) => unsafe { host.GetGPUVirtualAddress() },
         Backing::Address(address) => *address as u64,
@@ -454,7 +518,7 @@ unsafe extern "system" fn gpu_address(this: *const Buffer) -> u64 {
 }
 
 unsafe extern "system" fn get_heap_properties(
-    this: *const Buffer,
+    this: *const Resource,
     heap: *mut D3D12_HEAP_PROPERTIES,
     flags: *mut i32,
 ) -> i32 {
