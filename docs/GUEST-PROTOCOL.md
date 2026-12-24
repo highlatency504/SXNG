@@ -6,7 +6,7 @@
 
 The [compatibility modules](COMPATIBILITY-ABI.md) are distributed in the directory of `sxng-runner.exe`. An EXE guest inherits that directory as its DLL directory through `SetDllDirectoryW`, and the runner clears the setting as soon as the process exists. Windows then searches the guest directory, the runner directory, the system directories and the absolute entries of `PATH`. A module beside the guest therefore takes precedence over the one supplied by SXNG. The guest's current directory is its own directory, and Windows omits it as a separate search step while a DLL directory is set.
 
-`sxng-runner link <guest.exe|guest.dll>` reports the import graph without executing the image. Each entry of `modules` holds `name`, `importedBy`, `source`, `missingSymbols` and, for a file that cannot be parsed, `unreadable`.
+`sxng-runner link <guest.exe|guest.dll>` reports the import graph without executing the image. Each entry of `modules` holds `name`, `importedBy`, `source`, `delayed`, `missingSymbols` and, for a file that cannot be parsed, `unreadable`.
 
 | Source | Meaning |
 | --- | --- |
@@ -17,7 +17,7 @@ The [compatibility modules](COMPATIBILITY-ABI.md) are distributed in the directo
 | `apiSet` | API set contract resolved by Windows; its symbols are not checked |
 | `missing` | Not found |
 
-Imports of application and compatibility modules are followed. Those of other modules are not. The report reads static import and export tables, so delay-loaded and dynamically requested modules, forwarder targets, manifests and the known DLL list are outside its scope. The analysis accepts at most 1,024 module references and 65,536 symbols per image.
+Imports of application and compatibility modules are followed. Those of other modules are not. `delayed` marks delay-loaded modules and everything reached only through them; Windows does not need them to start the guest, so load diagnostics omit them. The report reads import, delay import and export tables, so dynamically requested modules, forwarder targets, manifests and the known DLL list are outside its scope. The analysis accepts at most 1,024 module references and 65,536 symbols per image.
 
 When Windows cannot load a guest, the runner exits with code 7 and phase `load`. The message contains the Windows status and up to 16 missing modules, unusable files or missing symbols, each with the module that requires it. The runner sets `SEM_FAILCRITICALERRORS`, which the guest inherits, so a load failure returns to the caller instead of opening a dialog. A guest that ends before completing the protocol for another reason produces code 10 with its exit status.
 

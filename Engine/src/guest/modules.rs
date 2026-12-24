@@ -42,6 +42,7 @@ pub(crate) struct LinkedModule {
     name: String,
     imported_by: String,
     source: Source,
+    delayed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     unreadable: Option<String>,
     missing_symbols: Vec<String>,
@@ -108,7 +109,11 @@ pub(super) fn explain(path: &Path, kind: ImageKind) -> String {
         Ok(linked) => linked,
         Err(error) => return format!("its imports could not be read: {error}"),
     };
-    let problems: Vec<_> = linked.iter().filter_map(LinkedModule::problem).collect();
+    let problems: Vec<_> = linked
+        .iter()
+        .filter(|module| !module.delayed)
+        .filter_map(LinkedModule::problem)
+        .collect();
     if problems.is_empty() {
         return "no missing import was identified".to_owned();
     }
@@ -126,9 +131,9 @@ pub(super) fn link(path: &Path, kind: ImageKind) -> Result<Vec<LinkedModule>, In
     })?;
     let mut linked = Vec::new();
     let mut visited = HashSet::new();
-    let mut pending = VecDeque::from([(path.to_owned(), file_name(path))]);
+    let mut pending = VecDeque::from([(path.to_owned(), file_name(path), false)]);
     let mut root = true;
-    while let Some((path, importer)) = pending.pop_front() {
+    while let Some((path, importer, deferred)) = pending.pop_front() {
         let imported = match open(&path).and_then(pe::imported_modules) {
             Ok(imported) => imported,
             Err(error) if root => return Err(error),
@@ -142,6 +147,7 @@ pub(super) fn link(path: &Path, kind: ImageKind) -> Result<Vec<LinkedModule>, In
                     reason: "module graph exceeds the limit",
                 });
             }
+            let delayed = deferred || module.delayed;
             let (source, location) = search.find(&module.name);
             let exported = location
                 .as_deref()
@@ -153,14 +159,15 @@ pub(super) fn link(path: &Path, kind: ImageKind) -> Result<Vec<LinkedModule>, In
             };
             if let Some(location) = location
                 && matches!(source, Source::Application | Source::Compatibility)
-                && visited.insert(module.name.to_ascii_lowercase())
+                && visited.insert((module.name.to_ascii_lowercase(), delayed))
             {
-                pending.push_back((location, module.name.clone()));
+                pending.push_back((location, module.name.clone(), delayed));
             }
             linked.push(LinkedModule {
                 name: module.name,
                 imported_by: importer.clone(),
                 source,
+                delayed,
                 unreadable,
                 missing_symbols,
             });

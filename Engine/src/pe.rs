@@ -10,6 +10,7 @@ pub use linkage::{ImportedModule, Symbol, exported_symbols, imported_modules};
 
 const IMPORT_DIRECTORY: usize = 1;
 const TLS_DIRECTORY: usize = 9;
+const DELAY_IMPORT_DIRECTORY: usize = 13;
 const IMPORT_DESCRIPTOR_SIZE: usize = 20;
 const TLS_DIRECTORY_SIZE: usize = 40;
 const MAX_IMPORTS: u32 = 4096;

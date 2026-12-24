@@ -1,12 +1,14 @@
 use std::{collections::HashSet, fmt, fs::File};
 
 use super::{
-    IMPORT_DESCRIPTOR_SIZE, IMPORT_DIRECTORY, InspectError, MAX_IMPORTS, MAX_MODULE_NAME_BYTES,
-    image::Image, invalid, u16_at, u32_at,
+    DELAY_IMPORT_DIRECTORY, IMPORT_DESCRIPTOR_SIZE, IMPORT_DIRECTORY, InspectError, MAX_IMPORTS,
+    MAX_MODULE_NAME_BYTES, image::Image, invalid, u16_at, u32_at,
 };
 
 const EXPORT_DIRECTORY: usize = 0;
 const EXPORT_DIRECTORY_SIZE: usize = 40;
+const DELAY_DESCRIPTOR_SIZE: usize = 32;
+const DELAY_RVA_ATTRIBUTE: u32 = 1;
 const MAX_SYMBOLS: u32 = 1 << 16;
 const MAX_SYMBOL_NAME_BYTES: usize = 4096;
 const ORDINAL_FLAG: u64 = 1 << 63;
@@ -28,18 +30,24 @@ impl fmt::Display for Symbol {
 
 pub struct ImportedModule {
     pub name: String,
+    pub delayed: bool,
     pub symbols: Vec<Symbol>,
 }
 
 pub fn imported_modules(file: File) -> Result<Vec<ImportedModule>, InspectError> {
     let (mut image, _) = Image::read(file, None)?;
     let mut remaining = MAX_SYMBOLS;
-    import_descriptors(&mut image)?
-        .into_iter()
-        .map(|descriptor| {
+    let immediate = import_descriptors(&mut image)?;
+    let delayed = delay_descriptors(&mut image)?;
+    let immediate = immediate.into_iter().map(|descriptor| (descriptor, false));
+    let delayed = delayed.into_iter().map(|descriptor| (descriptor, true));
+    immediate
+        .chain(delayed)
+        .map(|(descriptor, delayed)| {
             Ok(ImportedModule {
                 symbols: symbols(&mut image, descriptor.thunks, &mut remaining)?,
                 name: descriptor.name,
+                delayed,
             })
         })
         .collect()
@@ -119,6 +127,35 @@ pub(super) fn import_descriptors(image: &mut Image) -> Result<Vec<ImportDescript
     Err(invalid(
         "imports",
         "import table has no terminator within its size and descriptor limit",
+    ))
+}
+
+fn delay_descriptors(image: &mut Image) -> Result<Vec<ImportDescriptor>, InspectError> {
+    let phase = "delayImports";
+    let Some((rva, size)) = image.directory(DELAY_IMPORT_DIRECTORY, phase)? else {
+        return Ok(Vec::new());
+    };
+    let mut descriptors = Vec::new();
+    for index in 0..(size / DELAY_DESCRIPTOR_SIZE as u32).min(MAX_IMPORTS + 1) {
+        let entry = element(rva, index, DELAY_DESCRIPTOR_SIZE as u32, phase)?;
+        let descriptor = image.read_rva::<DELAY_DESCRIPTOR_SIZE>(entry, phase)?;
+        if descriptor.iter().all(|&byte| byte == 0) {
+            return Ok(descriptors);
+        }
+        if index == MAX_IMPORTS {
+            break;
+        }
+        if u32_at(&descriptor, 0) & DELAY_RVA_ATTRIBUTE == 0 {
+            return Err(invalid(phase, "delay import descriptor does not use RVAs"));
+        }
+        descriptors.push(ImportDescriptor {
+            name: text::<MAX_MODULE_NAME_BYTES>(image, u32_at(&descriptor, 4), phase)?,
+            thunks: u32_at(&descriptor, 16),
+        });
+    }
+    Err(invalid(
+        phase,
+        "delay import table has no terminator within its size and descriptor limit",
     ))
 }
 
