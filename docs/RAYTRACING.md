@@ -39,7 +39,7 @@ An instance description is 64 bytes: a row-major 3×4 transform, then a word wit
 
 `host::inactive_structure` records the build of the inactive structure: one degenerate triangle in buffers owned by the returned value, which the device keeps for its lifetime. The inactive structure avoids null structure addresses, which a host implementation tested here did not accept.
 
-The rewritten descriptions are written to host memory and the top-level build reads them there (`Build::with_instances`). This path reads guest descriptions on the CPU; descriptions produced by GPU work need a GPU rewrite pass.
+The rewritten descriptions are written to host memory and the top-level build reads them there (`Build::with_instances`). For descriptions in GPU memory, `Registry::bottom_table` returns every bottom-level structure as a guest-to-host address pair sorted by guest address, with the blocks they lie in, and `rewrite::Rewriter` records a compute pass that copies the descriptions to a host buffer and replaces each structure address by binary search, with the same rule for unknown addresses. The pass is compiled at run time with the in-box FXC compiler for `cs_5_1`; its table entries are four 32-bit words (guest low, guest high, host low, host high) and descriptions are read and written 16-byte aligned. A top level built this way holds every block of the table.
 
 ## Lifetime
 
@@ -58,6 +58,7 @@ The registry is not synchronized internally. Its owner, the graphics device adap
 | `record_compacted_sizes` | Records the compacted size of each 256-byte aligned source structure as a u64 at an 8-byte aligned destination, followed by a UAV barrier. |
 | `structure_buffer` | Default-heap buffer with unordered access in the acceleration structure state. |
 | `inactive_structure` | Inactive structure for unknown instance references. |
+| `rewrite::Rewriter::record` | Records the GPU instance rewrite followed by a UAV barrier; the destination must then move to a state the top-level build can read. |
 | `read_inputs` | Unsafe: the inputs and every geometry description they name must be readable during the call. |
 
 ## Verification and limitations

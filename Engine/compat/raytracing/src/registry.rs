@@ -258,6 +258,20 @@ impl<B> Registry<B> {
         rewrite
     }
 
+    pub fn bottom_table(&self) -> (Vec<[u64; 2]>, Holds<B>) {
+        let mut holds = Vec::new();
+        let table = self
+            .structures
+            .iter()
+            .filter(|(_, structure)| structure.kind == Kind::Bottom)
+            .map(|(guest, structure)| {
+                push_unique(&mut holds, &structure.block);
+                [*guest, structure.host]
+            })
+            .collect();
+        (table, holds)
+    }
+
     pub fn holds_of(&self, address: u64) -> Result<Holds<B>, Error> {
         let structure = self
             .structures
