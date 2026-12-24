@@ -49,12 +49,22 @@ The suite requires Windows x64 and Python 3.11 or later. When Visual Studio with
 | P07 | Focus loss releases keyboard and mouse and keeps background controller input. |
 | P08 | Invalid profiles and sessions without assigned keys. |
 | P09 | Host source lifecycle with raw input. |
+| H01 | Wired DualSense and DualShock 4 reports: every button, direction, stick range and trigger. |
+| H02 | Short and extended Bluetooth reports and unknown report identifiers. |
+| H03 | USB wireless adapter with and without a controller. |
+| H04 | Slot assignment, removal and reconnection with several controllers. |
+| H05 | Vibration reports for both models, wired and wireless, including the checksum. |
+| H06 | Vibration refresh, focus and release with the hub. |
+| H07 | A PlayStation controller with a profile and keyboard. |
+| H08 | Unsupported products, invalid paths and source rules. |
 | S01 | The runner profile reaches the guest and unsupported key names are reported. |
 | S02 | Sessions without a profile are unchanged, including when the variable is inherited. |
 | S03 | Effective profile in the session report. |
 | S04 | Rejected documents, before the data directory is touched. |
 | S05 | Command line rules. |
 | S06 | Real keyboard and mouse events, pointer confinement and its release. |
+
+H01 to H08 connect a message pipe that supplies and receives raw reports, so they cover the production transport without a controller. They do not cover device discovery, which H08 and I15 only exercise for lifecycle.
 
 S06 is skipped unless `check_session.py` receives `--desktop`, because it takes the foreground and moves the pointer for about one second.
 
@@ -70,8 +80,8 @@ The latency in I08 includes the Python callback transition. The paced phase is t
 
 ## Results
 
-Windows 11 x64, Rust 1.98.1, Python 3.13.1, Release build, five runs: all 31 adapter cases passed. S01 to S05 passed and S06 was not run. The paced 1 kHz delivery latency was p50 62-76 µs, p95 91-96 µs, p99 105-141 µs and maximum 165-456 µs.
+Windows 11 x64, Rust 1.98.1, Python 3.13.1, Release build, five runs: all 39 adapter cases passed. S01 to S05 passed and S06 was not run. The paced 1 kHz delivery latency was p50 68-71 µs, p95 92-96 µs, p99 107-124 µs and maximum 153-255 µs.
 
 ## Limitations
 
-Host XInput sampling depends on the connected hardware and is covered only by the lifecycle cases. The suite does not measure input from a real controller or the latency of the guest's own frame loop.
+Host XInput sampling depends on the connected hardware and is covered only by the lifecycle cases. The preference for XInput over PlayStation controllers in the host source is not covered either. The suite does not measure input from a real controller or the latency of the guest's own frame loop.
