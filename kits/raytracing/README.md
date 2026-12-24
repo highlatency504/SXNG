@@ -11,7 +11,7 @@ From the laboratory root, on Windows x64 with rustup, the MSVC linker, the Windo
 ./kits/raytracing/check.ps1 -SxngRoot ../SXNG -Warp
 ```
 
-The script compiles `trace.hlsl` with the newest Windows SDK `dxc.exe` (`-Dxc` selects another) for `cs_6_5`, generates a Cargo manifest from `Cargo.toml.in` with the product path, checks formatting, runs Clippy with `-D warnings` and builds with the product toolchain and the locked dependencies in the ignored `target/` directory. The driver runs for up to 120 seconds in a `runs/` directory that is removed afterward. It prints one line per case and returns a nonzero exit code on any failure. The default variant uses the high-performance hardware adapter; `-Warp` uses WARP.
+The script compiles the `main` and `boxes_main` entries of `trace.hlsl` with the newest Windows SDK `dxc.exe` (`-Dxc` selects another) for `cs_6_5`, generates a Cargo manifest from `Cargo.toml.in` with the product path, checks formatting, runs Clippy with `-D warnings` and builds with the product toolchain and the locked dependencies in the ignored `target/` directory. The driver runs for up to 120 seconds in a `runs/` directory that is removed afterward. It prints one line per case and returns a nonzero exit code on any failure. The default variant uses the high-performance hardware adapter; `-Warp` uses WARP.
 
 ## Cases
 
@@ -24,16 +24,18 @@ The script compiles `trace.hlsl` with the newest Windows SDK `dxc.exe` (`-Dxc` s
 | P05 | The bottom block is released while a top level holds it, then the top and copy blocks while a trace is in flight. All three host buffers remain until the fence completes, the trace result is unchanged, and all are released after `complete`. |
 | P06 | A clone copy of the quad replaces one instance's structure, and the pair is updated in place after one triangle moves. The rebuilt scene matches the moved reference; four rays change. |
 | P07 | Tiers map to their features; missing features return `E_NOTIMPL`. |
+| P09 | The quad's compacted size is emitted on the GPU, read back and used to compact it into another block; the scene rebuilt over the compacted copy gives the P03 results. Compacting the pair, built without allow compaction, is refused. |
+| P10 | A bottom level of two procedural boxes in two instances. The `boxes_main` entry intersects each candidate box along the ray and commits procedural hits; 28 hits and 164 misses match the CPU reference with exact instance and primitive indices and `t` within 1e-4. |
 | P08 | Reports the host tier. A forced unsupported tier returns zero prebuild sizes and refuses builds; without inline queries the trace cases are skipped with an explicit result. |
 
 ## Scene and address model
 
 Guest addresses for geometry, scratch, instance descriptions and three structure blocks are fixed constants. Geometry and scratch translate to host buffers through the driver's address space, structure blocks through the registry, and rewritten instance descriptions are written to an upload buffer. The quad is built with fast trace and compaction allowed; the pair allows updates. Builds share one scratch buffer and the crate records a UAV barrier after each build or copy.
 
-The result buffer holds two `uint4` per ray: hit flag, instance ID, instance index and primitive index; then geometry index, `t` and the two barycentrics as raw bits. The CPU reference transforms each triangle to world space in double precision and intersects the axis-aligned rays in the plane.
+The root signature adds a fifth parameter, a root SRV for the box bounds (24 bytes each: minimum then maximum). The result buffer holds two `uint4` per ray: hit kind (1 triangle, 2 procedural), instance ID, instance index and primitive index; then geometry index, `t` and the two barycentrics as raw bits. The CPU reference transforms each triangle to world space in double precision and intersects the axis-aligned rays in the plane.
 
 ## Results
 
-On Windows 11 x64 with Rust 1.98.1 and DXC from Windows SDK 10.0.26100, all eight cases passed on an NVIDIA GeForce RTX 4060 (driver 32.0.16.2140) and on WARP, both reporting tier 1.1. WARP terminated with an access violation while building a top level with a null instance structure address; the inactive structure replaced null addresses and both adapters pass.
+On Windows 11 x64 with Rust 1.98.1 and DXC from Windows SDK 10.0.26100, cases P01 to P08 passed on an NVIDIA GeForce RTX 4060 (driver 32.0.16.2140) and all ten passed on WARP, both reporting tier 1.1. WARP terminated with an access violation while building a top level with a null instance structure address; the inactive structure replaced null addresses and both adapters pass.
 
-Procedural box traversal, ray dispatch state objects, compacted size queries and GPU-produced instance descriptions are not covered yet.
+Ray dispatch state objects, indirect dispatch and GPU-produced instance descriptions are not covered yet.

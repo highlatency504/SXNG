@@ -39,6 +39,9 @@ Copy-Item -LiteralPath (Join-Path $kit 'Cargo.lock') -Destination (Join-Path $bu
 $shader = Join-Path $build 'trace.cso'
 & $Dxc -nologo -T cs_6_5 -E main -Fo $shader (Join-Path $kit 'trace.hlsl')
 if ($LASTEXITCODE) { throw 'DXC compilation failed' }
+$boxShader = Join-Path $build 'boxes.cso'
+& $Dxc -nologo -T cs_6_5 -E boxes_main -Fo $boxShader (Join-Path $kit 'trace.hlsl')
+if ($LASTEXITCODE) { throw 'DXC compilation failed' }
 
 $manifest = Join-Path $build 'Cargo.toml'
 $target = 'x86_64-pc-windows-msvc'
@@ -60,7 +63,7 @@ try {
     $start.FileName = Join-Path $kit "target/$target/release/sxng-raytracing-lab.exe"
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $run.FullName
-    $start.Arguments = '--shader "' + $shader + '"'
+    $start.Arguments = '--shader "' + $shader + '" --boxes "' + $boxShader + '"'
     if ($Warp) { $start.Arguments += ' --warp' }
     $child = [Diagnostics.Process]::Start($start)
     try {

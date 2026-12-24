@@ -5,8 +5,8 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Weak};
 use sxng_raytracing::Error;
 use sxng_raytracing::build::{
-    AddressSpace, Build, Geometry, Kind, Level, STRUCTURE_ALIGNMENT, Shape, Strided, Triangles,
-    flags, format,
+    AddressSpace, Boxes, Build, Geometry, Kind, Level, STRUCTURE_ALIGNMENT, Shape, Strided,
+    Triangles, flags, format,
 };
 use sxng_raytracing::capability::{Feature, Prebuild, Support, Tier};
 use sxng_raytracing::host::{self, Copy, Target};
@@ -29,6 +29,16 @@ const SMALL_VERTICES: u64 = 512;
 const SMALL_TRANSFORM: u64 = 768;
 const CORNER_VERTICES: u64 = 1024;
 const GEOMETRY_BYTES: u64 = 4096;
+const BOX_DATA: u64 = 1280;
+const GUEST_BOX_INSTANCES: u64 = GUEST_INSTANCES + 0x1000;
+const BOX_AT: u64 = GUEST_BOTTOM + 0xc_0000;
+const BOX_TOP_AT: u64 = GUEST_TOP + 0x8_0000;
+const COMPACT_AT: u64 = GUEST_COPY + 0x8_0000;
+const BOXES: [[f32; 6]; 2] = [
+    [-0.6, -0.6, 0.0, 0.6, 0.6, 0.5],
+    [1.0, -1.3, 0.2, 1.7, -0.4, 0.6],
+];
+const BOX_PLACEMENTS: [(u32, [f32; 3]); 2] = [(70, [0.2, 0.1, 4.0]), (80, [2.3, 0.9, 6.0])];
 const T_TOLERANCE: f64 = 1e-4;
 const WEIGHT_TOLERANCE: f64 = 1e-3;
 const EDGE_MARGIN: f64 = 1e-3;
@@ -316,6 +326,7 @@ fn geometry_bytes(corner: &[Vertex; 3]) -> Vec<u8> {
     put(SMALL_VERTICES, &floats(SMALL.as_flattened()));
     put(SMALL_TRANSFORM, &floats(&SMALL_MATRIX));
     put(CORNER_VERTICES, &floats(corner.as_flattened()));
+    put(BOX_DATA, &floats(BOXES.as_flattened()));
     bytes
 }
 
@@ -405,6 +416,74 @@ fn guest_instances(first: u64, quad: u64, pair: u64) -> Vec<Instance> {
         .collect()
 }
 
+fn box_build() -> Build {
+    let boxes = Boxes {
+        count: BOXES.len() as u64,
+        boxes: Strided {
+            address: GUEST_GEOMETRY + BOX_DATA,
+            stride: 24,
+        },
+    };
+    Build {
+        flags: flags::PREFER_FAST_TRACE,
+        level: Level::Bottom(vec![Geometry {
+            flags: flags::OPAQUE,
+            shape: Shape::Boxes(boxes),
+        }]),
+    }
+}
+
+fn box_top_build() -> Build {
+    Build {
+        flags: flags::PREFER_FAST_TRACE,
+        level: Level::Top {
+            count: BOX_PLACEMENTS.len() as u32,
+            instances: GUEST_BOX_INSTANCES,
+        },
+    }
+}
+
+fn box_reference(origins: &[[f32; 2]]) -> Result<Vec<Option<Hit>>> {
+    origins
+        .iter()
+        .enumerate()
+        .map(|(ray, origin)| {
+            let (x, y) = (origin[0] as f64, origin[1] as f64);
+            let mut hits = Vec::new();
+            for (instance, (id, offset)) in BOX_PLACEMENTS.iter().enumerate() {
+                for (primitive, bounds) in BOXES.iter().enumerate() {
+                    let low = [0, 1, 2].map(|axis| bounds[axis] as f64 + offset[axis] as f64);
+                    let high = [0, 1, 2].map(|axis| bounds[axis + 3] as f64 + offset[axis] as f64);
+                    let edges = [x - low[0], high[0] - x, y - low[1], high[1] - y];
+                    ensure!(
+                        edges.iter().all(|edge| edge.abs() >= EDGE_MARGIN),
+                        "ray {ray} passes within {EDGE_MARGIN} of a box edge"
+                    );
+                    if edges.iter().all(|edge| *edge > 0.0) {
+                        hits.push(Hit {
+                            instance: instance as u32,
+                            id: *id,
+                            geometry: 0,
+                            primitive: primitive as u32,
+                            t: low[2],
+                            u: 0.0,
+                            v: 0.0,
+                        });
+                    }
+                }
+            }
+            hits.sort_by(|first, second| first.t.total_cmp(&second.t));
+            if let [first, second, ..] = hits.as_slice() {
+                ensure!(
+                    second.t - first.t > EDGE_MARGIN,
+                    "ray {ray} has two box hits at the same distance"
+                );
+            }
+            Ok(hits.first().copied())
+        })
+        .collect()
+}
+
 fn round_up(value: u64) -> u64 {
     value.div_ceil(STRUCTURE_ALIGNMENT) * STRUCTURE_ALIGNMENT
 }
@@ -416,10 +495,11 @@ struct Tracer {
     results: ID3D12Resource,
     readback: ID3D12Resource,
     count: u32,
+    boxes: u64,
 }
 
 impl Tracer {
-    fn new(gpu: &Gpu, shader: &[u8], origins: &[[f32; 2]]) -> Result<Self> {
+    fn new(gpu: &Gpu, shader: &[u8], origins: &[[f32; 2]], boxes: Option<u64>) -> Result<Self> {
         let root: ID3D12RootSignature =
             unsafe { gpu.device.CreateRootSignature(0, shader) }.context("root signature")?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -441,9 +521,11 @@ impl Tracer {
         let origin_buffer = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64)?;
         gpu::write(&origin_buffer, 0, &bytes)?;
         let size = origins.len() as u64 * 32;
+        let boxes = boxes.unwrap_or(gpu::address(&origin_buffer));
         Ok(Self {
             root,
             pipeline,
+            boxes,
             origins: origin_buffer,
             results: gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, size)?,
             readback: gpu.buffer(D3D12_HEAP_TYPE_READBACK, size)?,
@@ -461,6 +543,7 @@ impl Tracer {
             list.SetComputeRootShaderResourceView(1, gpu::address(&self.origins));
             list.SetComputeRootUnorderedAccessView(2, gpu::address(&self.results));
             list.SetComputeRoot32BitConstants(3, 2, constants.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(4, self.boxes);
             list.Dispatch(self.count.div_ceil(64), 1, 1);
         }
         gpu::transition(
@@ -491,7 +574,7 @@ impl Tracer {
                     u32::from_le_bytes(record[index * 4..index * 4 + 4].try_into().unwrap())
                 };
                 let float = |index: usize| f32::from_bits(word(index)) as f64;
-                (word(0) == 1).then(|| Hit {
+                (word(0) != 0).then(|| Hit {
                     id: word(1),
                     instance: word(2),
                     primitive: word(3),
@@ -590,7 +673,12 @@ fn unsupported_host(gpu: &Gpu) -> Result<()> {
     Ok(())
 }
 
-pub fn exercise(gpu: &mut Gpu, shader: &[u8], report: &mut Report) -> Result<()> {
+pub fn exercise(
+    gpu: &mut Gpu,
+    shader: &[u8],
+    box_shader: &[u8],
+    report: &mut Report,
+) -> Result<()> {
     let support = host::support(&gpu.device);
     unsupported_host(gpu)?;
     let tier = format!("{} reports tier {:?}", gpu.name, support.tier);
@@ -620,7 +708,7 @@ pub fn exercise(gpu: &mut Gpu, shader: &[u8], report: &mut Report) -> Result<()>
         |placement| placement.mesh != Mesh::Missing && placement.mask as u32 & RAY_MASK != 0,
         &CORNER_MOVED,
     )?;
-    let tracer = Tracer::new(gpu, shader, &origins)?;
+    let tracer = Tracer::new(gpu, shader, &origins, None)?;
 
     let geometry = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, GEOMETRY_BYTES)?;
     gpu::write(&geometry, 0, &geometry_bytes(&CORNER))?;
@@ -630,8 +718,16 @@ pub fn exercise(gpu: &mut Gpu, shader: &[u8], report: &mut Report) -> Result<()>
     let pre_quad = host::prebuild(&gpu.device, &support, &quad)?;
     let pre_pair = host::prebuild(&gpu.device, &support, &pair)?;
     let pre_top = host::prebuild(&gpu.device, &support, &top_build())?;
+    let box_tracer = Tracer::new(
+        gpu,
+        box_shader,
+        &origins,
+        Some(gpu::address(&geometry) + BOX_DATA),
+    )?;
+    let pre_box = host::prebuild(&gpu.device, &support, &box_build())?;
+    let pre_box_top = host::prebuild(&gpu.device, &support, &box_top_build())?;
     let scratch_size = round_up(
-        [pre_quad, pre_pair, pre_top]
+        [pre_quad, pre_pair, pre_top, pre_box, pre_box_top]
             .iter()
             .flat_map(|prebuild| [prebuild.scratch, prebuild.update_scratch])
             .max()
@@ -721,6 +817,66 @@ pub fn exercise(gpu: &mut Gpu, shader: &[u8], report: &mut Report) -> Result<()>
         ),
     );
 
+    let sizes = scene.gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256)?;
+    let sizes_readback = scene.gpu.buffer(D3D12_HEAP_TYPE_READBACK, 256)?;
+    ensure!(
+        scene.registry.compactable(pair_at)
+            == Err(Error::Invalid(
+                "compaction of a structure built without ALLOW_COMPACTION"
+            )),
+        "a structure without ALLOW_COMPACTION was accepted for compaction"
+    );
+    let quad_host = scene.registry.compactable(quad_at)?;
+    host::record_compacted_sizes(
+        &scene.gpu.list,
+        &scene.support,
+        gpu::address(&sizes),
+        &[quad_host],
+    )?;
+    gpu::transition(
+        &scene.gpu.list,
+        &sizes,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    unsafe {
+        scene
+            .gpu
+            .list
+            .CopyBufferRegion(&sizes_readback, 0, &sizes, 0, 8)
+    };
+    scene.gpu.run()?;
+    let compacted = u64::from_le_bytes(gpu::read(&sizes_readback, 8)?.try_into().unwrap());
+    ensure!(
+        compacted > 0 && compacted <= pre_quad.result,
+        "compacted size {compacted} is outside 1..={}",
+        pre_quad.result
+    );
+    let (source, destination) = scene.registry.compact(quad_at, COMPACT_AT, compacted)?;
+    host::record_copy(
+        &scene.gpu.list,
+        &scene.support,
+        destination,
+        source,
+        Copy::Compact,
+    )?;
+    scene.top(
+        GUEST_TOP,
+        pre_top.result,
+        &guest_instances(COMPACT_AT, quad_at, pair_at),
+    )?;
+    scene.gpu.run()?;
+    tracer.record(scene.gpu, scene_host);
+    scene.gpu.run()?;
+    let (hits, misses) = compare(&tracer.results()?, &expected)?;
+    report.pass(
+        "P09",
+        format!(
+            "the quad compacted from {} to {compacted} bytes using the emitted size; {hits} hits and {misses} misses unchanged; a structure without ALLOW_COMPACTION is refused",
+            pre_quad.result
+        ),
+    );
+
     let copy_at = GUEST_COPY;
     let (source, destination) = scene.registry.copy(quad_at, copy_at, pre_quad.result)?;
     host::record_copy(
@@ -761,6 +917,57 @@ pub fn exercise(gpu: &mut Gpu, shader: &[u8], report: &mut Report) -> Result<()>
         .count();
     ensure!(changed > 0, "the update did not change any result");
     report.pass("P06", format!("clone copy of the quad and in-place update of the pair: {hits} hits and {misses} misses match the moved geometry; {changed} rays changed"));
+
+    let box_reference = box_reference(&origins)?;
+    scene.bottom(&box_build(), BOX_AT, pre_box.result, None)?;
+    let box_instances = scene
+        .gpu
+        .buffer(D3D12_HEAP_TYPE_UPLOAD, BOX_PLACEMENTS.len() as u64 * 64)?;
+    let mut placed = BOX_PLACEMENTS
+        .iter()
+        .map(|(id, offset)| Instance::new(translation(*offset), *id, 0xff, 0, 0, BOX_AT))
+        .collect::<Vec<_>>();
+    let rewrite = scene.registry.rewrite(&mut placed, scene.inactive.address);
+    ensure!(rewrite.cleared == 0, "a box instance was cleared");
+    gpu::write(&box_instances, 0, &Instance::write(&placed))?;
+    let box_top = box_top_build();
+    let destination = scene.registry.record(
+        BOX_TOP_AT,
+        Kind::Top,
+        box_top.flags,
+        pre_box_top.result,
+        None,
+        rewrite.holds,
+    )?;
+    host::record_build(
+        &scene.gpu.list,
+        &scene.support,
+        &box_top.with_instances(gpu::address(&box_instances)),
+        Target {
+            destination,
+            source: 0,
+            scratch: scene.scratch,
+        },
+    )?;
+    scene.gpu.run()?;
+    box_tracer.record(scene.gpu, destination);
+    scene.gpu.run()?;
+    let (hits, misses) = compare(&box_tracer.results()?, &box_reference)?;
+    let primitives = |index: u32| {
+        box_reference
+            .iter()
+            .flatten()
+            .filter(|hit| hit.primitive == index)
+            .count()
+    };
+    ensure!(
+        primitives(0) > 0 && primitives(1) > 0,
+        "the grid does not reach both boxes"
+    );
+    report.pass(
+        "P10",
+        format!("two procedural boxes in two instances: {hits} hits and {misses} misses with exact instance and primitive indices and t within {T_TOLERANCE}"),
+    );
 
     scene.registry.release(GUEST_BOTTOM)?;
     ensure!(

@@ -706,6 +706,37 @@ fn registry() -> Result<String> {
         registry.structure(0x1000_0400).is_none() && registry.structure(0x1000_0800).is_none(),
         "overwritten structures remain"
     );
+    registry.record(
+        0x1000_0c00,
+        Kind::Bottom,
+        flags::ALLOW_COMPACTION,
+        0x200,
+        None,
+        vec![],
+    )?;
+    ensure!(
+        registry.compact(0x1000_0c00, 0x1000_2000, 0x100)? == (0x2000_0c00, 0x2000_2000),
+        "compaction placement"
+    );
+    ensure!(
+        registry.compact(0x1000_0000, 0x1000_3000, 0x100).err()
+            == Some(Error::Invalid(
+                "compaction of a structure built without ALLOW_COMPACTION"
+            )),
+        "compaction without permission"
+    );
+    ensure!(
+        registry.compact(0x1000_0c00, 0x1000_4000, 0).err()
+            == Some(Error::Invalid("compacted size")),
+        "empty compaction"
+    );
+    ensure!(
+        registry.compact(0x1000_5000, 0x1000_6000, 0x100).err()
+            == Some(Error::NoStructure {
+                address: 0x1000_5000
+            }),
+        "compaction of nothing"
+    );
 
     let mut instances = vec![
         Instance::new([0.0; 12], 1, 0xff, 0, 0, 0x1000_0000),
@@ -780,7 +811,7 @@ fn registry() -> Result<String> {
             }),
         "second release"
     );
-    Ok("block, placement, update, overwrite, copy, instance rewrite and fence-retained release rules hold".into())
+    Ok("block, placement, update, overwrite, copy, compaction, instance rewrite and fence-retained release rules hold".into())
 }
 
 fn capability() -> Result<String> {
@@ -825,11 +856,11 @@ fn capability() -> Result<String> {
     Ok("tiers 0, 1.0 and 1.1 map to their features; missing features return E_NOTIMPL".into())
 }
 
-fn shader_path() -> Option<String> {
+fn argument(name: &str) -> Option<String> {
     let arguments: Vec<String> = std::env::args().collect();
     arguments
         .iter()
-        .position(|argument| argument == "--shader")
+        .position(|argument| argument == name)
         .and_then(|index| arguments.get(index + 1).cloned())
 }
 
@@ -843,9 +874,12 @@ fn main() -> ExitCode {
     );
     report.check("P07", capability());
     let gpu_cases = (|| {
-        let shader = std::fs::read(shader_path().context("missing --shader")?).context("shader")?;
+        let shader =
+            std::fs::read(argument("--shader").context("missing --shader")?).context("shader")?;
+        let boxes =
+            std::fs::read(argument("--boxes").context("missing --boxes")?).context("box shader")?;
         let mut gpu = gpu::Gpu::open(warp)?;
-        scene::exercise(&mut gpu, &shader, &mut report)
+        scene::exercise(&mut gpu, &shader, &boxes, &mut report)
     })();
     report.check("GPU", gpu_cases.map(|()| "cases completed".into()));
     if report.failures == 0 {
