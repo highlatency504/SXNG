@@ -38,6 +38,12 @@ pub struct StageInterface {
     pub samplers: *const D3D12_STATIC_SAMPLER_DESC,
 }
 
+pub struct Stage<'a> {
+    pub kind: u32,
+    pub user_data: u32,
+    pub samplers: &'a [D3D12_STATIC_SAMPLER_DESC],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RootView {
@@ -90,28 +96,61 @@ pub unsafe fn build(desc: &InterfaceDesc) -> Result<Vec<u8>, Failure> {
     {
         return Err(invalid);
     }
-    let stages = unsafe { std::slice::from_raw_parts(desc.stages, desc.stage_count as usize) };
-    let mut views: Vec<RootView> = if desc.view_count == 0 {
-        Vec::new()
+    let raw = unsafe { std::slice::from_raw_parts(desc.stages, desc.stage_count as usize) };
+    let views = if desc.view_count == 0 {
+        &[]
     } else {
-        unsafe { std::slice::from_raw_parts(desc.views, desc.view_count as usize) }.to_vec()
+        unsafe { std::slice::from_raw_parts(desc.views, desc.view_count as usize) }
     };
-    let parameter = |index: usize| Failure::invalid(Phase::Config).at_parameter(index, None);
-    for (index, stage) in stages.iter().enumerate() {
-        let duplicate = stages[..index]
-            .iter()
-            .any(|other| other.stage == stage.stage);
-        let compute_mixed = stage.stage == 6 && stages.len() != 1;
-        if visibility(stage.stage).is_none()
-            || duplicate
-            || compute_mixed
-            || stage.reserved != 0
-            || stage.user_data > MAX_USER_DATA
+    let mut stages = Vec::with_capacity(raw.len());
+    for (index, stage) in raw.iter().enumerate() {
+        if stage.reserved != 0
             || stage.sampler_count > MAX_STAGE_SAMPLERS
             || stage.sampler_count != 0
                 && (stage.samplers.is_null() || !stage.samplers.is_aligned())
         {
-            return Err(parameter(index).at_subobject(stage.stage, usize::MAX));
+            return Err(invalid
+                .at_parameter(index, None)
+                .at_subobject(stage.stage, usize::MAX));
+        }
+        let samplers = if stage.sampler_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(stage.samplers, stage.sampler_count as usize) }
+        };
+        stages.push(Stage {
+            kind: stage.stage,
+            user_data: stage.user_data,
+            samplers,
+        });
+    }
+    build_root(desc.flags, &stages, views)
+}
+
+pub fn build_root(
+    flags: u32,
+    stages: &[Stage<'_>],
+    views: &[RootView],
+) -> Result<Vec<u8>, Failure> {
+    let invalid = Failure::invalid(Phase::Config);
+    if flags & !(RESOURCE_HEAP | SAMPLER_HEAP | INPUT_LAYOUT) != 0
+        || !(1..=7).contains(&stages.len())
+        || views.len() > MAX_VIEWS as usize
+    {
+        return Err(invalid);
+    }
+    let mut views = views.to_vec();
+    let parameter = |index: usize| Failure::invalid(Phase::Config).at_parameter(index, None);
+    for (index, stage) in stages.iter().enumerate() {
+        let duplicate = stages[..index].iter().any(|other| other.kind == stage.kind);
+        let compute_mixed = stage.kind == 6 && stages.len() != 1;
+        if visibility(stage.kind).is_none()
+            || duplicate
+            || compute_mixed
+            || stage.user_data > MAX_USER_DATA
+            || stage.samplers.len() > MAX_STAGE_SAMPLERS as usize
+        {
+            return Err(parameter(index).at_subobject(stage.kind, usize::MAX));
         }
     }
     views.sort_unstable();
@@ -136,7 +175,7 @@ pub unsafe fn build(desc: &InterfaceDesc) -> Result<Vec<u8>, Failure> {
                     Num32BitValues: stage.user_data.max(1),
                 },
             },
-            ShaderVisibility: visibility(stage.stage).unwrap_or(D3D12_SHADER_VISIBILITY_ALL),
+            ShaderVisibility: visibility(stage.kind).unwrap_or(D3D12_SHADER_VISIBILITY_ALL),
         });
     }
     let ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = views
@@ -190,30 +229,25 @@ pub unsafe fn build(desc: &InterfaceDesc) -> Result<Vec<u8>, Failure> {
 
     let mut samplers = Vec::new();
     for stage in stages {
-        if stage.sampler_count == 0 {
-            continue;
-        }
-        let list =
-            unsafe { std::slice::from_raw_parts(stage.samplers, stage.sampler_count as usize) };
-        for (register, sampler) in list.iter().enumerate() {
+        for (register, sampler) in stage.samplers.iter().enumerate() {
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
                 ShaderRegister: register as u32,
                 RegisterSpace: SAMPLER_SPACE,
-                ShaderVisibility: visibility(stage.stage).unwrap_or(D3D12_SHADER_VISIBILITY_ALL),
+                ShaderVisibility: visibility(stage.kind).unwrap_or(D3D12_SHADER_VISIBILITY_ALL),
                 ..*sampler
             });
         }
     }
 
-    let mut flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-    if desc.flags & INPUT_LAYOUT != 0 {
-        flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    let mut native_flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    if flags & INPUT_LAYOUT != 0 {
+        native_flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     }
-    if desc.flags & RESOURCE_HEAP != 0 {
-        flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    if flags & RESOURCE_HEAP != 0 {
+        native_flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
     }
-    if desc.flags & SAMPLER_HEAP != 0 {
-        flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    if flags & SAMPLER_HEAP != 0 {
+        native_flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
     }
     let versioned = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -227,7 +261,7 @@ pub unsafe fn build(desc: &InterfaceDesc) -> Result<Vec<u8>, Failure> {
                 } else {
                     samplers.as_ptr()
                 },
-                Flags: flags,
+                Flags: native_flags,
             },
         },
     };

@@ -42,7 +42,7 @@ impl List {
     }
 }
 
-unsafe fn input<'a, T>(count: u32, data: *const T, limit: u32) -> Option<&'a [T]> {
+pub(super) unsafe fn input<'a, T>(count: u32, data: *const T, limit: u32) -> Option<&'a [T]> {
     if count > limit || (count != 0 && (data.is_null() || !data.is_aligned())) {
         return None;
     }
