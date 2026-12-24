@@ -47,6 +47,8 @@ jobs:
       - name: Verify development workflow
         run: |
           ./sxng-lab/automation/workflow.check.ps1 -SxngRoot ./sxng
+      - name: Verify command list and queue ABI layout
+        run: python -B sxng-lab/kits/list-slot-layout/check.py --sxng-root sxng --expect-layout 2
       - name: Verify synthetic guest
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Suite Guest
