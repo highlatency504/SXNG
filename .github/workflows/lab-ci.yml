@@ -71,3 +71,6 @@ jobs:
       - name: Verify acceleration structure builder inputs on WARP
         if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
         run: ./sxng-lab/kits/advanced-builder/check.ps1 -SxngRoot ./sxng -Warp
+      - name: Verify guest shader linking on WARP
+        if: ${{ hashFiles('sxng/Engine/compat/guest-shader/Cargo.toml') != '' }}
+        run: ./sxng-lab/kits/guest-shader/check.ps1 -SxngRoot ./sxng -Warp

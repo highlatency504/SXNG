@@ -23,6 +23,6 @@ The kit reuses the device, resource, descriptor and command helpers of [`kits/co
 | F02 | A guest render target view clears the same kind of texture, then clears a rectangle with a second color. | Every texel matches the expected color. |
 | F03 | The presentation module creates a hidden window in the same process as the adapter. | Creation, the window handle and destruction succeed. |
 | F04 | The guest direct queue clears both halves of a texture, submits the list with an origin token and presents one full-surface 72-byte plane. | Every captured window RGB pixel matches the expected two-color result after the guest releases the source. Missing plane pointers and unsupported plane counts return explicit errors. |
-| F05 | The guest device creates a graphics pipeline from an empty description. | The call is implemented and rejects the description without creating an object. |
+| F05 | The guest device creates a graphics pipeline from a legacy description and a console-numbered stream, binds an RTV and a shader-visible tint buffer, and draws a clipped triangle with synthetic DirectX bytecode. | Both pipelines match the expected color of every pixel after the fence. The guest releases the pipeline, RTV heap and target before retirement. An empty description fails with a cleared output. |
 
-F04 drives the queue entry point connected to the presentation module. F05 probes the separate requirement for graphics pipelines, translated shaders and render target binding.
+F04 exercises presentation and F05 exercises the raster pipeline and color readback. Guest-native shader translation and game rendering are tracked separately.

@@ -107,6 +107,42 @@ fn loads() -> Vec<Case> {
             |input, _| input[18..22].to_vec(),
         ),
         case(
+            "load-root-structured",
+            format!(
+                "s_mov_b32 s20, s0
+                 s_and_b32 s21, s1, 0xffff
+                 s_or_b32 s21, s21, 0x100000
+                 s_mov_b64 s[22:23], -1
+                 s_mov_b32 s24, s0
+                 s_pack_ll_b32_b16 s25, s1, 16
+                 s_mov_b64 s[26:27], -1
+                 s_mov_b64 s[28:29], s[0:1]
+                 s_bitset1_b32 s29, 20
+                 s_mov_b64 s[30:31], -1
+                 buffer_load_dwordx2 v[4:5], v0, s[20:23], 0 idxen
+                 buffer_load_dword v6, v0, s[24:27], 0 idxen offset:8
+                 buffer_load_dword v7, v0, s[28:31], 0 idxen offset:12
+                 {ROW}
+                 global_store_dwordx4 v3, v[4:7], s[2:3]"
+            ),
+            4,
+            |input, thread| input[thread * 4..][..4].to_vec(),
+        ),
+        case(
+            "load-short-table-pointer",
+            format!(
+                "s_mov_b32 s20, s4
+                 s_mov_b32 s21, 0
+                 s_load_dwordx4 s[24:27], s[20:21], {:#x}
+                 buffer_load_dwordx4 v[4:7], v0, s[24:27], 0 idxen
+                 {ROW}
+                 global_store_dwordx4 v3, v[4:7], s[2:3]",
+                STRUCTURED_INPUT * DESCRIPTOR_BYTES
+            ),
+            4,
+            |input, thread| input[thread * 4..][..4].to_vec(),
+        ),
+        case(
             "load-user-data",
             format!(
                 "v_mov_b32 v4, s10
@@ -193,7 +229,7 @@ fn loads() -> Vec<Case> {
             },
         ),
     ];
-    cases[3].constants = vec![0x1234, 0x5678];
+    cases[5].constants = vec![0x1234, 0x5678];
     type Extract = fn(&[u8], usize) -> u32;
     let narrow: [(&'static str, &str, Extract); 4] = [
         ("load-u8", "ubyte", |bytes, at| bytes[at].into()),
