@@ -21,7 +21,7 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    XBOX_PHYSICAL_PAGE_BYTES,
+    XBOX_PHYSICAL_PAGE_BYTES, host,
     mapping::{CapturedRange, Mappings, Section, SectionPage, SectionUsage, Usage as MappingUsage},
     virtual_allocations,
 };
@@ -219,31 +219,13 @@ unsafe extern "system" fn read_graphics_range(
     }
     let mut registry = registry();
     if registry.mappings.validate(address, bytes, true) {
-        return unsafe { read_process_range(address, bytes, out) };
+        return unsafe { host::read_process_range(address, bytes, out) };
     }
     drop(registry);
     if !virtual_allocations::contains_graphics(address, bytes) {
         return E_INVALIDARG;
     }
-    unsafe { read_process_range(address, bytes, out) }
-}
-
-unsafe fn read_process_range(address: usize, bytes: usize, out: *mut c_void) -> i32 {
-    let mut read = 0;
-    let status = unsafe {
-        ReadProcessMemory(
-            INVALID_HANDLE_VALUE,
-            ptr::with_exposed_provenance(address),
-            out,
-            bytes,
-            &mut read,
-        )
-    };
-    if status != 0 && read == bytes {
-        S_OK
-    } else {
-        E_FAIL
-    }
+    unsafe { host::read_process_range(address, bytes, out) }
 }
 
 #[repr(C)]
@@ -354,6 +336,29 @@ extern "system" fn validate_graphics_write_capture(token: u64) -> i32 {
     } else {
         E_INVALIDARG
     }
+}
+
+#[unsafe(export_name = "SxngReadCapturedGraphicsValue")]
+unsafe extern "system" fn read_captured_graphics_value(token: u64, out: *mut u64) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return E_INVALIDARG;
+    }
+    let registry = &mut *registry();
+    let value = match registry.writes.get(&token) {
+        Some(GraphicsWriteCapture::Mapped(capture)) => {
+            if !registry.capture_live(capture) || !registry.mappings.matches_capture(capture) {
+                return E_INVALIDARG;
+            }
+            host::read_process_value(capture.address, capture.bytes)
+        }
+        Some(GraphicsWriteCapture::PrivateValue(capture)) => capture.read(),
+        _ => return E_INVALIDARG,
+    };
+    match value {
+        Ok(value) => unsafe { out.write(value) },
+        Err(error) => return error,
+    }
+    S_OK
 }
 
 #[unsafe(export_name = "SxngPublishGraphicsValue")]

@@ -107,15 +107,26 @@ impl ValueCapture {
     }
 
     pub(super) fn publish(self, value: u64) -> Result<(), i32> {
+        if self.bytes == 4 && value > u32::MAX.into() {
+            return Err(E_INVALIDARG);
+        }
+        self.with_live(|| host::write_private_value(self.address, self.bytes, self.base, value))
+    }
+
+    pub(super) fn read(&self) -> Result<u64, i32> {
+        self.with_live(|| host::read_process_value(self.address, self.bytes))
+    }
+
+    fn with_live<T>(&self, action: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
         let allocations = ALLOCATIONS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let allocation = allocations.get(&self.base).ok_or(E_INVALIDARG)?;
         let region = Region::query(self.address).map_err(|_| E_INVALIDARG)?;
-        if !self.matches(allocation, &region) || (self.bytes == 4 && value > u32::MAX.into()) {
+        if !self.matches(allocation, &region) {
             return Err(E_INVALIDARG);
         }
-        host::write_private_value(self.address, self.bytes, self.base, value)
+        action()
     }
 }
 

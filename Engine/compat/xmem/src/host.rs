@@ -1,12 +1,12 @@
-use std::{ptr, sync::OnceLock};
+use std::{ffi::c_void, ptr, sync::OnceLock};
 
 use windows_sys::Win32::{
     Foundation::{
         E_FAIL, E_INVALIDARG, ERROR_INVALID_ADDRESS, ERROR_NOT_SUPPORTED, GetLastError,
-        INVALID_HANDLE_VALUE,
+        INVALID_HANDLE_VALUE, S_OK,
     },
     System::{
-        Diagnostics::Debug::WriteProcessMemory,
+        Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory},
         Memory::{
             MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
             MEMORY_BASIC_INFORMATION, MemoryRegionInfo, PAGE_NOACCESS, PAGE_READWRITE,
@@ -146,6 +146,37 @@ pub(super) fn free_span(address: usize) -> Option<(usize, usize)> {
     let base = info.BaseAddress.addr();
     let end = base.checked_add(info.RegionSize)?;
     (base..end).contains(&address).then_some((base, end))
+}
+
+pub(super) unsafe fn read_process_range(address: usize, bytes: usize, out: *mut c_void) -> i32 {
+    let mut read = 0;
+    let status = unsafe {
+        ReadProcessMemory(
+            INVALID_HANDLE_VALUE,
+            ptr::with_exposed_provenance(address),
+            out,
+            bytes,
+            &mut read,
+        )
+    };
+    if status != 0 && read == bytes {
+        S_OK
+    } else {
+        E_FAIL
+    }
+}
+
+pub(super) fn read_process_value(address: usize, bytes: usize) -> Result<u64, i32> {
+    let mut value = [0; size_of::<u64>()];
+    if !matches!(bytes, 4 | 8) || !address.is_multiple_of(bytes) {
+        return Err(E_INVALIDARG);
+    }
+    let status = unsafe { read_process_range(address, bytes, value.as_mut_ptr().cast()) };
+    if status == S_OK {
+        Ok(u64::from_le_bytes(value))
+    } else {
+        Err(status)
+    }
 }
 
 pub(super) fn write_private_value(
