@@ -10,7 +10,7 @@ use windows_sys::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_OK,
 };
 
-use crate::memory::with_notification;
+use crate::{memory::with_notification, runtime};
 
 const FLOWGRAPH_COMPLETED: u32 = 0x02;
 const COMMAND_COMPLETED: u32 = 0x10;
@@ -128,6 +128,11 @@ impl Connection {
                 self.publish(FLOWGRAPH_COMPLETED, payload);
             }
         }
+        self.finish_command(number, id);
+        S_OK
+    }
+
+    fn finish_command(&mut self, number: u32, id: u64) {
         if id != 0 {
             let mut payload = [0; 16];
             payload[..4].copy_from_slice(&number.to_le_bytes());
@@ -135,7 +140,6 @@ impl Connection {
             payload[12..].copy_from_slice(&self.frame().to_le_bytes());
             self.publish(COMMAND_COMPLETED, payload);
         }
-        S_OK
     }
 
     fn stop(&mut self) -> i32 {
@@ -174,7 +178,12 @@ impl Command {
 
 struct Entry {
     address: usize,
-    connection: Arc<Mutex<Connection>>,
+    connection: Arc<Control>,
+}
+
+struct Control {
+    commands: Mutex<()>,
+    state: Mutex<Connection>,
 }
 
 static INTERFACES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -185,15 +194,15 @@ fn registry() -> MutexGuard<'static, Vec<Entry>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn lookup(interface: *mut Interface) -> Option<Arc<Mutex<Connection>>> {
+fn lookup(interface: *mut Interface) -> Option<Arc<Control>> {
     registry()
         .iter()
         .find(|entry| entry.address == interface as usize)
         .map(|entry| entry.connection.clone())
 }
 
-fn connection_state(connection: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
-    connection
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -202,14 +211,16 @@ extern "system" fn connect(interface: *mut Interface, commands: u32, messages: u
     let Some(connection) = lookup(interface) else {
         return E_INVALIDARG;
     };
-    connection_state(&connection).start(commands, messages)
+    let _command = lock(&connection.commands);
+    lock(&connection.state).start(commands, messages)
 }
 
 extern "system" fn disconnect(interface: *mut Interface) -> i32 {
     let Some(connection) = lookup(interface) else {
         return E_INVALIDARG;
     };
-    connection_state(&connection).stop()
+    let _command = lock(&connection.commands);
+    lock(&connection.state).stop()
 }
 
 unsafe extern "system" fn submit(
@@ -223,15 +234,29 @@ unsafe extern "system" fn submit(
     let Some(connection) = lookup(interface) else {
         return E_INVALIDARG;
     };
-    let mut state = connection_state(&connection);
-    if !state.active || state.retired {
-        return E_FAIL;
+    let _command = lock(&connection.commands);
+    {
+        let state = lock(&connection.state);
+        if !state.active || state.retired {
+            return E_FAIL;
+        }
+    }
+    if runtime::handles(number) {
+        return with_notification(notification, || {
+            let result = unsafe { runtime::command(number, data) };
+            if result == S_OK {
+                lock(&connection.state).finish_command(number, id);
+            }
+            result
+        });
     }
     let command = match unsafe { Command::parse(number, data) } {
         Ok(command) => command,
         Err(error) => return error,
     };
-    with_notification(notification, || state.apply(command, number, id))
+    with_notification(notification, || {
+        lock(&connection.state).apply(command, number, id)
+    })
 }
 
 unsafe extern "system" fn pop(interface: *mut Interface, out: *mut Message) -> bool {
@@ -241,7 +266,7 @@ unsafe extern "system" fn pop(interface: *mut Interface, out: *mut Message) -> b
     let Some(connection) = lookup(interface) else {
         return false;
     };
-    let mut state = connection_state(&connection);
+    let mut state = lock(&connection.state);
     let Some(message) = state.messages.pop_front() else {
         return false;
     };
@@ -251,7 +276,7 @@ unsafe extern "system" fn pop(interface: *mut Interface, out: *mut Message) -> b
 
 extern "system" fn count(interface: *mut Interface) -> u32 {
     lookup(interface).map_or(0, |connection| {
-        connection_state(&connection).messages.len() as u32
+        lock(&connection.state).messages.len() as u32
     })
 }
 
@@ -267,7 +292,8 @@ extern "system" fn release(interface: *mut Interface) {
         entries.swap_remove(index)
     };
     {
-        let mut state = connection_state(&entry.connection);
+        let _command = lock(&entry.connection.commands);
+        let mut state = lock(&entry.connection.state);
         state.retired = true;
         state.active = false;
         state.messages.clear();
@@ -292,7 +318,10 @@ unsafe extern "system" fn create(out: *mut *mut Interface) -> i32 {
     let interface = Box::into_raw(Box::new(Interface { methods: &METHODS }));
     entries.push(Entry {
         address: interface as usize,
-        connection: Arc::new(Mutex::new(Connection::new())),
+        connection: Arc::new(Control {
+            commands: Mutex::new(()),
+            state: Mutex::new(Connection::new()),
+        }),
     });
     unsafe { out.write(interface) };
     S_OK

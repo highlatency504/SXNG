@@ -4,7 +4,7 @@ The three audio adapters provide guest-side buffer allocation, command delivery 
 
 | Adapter | Responsibility |
 | --- | --- |
-| `acphal.dll` | APU address space, SHAPE context allocations and coprocessor control messages. |
+| `acphal.dll` | APU address space, SHAPE context allocations, coprocessor control messages and XMA2 packet/ring processing with an optional codec. |
 | `xapu.dll` | Connection-owned memory, stream commands, real Opus decoding, sample conversion and ordered results. |
 | `chad.dll` | DSP connection and stream ownership, partitioned convolution and completion status. |
 
@@ -22,9 +22,17 @@ The heap lock guards all mapping indexes, allocation ownership and notification 
 
 `AcpHalCreate` returns an interface with the six method slots for connect, disconnect, submit, pop message, message count and release. The registry gives ongoing method invocations a live connection reference while release retires it. An interface must not be dereferenced after release. Each connection owns its subscription mask, a bounded FIFO, dropped-message count and monotonic clock. Reconnection starts a new epoch and discards the previous connection's queue. The caller may drain subscribed disconnect messages after disconnection.
 
-The control boundary accepts message registration (2), unregistration (3) and graph registration (1). Graph registration publishes its control completion; it does not execute SHAPE signal graphs. Nonzero command identifiers produce a subscribed command completion. A full subscribed queue counts lost messages and includes the count with the next enqueued message. Time is reported in microseconds modulo 32 bits and command frames use 375 frames per second. Unimplemented hardware operations return `E_NOTIMPL` without publishing a successful completion. The native caller must provide readable command data of the required size and writable output buffers. Unsupported vtable slots return `E_NOTIMPL`.
+The control boundary accepts message registration (2), unregistration (3), graph registration (1), XMA context enable and disable (5 through 8), and XMA read-index advancement (18). Graph registration publishes its control completion; it does not execute SHAPE signal graphs. Nonzero identifiers for accepted commands produce a subscribed command completion. A full subscribed queue counts lost messages and includes the count with the next enqueued message. Time is reported in microseconds modulo 32 bits and command frames use 375 frames per second. Unimplemented hardware operations return `E_NOTIMPL` without publishing a successful completion. The native caller must provide readable command data of the required size and writable output buffers. Unsupported vtable slots return `E_NOTIMPL`. Per-interface command serialization is separate from the message lock, so message readers can proceed while an XMA command waits for the context owner.
 
-XMA context processing requires a real packet decoder, correctly synchronized input and output rings, and preservation of decoder state across input segments. Those operations and the other SHAPE processing units are pending; no decoded sample output is substituted for them.
+## XMA contexts and codec
+
+Each active XMA context is backed by a 64-byte shared record. Input addresses identify linked 2048-byte packets and output addresses identify 256-byte PCM ring blocks. Context commands select individual indices or bit masks and validate all selected indices. The packet reader checks frame boundaries and continuation data across buffers. It passes original packets to a stateful decoder and buffers its actual output. The worker preserves incomplete packet continuation and delayed output, advances consumed input independently of PCM arrival, and drains at a verified end of input. The input-invalid status marks a consumed/starved input and is cleared by an accepted refill.
+
+A shape allocation owns the decoder worker and optional codec provider. The worker wakes on control commands, uses bounded processing batches, polls active contexts at a short interval for refills and sleeps indefinitely when no contexts are active. A shape release stops and joins the worker before releasing its contexts; in-flight commands are drained. Shared context words use aligned atomic loads and masked updates, and mapped allocations remain live during each memory transfer. Each voice owns its decoder state and bounded pending samples. Output bytes are written before the write index is published. Guests retain the input, output and context storage until command completion and synchronize read-index advancement with the worker.
+
+The optional [XMA2 codec](../Engine/compat/acphal/native/xma_codec/README.md) is a separate shared plugin. Its original MIT C boundary uses the verified official FFmpeg 8.1.4 XMA2 decoder in the LGPL-2.1-or-later shared libraries, built without GPL or nonfree components. The provider is loaded once per shape lifetime by absolute sibling path with restricted DLL search. The ordinary product build remains independent of the plugin. Enable commands return `E_NOTIMPL` when the required decoder is unavailable; the adapter never substitutes generated PCM for compressed input. The codec build recipe records the source archive, signature, build and redistribution requirements.
+
+Mono and stereo at 24, 32, 44.1 and 48 kHz are supported by the codec. The context core handles packet-boundary seeks and loops, but arbitrary bit-offset/subframe seeks and exact loop timing remain unsupported or unverified. Cross-context overlap, other SHAPE signal processors and nonzero XMA fidelity require further validation. The synthetic runtime integration decodes a sixteen-frame valid silent packet into the ring, yielding 8128 PCM frames after drain and correctly retiring the final padded block.
 
 ## APU streams
 
@@ -42,9 +50,10 @@ The supported convolution paths use 512- or 1024-frame mono blocks with overlapp
 
 ## Verification
 
-The lab's audio suite loads the three built Windows x64 DLLs and runs synthetic checks without a game or audio device. It verifies separate heap budgets, group allocation rollback, address mapping, bounded queues, notification ranges, concurrent lifecycle, Opus sample output, PCM conversion and partitioned convolution against an independent time-domain oracle. It does not establish host audio device behavior or title playback.
+The lab's audio suite loads the three built Windows x64 DLLs and runs synthetic checks without a game or audio device. It verifies separate heap budgets, group allocation rollback, address mapping, bounded queues, notification ranges, concurrent lifecycle, Opus sample output, PCM conversion, partitioned convolution against an independent time-domain oracle, and XMA context state with a deterministic decoder fixture. The real XMA runtime test is additionally enabled when the verified plugin is installed beside the product DLLs. It checks all ring wraps, input consumption, actual decoded sample count and teardown. These cases do not establish host audio device behavior or title playback.
 
 ```powershell
-./dev.ps1 build -Area Engine -Profile Release
-../SXNG-Lab/kits/audio/check.ps1 -DllDirectory Engine/target/x86_64-pc-windows-msvc/release
+./dev.ps1 verify -Area Engine -Profile Release -Suite Audio
 ```
+
+For mandatory verification of the optional codec, build it using its documented recipe, place its three runtime DLLs alongside the built adapters and run the lab audio script with `-RequireCodec`. The independent codec kit verifies library loading, all supported formats, invalid inputs, drain and reset.

@@ -7,7 +7,7 @@ param(
     [string] $Area = 'All',
     [ValidateSet('Debug', 'Release')]
     [string] $Profile = 'Debug',
-    [ValidateSet('Metadata', 'Library', 'Guest', 'State', 'Graphics')]
+    [ValidateSet('Metadata', 'Library', 'Guest', 'State', 'Graphics', 'Audio')]
     [string] $Suite,
     [switch] $Apply
 )
@@ -128,6 +128,9 @@ function Invoke-LabSuite {
             Invoke-Checked python @('-B', (Join-Path $kit "$check.py"), $built)
         }
         Invoke-Checked python @('-B', (Join-Path $kit 'check_xmem.py'), (Join-Path $built 'xmem.dll'))
+    } elseif ($Suite -eq 'Audio') {
+        & (Join-Path $lab 'kits/audio/check.ps1') -DllDirectory $built -SxngRoot $root
+        if ($LASTEXITCODE -ne 0) { throw 'Audio verification failed.' }
     }
 }
 
@@ -195,7 +198,7 @@ function Clear-BuildOutputs {
 
 if ($Apply -and $Action -ne 'clean') { throw '-Apply is supported only with clean.' }
 if ($Suite -and $Action -ne 'verify') { throw '-Suite is supported only with verify.' }
-if ($Suite -in 'Guest', 'State', 'Graphics' -and $Area -eq 'Launcher') { throw 'The suite requires the full engine.' }
+if ($Suite -in 'Guest', 'State', 'Graphics', 'Audio' -and $Area -eq 'Launcher') { throw 'The suite requires the full engine.' }
 if ($Suite -and !(Test-Path -LiteralPath $lab -PathType Container)) { throw "Could not find the lab at $lab." }
 
 if ($Action -eq 'status') {

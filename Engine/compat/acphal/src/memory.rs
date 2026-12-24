@@ -12,6 +12,8 @@ use windows_sys::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, ERROR_INVALID_ADDRESS, S_OK, SetLastError,
 };
 
+use crate::{runtime, xma::ApuMemory};
+
 const DEVICE_BASE: u32 = 0x1_0000;
 const ALREADY_CREATED: i32 = 0x8aca_0001_u32 as i32;
 const NOT_CREATED: i32 = 0x8aca_0002_u32 as i32;
@@ -103,6 +105,7 @@ struct Heap {
 }
 
 static MEMORY: Mutex<Option<Heap>> = Mutex::new(None);
+static SHAPE_TRANSITION: Mutex<()> = Mutex::new(());
 
 fn memory() -> MutexGuard<'static, Option<Heap>> {
     MEMORY
@@ -310,33 +313,85 @@ impl Heap {
     }
 }
 
+fn pin_region(device: u32, length: usize) -> Option<(Arc<Allocation>, usize)> {
+    let length = u32::try_from(length).ok()?;
+    let guard = memory();
+    let block = guard.as_ref()?.block_at(device, length)?;
+    let host = block
+        .allocation
+        .host
+        .checked_add((device - block.device) as usize)?;
+    Some((Arc::clone(&block.allocation), host))
+}
+
+fn pin_word(device: u32) -> Option<(Arc<Allocation>, *mut u32)> {
+    if !device.is_multiple_of(4) {
+        return None;
+    }
+    let (allocation, host) = pin_region(device, size_of::<u32>())?;
+    host.is_multiple_of(align_of::<AtomicU32>())
+        .then_some((allocation, host as *mut u32))
+}
+
+pub(crate) struct MemoryView;
+
+impl ApuMemory for MemoryView {
+    fn read(&mut self, device: u32, destination: &mut [u8]) -> bool {
+        if destination.is_empty() {
+            return true;
+        }
+        let Some((_allocation, host)) = pin_region(device, destination.len()) else {
+            return false;
+        };
+        unsafe {
+            ptr::copy_nonoverlapping(
+                host as *const u8,
+                destination.as_mut_ptr(),
+                destination.len(),
+            )
+        };
+        true
+    }
+
+    fn write(&mut self, device: u32, source: &[u8]) -> bool {
+        if source.is_empty() {
+            return true;
+        }
+        let Some((_allocation, host)) = pin_region(device, source.len()) else {
+            return false;
+        };
+        unsafe { ptr::copy_nonoverlapping(source.as_ptr(), host as *mut u8, source.len()) };
+        true
+    }
+
+    fn load_word(&mut self, device: u32) -> Option<u32> {
+        let (_allocation, word) = pin_word(device)?;
+        Some(unsafe { AtomicU32::from_ptr(word) }.load(Ordering::Acquire))
+    }
+
+    fn update_word(&mut self, device: u32, mask: u32, value: u32) -> bool {
+        let Some((_allocation, word)) = pin_word(device) else {
+            return false;
+        };
+        let atomic = unsafe { AtomicU32::from_ptr(word) };
+        atomic
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some((current & !mask) | (value & mask))
+            })
+            .is_ok()
+    }
+}
+
 pub(crate) fn with_notification(device: u32, operation: impl FnOnce() -> i32) -> i32 {
     if device == 0 {
         return operation();
     }
-    if !device.is_multiple_of(4) {
-        return E_INVALIDARG;
-    }
-    let region = {
-        let guard = memory();
-        guard.as_ref().and_then(|heap| {
-            let block = heap.block_at(device, 4)?;
-            let host = block
-                .allocation
-                .host
-                .checked_add((device - block.device) as usize)?;
-            Some((Arc::clone(&block.allocation), host))
-        })
-    };
-    let Some((_allocation, host)) = region else {
+    let Some((_allocation, word)) = pin_word(device) else {
         return E_INVALIDARG;
     };
-    if !host.is_multiple_of(align_of::<AtomicU32>()) {
-        return E_INVALIDARG;
-    }
     let result = operation();
     if result == S_OK {
-        unsafe { AtomicU32::from_ptr(host as *mut u32) }.store(1, Ordering::Release);
+        unsafe { AtomicU32::from_ptr(word) }.store(1, Ordering::Release);
     }
     result
 }
@@ -447,6 +502,9 @@ unsafe extern "system" fn allocate_shape(contexts: *mut ShapeContexts) -> i32 {
     if contexts.is_null() {
         return E_INVALIDARG;
     }
+    let _transition = SHAPE_TRANSITION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut guard = memory();
     let Some(heap) = guard.as_mut() else {
         return NOT_CREATED;
@@ -463,6 +521,14 @@ unsafe extern "system" fn allocate_shape(contexts: *mut ShapeContexts) -> i32 {
         Ok(allocation) => allocation,
         Err(error) => return error,
     };
+    drop(guard);
+    let result = runtime::start(devices[4], counts[4]);
+    if result != S_OK {
+        if let Some(heap) = memory().as_mut() {
+            heap.release_shape();
+        }
+        return result;
+    }
     unsafe {
         ptr::addr_of_mut!((*contexts).arrays).write_unaligned(hosts);
         ptr::addr_of_mut!((*contexts).device_addresses).write_unaligned(devices);
@@ -472,6 +538,10 @@ unsafe extern "system" fn allocate_shape(contexts: *mut ShapeContexts) -> i32 {
 
 #[unsafe(export_name = "AcpHalReleaseShapeContexts")]
 extern "system" fn release_shape() -> i32 {
+    let _transition = SHAPE_TRANSITION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    runtime::stop();
     if memory().as_mut().is_some_and(Heap::release_shape) {
         S_OK
     } else {

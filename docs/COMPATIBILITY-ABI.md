@@ -9,7 +9,7 @@ The optional adapters under `Engine/compat` provide native Windows x64 entry poi
 | xcrdapi.dll | DirectStorage factory and read-only file objects | Queueing and decompression |
 | chad.dll | DSP connections, bounded streams, synchronous mono partitioned convolution and completion status | Stereo convolution and additional transforms |
 | xapu.dll | Bounded stream command and result queues, Opus decoding, PCM conversion and result events | Hardware-equivalent resampling and integrated playback |
-| acphal.dll | Cached and non-cached APU heaps, SHAPE context allocation and coprocessor control messages | XMA decoding, SHAPE signal processing and integrated playback |
+| acphal.dll | Cached and non-cached APU heaps, SHAPE context allocation, coprocessor control messages and XMA2 packet decoding with the optional codec | Frame-exact seeks and loops, other SHAPE processing and integrated playback |
 | xmem.dll | CPU allocation, virtual memory and physical page mapping | Integrated GPU residency and visibility |
 
 `D3D12ConfigureVirtualMemoryX` configures the process address range through the internal `SxngConfigureGraphicsAddressSpace` export. The current subset requires zero reserved flags and preserved-memory size. XMem uses the configured interval with Windows placeholder and virtual allocation APIs. Alignment and address limits are validated before allocation, and views own references to their backing sections.
