@@ -765,6 +765,15 @@ fn registry() -> Result<String> {
         "null reference kept"
     );
 
+    let (table, table_holds) = registry.bottom_table();
+    ensure!(
+        table.iter().map(|entry| entry[0]).collect::<Vec<_>>()
+            == vec![0x1000_0000, 0x1000_0600, 0x1000_0c00, 0x1000_2000]
+            && table[0][1] == 0x2000_0000
+            && table_holds.len() == 1,
+        "bottom table"
+    );
+    drop(table_holds);
     registry.record(0x1100_0000, Kind::Top, 0, 0x400, None, rewrite.holds)?;
     let (source, destination) = registry.copy(0x1100_0000, 0x1100_1000, 0x400)?;
     ensure!(
@@ -811,7 +820,7 @@ fn registry() -> Result<String> {
             }),
         "second release"
     );
-    Ok("block, placement, update, overwrite, copy, compaction, instance rewrite and fence-retained release rules hold".into())
+    Ok("block, placement, update, overwrite, copy, compaction, bottom table, instance rewrite and fence-retained release rules hold".into())
 }
 
 fn capability() -> Result<String> {

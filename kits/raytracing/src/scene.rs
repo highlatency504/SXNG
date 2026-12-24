@@ -12,6 +12,7 @@ use sxng_raytracing::capability::{Feature, Prebuild, Support, Tier};
 use sxng_raytracing::host::{self, Copy, Target};
 use sxng_raytracing::instance::Instance;
 use sxng_raytracing::registry::{Allocation, Registry};
+use sxng_raytracing::rewrite::{Rewrite as GpuRewrite, Rewriter, table_bytes};
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub const RAY_MASK: u32 = 0xfd;
@@ -34,6 +35,7 @@ const GUEST_BOX_INSTANCES: u64 = GUEST_INSTANCES + 0x1000;
 const BOX_AT: u64 = GUEST_BOTTOM + 0xc_0000;
 const BOX_TOP_AT: u64 = GUEST_TOP + 0x8_0000;
 const COMPACT_AT: u64 = GUEST_COPY + 0x8_0000;
+const GUEST_GPU_INSTANCES: u64 = 0x7_3000_0000;
 const BOXES: [[f32; 6]; 2] = [
     [-0.6, -0.6, 0.0, 0.6, 0.6, 0.5],
     [1.0, -1.3, 0.2, 1.7, -0.4, 0.6],
@@ -814,6 +816,96 @@ pub fn exercise(
             "unknown structure address redirected to the inactive structure with mask 0 and masked instance excluded; they would be closest for {} and {} rays",
             hidden(3),
             hidden(4)
+        ),
+    );
+
+    let rewriter = Rewriter::new(&scene.gpu.device, &scene.support)?;
+    let guest_bytes = Instance::write(&guest_instances(quad_at, quad_at, pair_at));
+    let length = guest_bytes.len() as u64;
+    let guest_buffer = scene.gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, length)?;
+    gpu::write(&guest_buffer, 0, &guest_bytes)?;
+    scene
+        .space
+        .map(GUEST_GPU_INSTANCES, length, gpu::address(&guest_buffer));
+    let source = scene
+        .space
+        .translate(GUEST_GPU_INSTANCES, length)
+        .context("guest instances")?;
+    let (table, holds) = scene.registry.bottom_table();
+    ensure!(
+        table.windows(2).all(|pair| pair[0][0] < pair[1][0]),
+        "the bottom table is not sorted"
+    );
+    let table_data = table_bytes(&table);
+    let table_buffer = scene
+        .gpu
+        .buffer(D3D12_HEAP_TYPE_UPLOAD, table_data.len() as u64)?;
+    gpu::write(&table_buffer, 0, &table_data)?;
+    let rewritten = scene.gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, length)?;
+    let rewritten_readback = scene.gpu.buffer(D3D12_HEAP_TYPE_READBACK, length)?;
+    rewriter.record(
+        &scene.gpu.list,
+        GpuRewrite {
+            table: gpu::address(&table_buffer),
+            entries: table.len() as u32,
+            source,
+            destination: gpu::address(&rewritten),
+            count: PLACEMENTS.len() as u32,
+            inactive: scene.inactive.address,
+        },
+    )?;
+    gpu::transition(
+        &scene.gpu.list,
+        &rewritten,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    unsafe {
+        scene
+            .gpu
+            .list
+            .CopyBufferRegion(&rewritten_readback, 0, &rewritten, 0, length)
+    };
+    gpu::transition(
+        &scene.gpu.list,
+        &rewritten,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    let gpu_top = top_build();
+    let destination = scene.registry.record(
+        GUEST_TOP,
+        Kind::Top,
+        gpu_top.flags,
+        pre_top.result,
+        None,
+        holds,
+    )?;
+    host::record_build(
+        &scene.gpu.list,
+        &scene.support,
+        &gpu_top.with_instances(gpu::address(&rewritten)),
+        Target {
+            destination,
+            source: 0,
+            scratch: scene.scratch,
+        },
+    )?;
+    scene.gpu.run()?;
+    let mut on_cpu = Instance::read(&guest_bytes)?;
+    scene.registry.rewrite(&mut on_cpu, scene.inactive.address);
+    ensure!(
+        gpu::read(&rewritten_readback, length as usize)? == Instance::write(&on_cpu),
+        "the GPU rewrite differs from the CPU rewrite"
+    );
+    tracer.record(scene.gpu, scene_host);
+    scene.gpu.run()?;
+    let (hits, misses) = compare(&tracer.results()?, &expected)?;
+    report.pass(
+        "P11",
+        format!(
+            "instance descriptions in guest GPU memory rewritten by a compute pass over a {}-entry table match the CPU rewrite byte for byte; {hits} hits and {misses} misses unchanged",
+            table.len()
         ),
     );
 

@@ -25,6 +25,7 @@ The script compiles the `main` and `boxes_main` entries of `trace.hlsl` with the
 | P06 | A clone copy of the quad replaces one instance's structure, and the pair is updated in place after one triangle moves. The rebuilt scene matches the moved reference; four rays change. |
 | P07 | Tiers map to their features; missing features return `E_NOTIMPL`. |
 | P09 | The quad's compacted size is emitted on the GPU, read back and used to compact it into another block; the scene rebuilt over the compacted copy gives the P03 results. Compacting the pair, built without allow compaction, is refused. |
+| P11 | The five instance descriptions are placed in guest GPU memory, rewritten by the product's compute pass over the bottom table and compared byte for byte with the CPU rewrite; the top level built from the GPU result gives the P03 results. |
 | P10 | A bottom level of two procedural boxes in two instances. The `boxes_main` entry intersects each candidate box along the ray and commits procedural hits; 28 hits and 164 misses match the CPU reference with exact instance and primitive indices and `t` within 1e-4. |
 | P08 | Reports the host tier. A forced unsupported tier returns zero prebuild sizes and refuses builds; without inline queries the trace cases are skipped with an explicit result. |
 
@@ -36,6 +37,6 @@ The root signature adds a fifth parameter, a root SRV for the box bounds (24 byt
 
 ## Results
 
-On Windows 11 x64 with Rust 1.98.1 and DXC from Windows SDK 10.0.26100, cases P01 to P08 passed on an NVIDIA GeForce RTX 4060 (driver 32.0.16.2140) and all ten passed on WARP, both reporting tier 1.1. WARP terminated with an access violation while building a top level with a null instance structure address; the inactive structure replaced null addresses and both adapters pass.
+On Windows 11 x64 with Rust 1.98.1 and DXC from Windows SDK 10.0.26100, all eleven cases passed on an NVIDIA GeForce RTX 4060 (driver 32.0.16.2140) and on WARP, both reporting tier 1.1. The quad compacted from 2816 to 1152 bytes on the RTX 4060; WARP reports equal sizes (216 bytes). WARP terminated with an access violation while building a top level with a null instance structure address; the inactive structure replaced null addresses and both adapters pass.
 
-Ray dispatch state objects, indirect dispatch and GPU-produced instance descriptions are not covered yet.
+Ray dispatch state objects and indirect dispatch are not covered yet.
