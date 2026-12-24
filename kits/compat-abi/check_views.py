@@ -117,6 +117,46 @@ void main()
 }
 """
 
+NULL_TEXTURE_SHADER = b"""
+Texture1D<uint> one : register(t0);
+Texture1DArray<uint> one_array : register(t1);
+Texture2D<uint> two : register(t2);
+Texture2DArray<uint> two_array : register(t3);
+Texture2DMS<uint, 4> samples : register(t4);
+Texture2DMSArray<uint, 4> sample_array : register(t5);
+Texture3D<uint> three : register(t6);
+RWBuffer<uint> output_data : register(u0);
+RWTexture1D<uint> write_one : register(u1);
+RWTexture1DArray<uint> write_one_array : register(u2);
+RWTexture2D<uint> write_two : register(u3);
+RWTexture2DArray<uint> write_two_array : register(u4);
+RWTexture3D<uint> write_three : register(u5);
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    output_data[0] = 0x12345678;
+    output_data[1] = one.Load(int2(0, 0));
+    output_data[2] = one_array.Load(int3(0, 0, 0));
+    output_data[3] = two.Load(int3(0, 0, 0));
+    output_data[4] = two_array.Load(int4(0, 0, 0, 0));
+    output_data[5] = samples.Load(int2(0, 0), 0);
+    output_data[6] = sample_array.Load(int3(0, 0, 0), 0);
+    output_data[7] = three.Load(int4(0, 0, 0, 0));
+    write_one[0] = 77;
+    write_one_array[uint2(0, 0)] = 77;
+    write_two[uint2(0, 0)] = 77;
+    write_two_array[uint3(0, 0, 0)] = 77;
+    write_three[uint3(0, 0, 0)] = 77;
+    DeviceMemoryBarrier();
+    output_data[8] = write_one[0];
+    output_data[9] = write_one_array[uint2(0, 0)];
+    output_data[10] = write_two[uint2(0, 0)];
+    output_data[11] = write_two_array[uint3(0, 0, 0)];
+    output_data[12] = write_three[uint3(0, 0, 0)];
+}
+"""
+
 
 class CopyLocation(c.Structure):
     _fields_ = [
@@ -336,6 +376,45 @@ class DescriptorCompute(unittest.TestCase):
         self.assertEqual(pipeline(self.device, c.byref(desc), guid(PIPELINE), c.byref(rejected)),
                          NOT_IMPLEMENTED)
         self.assertIsNone(rejected.value)
+
+    def test_null_texture_views_keep_their_dimensions_and_discard_writes(self):
+        device = self.device
+        shader_dimensions = range(2, 11)
+        unordered_dimensions = (2, 3, 4, 5, 8)
+        root = self.root_signature((((0, len(shader_dimensions), 0), (1, 1 + len(unordered_dimensions), 0)),))
+        shader = compile_shader(NULL_TEXTURE_SHADER)
+        desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
+        result_words = 13
+        result_bytes = result_words * 4
+        output = self.buffer(result_bytes, 1, 0, flags=4)
+        readback = self.buffer(result_bytes, 3, 0x400)
+        heap = self.heap(len(shader_dimensions) + len(unordered_dimensions) + 1, True)
+        start = method(heap, 10, ADDRESS)(heap)
+        create_srv = method(device, 18, None, PTR, PTR, ADDRESS)
+        for index, dimension in enumerate(shader_dimensions):
+            desc = (U32 * 10)(R32_UINT, dimension, DEFAULT_COMPONENT_MAPPING, 0, 0, 1)
+            create_srv(device, None, c.byref(desc), start + index * STRIDE)
+        create_uav = method(device, 19, None, PTR, PTR, PTR, ADDRESS)
+        uav_start = start + len(shader_dimensions) * STRIDE
+        output_view = (U32 * 10)(R32_UINT, BUFFER, 0, 0, result_words)
+        create_uav(device, output, None, c.byref(output_view), uav_start)
+        for index, dimension in enumerate(unordered_dimensions, start=1):
+            desc = (U32 * 10)(R32_UINT, dimension)
+            create_uav(device, None, None, c.byref(desc), uav_start + index * STRIDE)
+        self.recorder()
+        method(self.commands, 25, None, PTR)(self.commands, program)
+        method(self.commands, 32, None, U32, PTR)(self.commands, 1, (PTR * 1)(heap))
+        method(self.commands, 33, None, PTR)(self.commands, root)
+        method(self.commands, 35, None, U32, ADDRESS)(self.commands, 0, start)
+        self.transition(output, 0, 8)
+        method(self.commands, 14, None, U32, U32, U32)(self.commands, 1, 1, 1)
+        self.transition(output, 8, 0x800)
+        self.copy_buffer(readback, output, result_bytes)
+        self.submit(1)
+        self.finish(1)
+        self.assertEqual(struct.unpack(f"<{result_words}I", self.read(readback, result_bytes)),
+                         (0x12345678,) + (0,) * (result_words - 1))
 
     def test_shader_reads_copied_cbv_and_srv_and_writes_uav(self):
         self.assertEqual(c.sizeof(Transition), 32)
