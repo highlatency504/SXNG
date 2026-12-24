@@ -1,0 +1,14 @@
+[package]
+name = "sxng-input"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "gameinput"
+crate-type = ["cdylib"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_System_Performance", "Win32_UI_Input_XboxController",
+] }
