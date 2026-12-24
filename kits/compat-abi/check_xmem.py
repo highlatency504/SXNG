@@ -280,16 +280,23 @@ class XmemCheck(unittest.TestCase):
             self.assertTrue(allocate(0x280, ctypes.byref(count), pages))
             return pages
 
-        before = handle_count()
+        before = memory_statistics()
         with ThreadPoolExecutor(max_workers=4) as workers:
             batches = list(workers.map(reserve, range(1, 21)))
         try:
-            self.assertEqual(handle_count(), before + len(batches))
-            self.assertEqual(len({page for pages in batches for page in pages}), sum(map(len, batches)))
+            allocated = memory_statistics()
+            page_count = sum(map(len, batches))
+            self.assertEqual(allocated.backing_sections, before.backing_sections + len(batches))
+            self.assertEqual(allocated.live_physical_pages, before.live_physical_pages + page_count)
+            self.assertEqual(allocated.held_physical_pages, before.held_physical_pages + page_count)
+            self.assertEqual(len({page for pages in batches for page in pages}), page_count)
         finally:
             for pages in reversed(batches):
                 self.assertTrue(free(len(pages), pages))
-        self.assertEqual(handle_count(), before)
+        released = memory_statistics()
+        self.assertEqual(released.backing_sections, before.backing_sections)
+        self.assertEqual(released.live_physical_pages, before.live_physical_pages)
+        self.assertEqual(released.held_physical_pages, before.held_physical_pages)
 
     def test_virtual_query_reports_cpu_pages_from_current_process(self):
         allocate = bind("XMemVirtualAlloc", ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
