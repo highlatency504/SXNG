@@ -266,26 +266,36 @@ unsafe fn submit<const SLOT: usize>(this: *const Queue, count: u32, lists: *cons
 
 unsafe extern "system" fn signal(this: *const Queue, fence: *const c_void, value: u64) -> i32 {
     let queue = unsafe { &*this };
-    let Some(fence) = (unsafe { fence::native_for(fence, &queue.parent) }) else {
+    let Some(fence) = (unsafe { fence::values_for(fence, &queue.parent) }) else {
         return E_INVALIDARG;
     };
-    let _commands = match unsafe { &*queue.parent.as_ptr() }.commands.lock() {
-        Ok(commands) => commands,
-        Err(error) => return error,
+    let commands = &unsafe { &*queue.parent.as_ptr() }.commands;
+    if let Err(error) = commands.start_worker() {
+        return error;
+    }
+    let result = match commands.lock() {
+        Ok(mut runtime) => {
+            runtime.signal(queue.id, &queue.host, fence, value, commands.signal_event())
+        }
+        Err(error) => Err(error),
     };
-    unsafe { queue.host.Signal(fence, value) }.map_or_else(|error| error.code().0, |()| S_OK)
+    commands.wake();
+    result.err().unwrap_or(S_OK)
 }
 
 unsafe extern "system" fn wait(this: *const Queue, fence: *const c_void, value: u64) -> i32 {
     let queue = unsafe { &*this };
-    let Some(fence) = (unsafe { fence::native_for(fence, &queue.parent) }) else {
+    let Some(fence) = (unsafe { fence::values_for(fence, &queue.parent) }) else {
         return E_INVALIDARG;
     };
-    let _commands = match unsafe { &*queue.parent.as_ptr() }.commands.lock() {
+    let mut commands = match unsafe { &*queue.parent.as_ptr() }.commands.lock() {
         Ok(commands) => commands,
         Err(error) => return error,
     };
-    unsafe { queue.host.Wait(fence, value) }.map_or_else(|error| error.code().0, |()| S_OK)
+    commands
+        .wait(queue.id, &queue.host, fence, value)
+        .err()
+        .unwrap_or(S_OK)
 }
 
 unsafe extern "system" fn timestamp_frequency(this: *const Queue, out: *mut u64) -> i32 {

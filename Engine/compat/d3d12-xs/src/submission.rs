@@ -1,10 +1,12 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     thread::{self, JoinHandle},
 };
 
-use sxng_command_state::{AllocatorId, DeviceState, Error, ListId, QueueId, QueueKind};
+use sxng_command_state::{
+    AllocatorId, DeviceState, Error, ListId, QueueId, QueueKind, SignalPoint, SignalVisibility,
+};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -24,7 +26,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::command_list::SubmissionList;
+use super::{command_list::SubmissionList, fence::FenceValues};
 
 pub(super) fn kind(native: D3D12_COMMAND_LIST_TYPE) -> Option<QueueKind> {
     match native {
@@ -69,9 +71,19 @@ impl Drop for WakeEvent {
 struct NativeQueue {
     _host: ID3D12CommandQueue,
     completion: ID3D12Fence,
+    signal_completion: ID3D12Fence,
+    signal_serial: u64,
+    signals: VecDeque<PendingSignal>,
     submitted: u64,
     observed: u64,
     retired: bool,
+}
+
+struct PendingSignal {
+    marker: u64,
+    point: SignalPoint,
+    fence: Arc<FenceValues>,
+    value: u64,
 }
 
 pub(super) struct Flight {
@@ -226,7 +238,7 @@ impl Runtime {
     fn pending(&self) -> bool {
         self.queues
             .values()
-            .any(|queue| queue.observed < queue.submitted)
+            .any(|queue| queue.observed < queue.submitted || !queue.signals.is_empty())
     }
 
     pub(super) fn register_queue(
@@ -236,18 +248,121 @@ impl Runtime {
     ) -> Result<QueueId, i32> {
         let completion: ID3D12Fence = unsafe { self.host.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|error| error.code().0)?;
+        let signal_completion: ID3D12Fence =
+            unsafe { self.host.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+                .map_err(|error| error.code().0)?;
         let id = self.tracker.create_queue(kind).map_err(hresult)?;
         self.queues.insert(
             id,
             NativeQueue {
                 _host: native.clone(),
                 completion,
+                signal_completion,
+                signal_serial: 0,
+                signals: VecDeque::new(),
                 submitted: 0,
                 observed: 0,
                 retired: false,
             },
         );
         Ok(id)
+    }
+
+    pub(super) fn signal(
+        &mut self,
+        id: QueueId,
+        host: &ID3D12CommandQueue,
+        fence: &Arc<FenceValues>,
+        value: u64,
+        event: HANDLE,
+    ) -> Result<(), i32> {
+        fence.status()?;
+        let point = self.tracker.signal_point(id).map_err(hresult)?;
+        let queue = self.queues.get_mut(&id).ok_or(E_INVALIDARG)?;
+        let marker = queue
+            .signal_serial
+            .checked_add(1)
+            .filter(|&value| value != u64::MAX)
+            .ok_or(E_FAIL)?;
+        queue.signals.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        unsafe { host.Signal(&fence.gpu, value) }.map_err(|error| error.code().0)?;
+        if let Err(error) = unsafe { host.Signal(&queue.signal_completion, marker) } {
+            fence.fail(error.code().0);
+            self.failed = Some(error.code().0);
+            return Err(error.code().0);
+        }
+        fence.queued();
+        queue.signals.push_back(PendingSignal {
+            marker,
+            point,
+            fence: fence.clone(),
+            value,
+        });
+        queue.signal_serial = marker;
+        let _ = unsafe { queue.signal_completion.SetEventOnCompletion(marker, event) };
+        Ok(())
+    }
+
+    pub(super) fn wait(
+        &mut self,
+        id: QueueId,
+        host: &ID3D12CommandQueue,
+        fence: &Arc<FenceValues>,
+        value: u64,
+    ) -> Result<(), i32> {
+        fence.status()?;
+        let completed = unsafe { fence.gpu.GetCompletedValue() };
+        if completed >= value {
+            self.poll();
+            if let Some(error) = self.failed {
+                return Err(error);
+            }
+            fence.status()?;
+        }
+        let mut dependency = None;
+        let mut producer = None;
+        let mut publication_needed = false;
+        let mut ambiguous = false;
+        for (&source, queue) in &self.queues {
+            for signal in &queue.signals {
+                if !Arc::ptr_eq(&signal.fence, fence) || signal.value < value {
+                    continue;
+                }
+                if completed >= value
+                    && (signal.value != completed
+                        || !signal
+                            .point
+                            .points()
+                            .all(|point| self.tracker.is_complete(point)))
+                {
+                    continue;
+                }
+                ambiguous |= producer.is_some_and(|previous| previous != source);
+                producer = Some(source);
+                publication_needed |= self
+                    .tracker
+                    .signal_requires_publication(&signal.point)
+                    .map_err(hresult)?;
+                dependency.get_or_insert_with(|| {
+                    (
+                        queue.signal_completion.clone(),
+                        signal.marker,
+                        signal.point.clone(),
+                    )
+                });
+            }
+        }
+        if publication_needed && ambiguous {
+            return Err(E_INVALIDARG);
+        }
+        unsafe { host.Wait(&fence.gpu, value) }.map_err(|error| error.code().0)?;
+        if publication_needed && let Some((marker, serial, point)) = dependency {
+            if completed < value {
+                unsafe { host.Wait(&marker, serial) }.map_err(|error| error.code().0)?;
+            }
+            self.tracker.wait_for(id, &point).map_err(hresult)?;
+        }
+        Ok(())
     }
 
     pub(super) fn execute(
@@ -316,8 +431,37 @@ impl Runtime {
         if self.failed.is_none() {
             self.failed = failure;
         }
-        self.queues
-            .retain(|&id, queue| !queue.retired || tracker.release_queue(id).is_err());
+        let removed = self
+            .failed
+            .filter(|_| unsafe { self.host.GetDeviceRemovedReason() }.is_err());
+        for queue in self.queues.values_mut() {
+            if queue.signals.is_empty() {
+                continue;
+            }
+            let completed = unsafe { queue.signal_completion.GetCompletedValue() };
+            if let Some(error) = removed.or((completed == u64::MAX).then_some(E_FAIL)) {
+                for signal in queue.signals.drain(..) {
+                    signal.fence.retire(Err(error));
+                }
+                continue;
+            }
+            while let Some(signal) = queue.signals.front() {
+                if signal.marker > completed {
+                    break;
+                }
+                let result = match tracker.signal_visibility(&signal.point) {
+                    Ok(SignalVisibility::Ready) => Ok(signal.value),
+                    Ok(SignalVisibility::Pending) => break,
+                    Ok(SignalVisibility::PublicationFailed(_)) => Err(E_FAIL),
+                    Err(error) => Err(hresult(error)),
+                };
+                let signal = queue.signals.pop_front().unwrap();
+                signal.fence.retire(result);
+            }
+        }
+        self.queues.retain(|&id, queue| {
+            !queue.retired || !queue.signals.is_empty() || tracker.release_queue(id).is_err()
+        });
         self.retired_allocators
             .retain(|&id| tracker.release_allocator(id).is_err());
     }

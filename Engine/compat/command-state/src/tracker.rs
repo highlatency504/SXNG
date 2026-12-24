@@ -814,6 +814,24 @@ impl<P> DeviceState<P> {
         Ok(failure.map_or(SignalVisibility::Ready, SignalVisibility::PublicationFailed))
     }
 
+    pub fn signal_requires_publication(&self, signal: &SignalPoint) -> Result<bool, Error> {
+        self.check_device(signal.device)?;
+        for point in signal.points() {
+            let queue = self.queues.get(&point.queue).ok_or(Error::UnknownQueue)?;
+            if queue
+                .pending_publications
+                .front()
+                .is_some_and(|&serial| serial <= point.serial)
+                || queue
+                    .first_failed_publication
+                    .is_some_and(|serial| serial <= point.serial)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn is_complete(&self, point: CompletionPoint) -> bool {
         self.queues
             .get(&point.queue)
