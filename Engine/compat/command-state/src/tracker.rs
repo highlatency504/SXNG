@@ -634,6 +634,15 @@ impl<P> DeviceState<P> {
         )
     }
 
+    pub fn record_indirect_dispatch_with_barriers(
+        &mut self,
+        list: ListId,
+        barriers: &[Barrier],
+        accesses: &[Access],
+    ) -> Result<(), Error> {
+        self.record_shader_work(list, Operation::Dispatch, true, barriers, accesses)
+    }
+
     pub fn record_draw_with_barriers(
         &mut self,
         list: ListId,

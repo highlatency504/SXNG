@@ -1,10 +1,13 @@
-use std::{ffi::c_void, ptr, slice};
+use std::{ffi::c_void, ptr, slice, sync::Arc};
 
 use windows::Win32::{
     Foundation::RECT,
     Graphics::{
         Direct3D::D3D_PRIMITIVE_TOPOLOGY,
-        Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_VIEWPORT},
+        Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
+            D3D12_VIEWPORT,
+        },
     },
 };
 
@@ -16,6 +19,7 @@ use super::{
         writeback::ShaderCall,
     },
     List, Recording,
+    indirect::{self, IndexBuffer},
 };
 
 #[derive(Default)]
@@ -23,11 +27,12 @@ pub(super) struct Raster {
     topology: bool,
     viewports: u32,
     scissors: u32,
+    pub(super) index: Option<Arc<IndexBuffer>>,
 }
 
 impl Raster {
-    pub(super) fn ready(&self) -> bool {
-        self.topology && self.viewports != 0 && self.viewports == self.scissors
+    pub(super) fn ready(&self, mesh: bool) -> bool {
+        (mesh || self.topology) && self.viewports != 0 && self.viewports == self.scissors
     }
 }
 
@@ -229,6 +234,7 @@ pub(super) unsafe extern "system" fn instanced(
             .record_work(
                 ShaderCall::Draw,
                 vertices != 0 && instances != 0,
+                indirect::Operands::default(),
                 |host| unsafe {
                     host.DrawInstanced(vertices, instances, first_vertex, first_instance)
                 },
@@ -236,5 +242,56 @@ pub(super) unsafe extern "system" fn instanced(
             .is_none()
     {
         unsupported_slot::<COMMAND_LIST, 12>()
+    }
+}
+
+pub(super) unsafe extern "system" fn index_buffer(
+    this: *const List,
+    view: *const D3D12_INDEX_BUFFER_VIEW,
+) {
+    let list = unsafe { &*this };
+    if !view.is_aligned()
+        || !list.record_graphics(|recording| {
+            recording.raster.index = if view.is_null() {
+                None
+            } else {
+                let device = unsafe { &*list.parent.as_ptr() };
+                Some(IndexBuffer::acquire(device, unsafe { view.read() })?)
+            };
+            Some(())
+        })
+    {
+        unsupported_slot::<COMMAND_LIST, 47>();
+    }
+}
+
+pub(super) unsafe extern "system" fn indexed(
+    this: *const List,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) {
+    let list = unsafe { &*this };
+    if list.guest.kind != D3D12_COMMAND_LIST_TYPE_DIRECT
+        || list
+            .record_work(
+                ShaderCall::Indexed(Some((first_index, indices))),
+                indices != 0 && instances != 0,
+                indirect::Operands::default(),
+                |host| unsafe {
+                    host.DrawIndexedInstanced(
+                        indices,
+                        instances,
+                        first_index,
+                        base_vertex,
+                        first_instance,
+                    )
+                },
+            )
+            .is_none()
+    {
+        unsupported_slot::<COMMAND_LIST, 13>();
     }
 }

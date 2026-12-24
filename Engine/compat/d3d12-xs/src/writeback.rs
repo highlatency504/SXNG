@@ -158,10 +158,39 @@ impl Shadow {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BufferRead {
+    Indirect,
+    Index,
+}
+
+impl BufferRead {
+    fn state(self) -> State {
+        match self {
+            Self::Indirect => State::INDIRECT_ARGUMENT,
+            Self::Index => State::INDEX,
+        }
+    }
+
+    fn visibility(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+        match self {
+            Self::Indirect => (
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            ),
+            Self::Index => (
+                D3D12_BARRIER_SYNC_INDEX_INPUT,
+                D3D12_BARRIER_ACCESS_INDEX_BUFFER,
+            ),
+        }
+    }
+}
+
 pub(super) struct ShadowUse {
     pub shadow: Arc<Shadow>,
     pub range: ByteRange,
     pub writes: bool,
+    buffer_read: Option<BufferRead>,
 }
 
 impl ShadowUse {
@@ -173,7 +202,19 @@ impl ShadowUse {
             shadow,
             range: ByteRange::new(offset, bytes).ok()?,
             writes,
+            buffer_read: None,
         })
+    }
+
+    pub(super) fn buffer(
+        shadow: Arc<Shadow>,
+        offset: u64,
+        bytes: u64,
+        read: BufferRead,
+    ) -> Option<Self> {
+        let mut usage = Self::new(shadow, offset, bytes, false)?;
+        usage.buffer_read = Some(read);
+        Some(usage)
     }
 
     fn access(&self, read_state: State) -> Access {
@@ -186,7 +227,11 @@ impl ShadowUse {
                 UavOrdering::Required,
             )
         } else {
-            Access::read(id, Subresources::All, read_state)
+            Access::read(
+                id,
+                Subresources::All,
+                self.buffer_read.map_or(read_state, BufferRead::state),
+            )
         };
         access.with_buffer_range(self.range)
     }
@@ -194,7 +239,19 @@ impl ShadowUse {
 
 pub(super) enum ShaderCall {
     Dispatch([u32; 3]),
+    IndirectDispatch,
     Draw,
+    Indexed(Option<(u32, u32)>),
+    Mesh,
+}
+
+fn buffer_read_sync(kind: D3D12_COMMAND_LIST_TYPE) -> D3D12_BARRIER_SYNC {
+    let common = shader_sync(kind) | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT;
+    if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
+        common | D3D12_BARRIER_SYNC_INDEX_INPUT
+    } else {
+        common
+    }
 }
 
 pub(super) fn record_shader_work(
@@ -202,35 +259,41 @@ pub(super) fn record_shader_work(
     list: ListId,
     native: &ID3D12GraphicsCommandList7,
     call: ShaderCall,
-    uses: &[ShadowUse],
+    uses: &[&ShadowUse],
 ) -> Result<(), i32> {
     if uses.is_empty() {
         return Ok(());
     }
     let (read_state, after_sync) = match call {
-        ShaderCall::Dispatch(_) => (State::NON_PIXEL_SHADER, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
-        ShaderCall::Draw => (
+        ShaderCall::Dispatch(_) | ShaderCall::IndirectDispatch => {
+            (State::NON_PIXEL_SHADER, D3D12_BARRIER_SYNC_COMPUTE_SHADING)
+        }
+        ShaderCall::Draw | ShaderCall::Indexed(_) | ShaderCall::Mesh => (
             State::NON_PIXEL_SHADER
                 .combine_reads(State::PIXEL_SHADER)
                 .map_err(submission::hresult)?,
             D3D12_BARRIER_SYNC_ALL_SHADING,
         ),
     };
-    let mut resources = BTreeMap::<ResourceId, (&Shadow, D3D12_BARRIER_ACCESS)>::new();
+    let mut resources =
+        BTreeMap::<ResourceId, (&Shadow, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS)>::new();
     let mut accesses = Vec::new();
     accesses
         .try_reserve_exact(uses.len())
         .map_err(|_| E_OUTOFMEMORY)?;
     for usage in uses {
-        let access = if usage.writes {
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-        } else {
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        let (sync, access) = match usage.buffer_read {
+            Some(read) => read.visibility(),
+            None if usage.writes => (after_sync, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            None => (after_sync, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
         };
         resources
             .entry(usage.shadow.id)
-            .and_modify(|entry| entry.1 |= access)
-            .or_insert((&usage.shadow, access));
+            .and_modify(|entry| {
+                entry.1 |= sync;
+                entry.2 |= access;
+            })
+            .or_insert((&usage.shadow, sync, access));
         accesses.push(usage.access(read_state));
     }
     let mut barriers = Vec::new();
@@ -242,19 +305,30 @@ pub(super) fn record_shader_work(
         ShaderCall::Dispatch(groups) => {
             tracker.record_dispatch_with_barriers(list, groups, &barriers, &accesses)
         }
-        ShaderCall::Draw => tracker.record_draw_with_barriers(list, &barriers, &accesses),
+        ShaderCall::IndirectDispatch => {
+            tracker.record_indirect_dispatch_with_barriers(list, &barriers, &accesses)
+        }
+        ShaderCall::Draw | ShaderCall::Indexed(_) | ShaderCall::Mesh => {
+            tracker.record_draw_with_barriers(list, &barriers, &accesses)
+        }
     }
     .map_err(submission::hresult)?;
-    let before_sync = shader_sync(unsafe { native.GetType() });
-    for (shadow, after) in resources.values() {
+    let kind = unsafe { native.GetType() };
+    let before_sync = D3D12_BARRIER_SYNC_COPY | buffer_read_sync(kind);
+    let mut before_access = D3D12_BARRIER_ACCESS_COPY_DEST
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+    if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
+        before_access |= D3D12_BARRIER_ACCESS_INDEX_BUFFER;
+    }
+    for (shadow, sync, after) in resources.values() {
         buffer_barrier(
             native,
             &shadow.native,
-            D3D12_BARRIER_SYNC_COPY | before_sync,
-            D3D12_BARRIER_ACCESS_COPY_DEST
-                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            after_sync,
+            before_sync,
+            before_access,
+            *sync,
             *after,
         );
     }

@@ -39,6 +39,7 @@ struct Span {
 pub(super) enum PipelineKind {
     Compute,
     Graphics,
+    Mesh,
 }
 
 pub(super) struct Program {
@@ -345,6 +346,7 @@ pub(super) struct ShaderHeaps {
 
 pub(super) struct ShaderWork {
     program: Arc<Program>,
+    pub(super) operands: super::command_list::indirect::Operands,
     table: Table,
     samplers: Option<ID3D12DescriptorHeap>,
     view_step: u64,
@@ -418,6 +420,7 @@ impl Bindings {
         let step = |kind| u64::from(unsafe { device.host.GetDescriptorHandleIncrementSize(kind) });
         Some(ShaderWork {
             program: program.clone(),
+            operands: Default::default(),
             table,
             samplers,
             view_step: step(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -462,19 +465,19 @@ impl ShaderHeaps {
 
 impl ShaderWork {
     pub(super) fn refresh(&self) -> bool {
-        self.table.reads.iter().all(|read| read.refresh().is_ok())
+        self.address_reads().all(|read| read.refresh().is_ok())
     }
 
-    pub(super) fn shadow_uses(&self) -> &[super::writeback::ShadowUse] {
-        if self.active {
-            &self.table.shadow_uses
-        } else {
-            &[]
-        }
+    pub(super) fn shadow_uses(&self) -> impl Iterator<Item = &super::writeback::ShadowUse> {
+        self.table
+            .shadow_uses
+            .iter()
+            .chain(self.operands.shadow_uses())
+            .filter(|_| self.active)
     }
 
-    pub(super) fn address_reads(&self) -> &[super::upload::AddressRead] {
-        &self.table.reads
+    pub(super) fn address_reads(&self) -> impl Iterator<Item = &super::upload::AddressRead> {
+        self.table.reads.iter().chain(self.operands.address_reads())
     }
 
     pub(super) fn bind(&self, list: &ID3D12GraphicsCommandList) {
@@ -483,7 +486,9 @@ impl ShaderWork {
             list.SetPipelineState(&self.program.host);
             match self.program.kind {
                 PipelineKind::Compute => list.SetComputeRootSignature(&layout.host),
-                PipelineKind::Graphics => list.SetGraphicsRootSignature(&layout.host),
+                PipelineKind::Graphics | PipelineKind::Mesh => {
+                    list.SetGraphicsRootSignature(&layout.host)
+                }
             }
             match (&self.table.heap, &self.samplers) {
                 (Some(views), Some(samplers)) => {
@@ -515,7 +520,7 @@ impl ShaderWork {
                     PipelineKind::Compute => {
                         list.SetComputeRootDescriptorTable(slot as u32, handle)
                     }
-                    PipelineKind::Graphics => {
+                    PipelineKind::Graphics | PipelineKind::Mesh => {
                         list.SetGraphicsRootDescriptorTable(slot as u32, handle)
                     }
                 }

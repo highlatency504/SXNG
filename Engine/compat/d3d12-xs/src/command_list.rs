@@ -1,4 +1,5 @@
 mod draw;
+pub(super) mod indirect;
 mod queries;
 
 use std::{
@@ -178,6 +179,7 @@ static VTABLE: Vtable<160> = {
     slots[9] = close as *const ();
     slots[10] = reset as *const ();
     slots[12] = draw::instanced as *const ();
+    slots[13] = draw::indexed as *const ();
     slots[14] = dispatch as *const ();
     slots[15] = copy_buffer_region as *const ();
     slots[16] = copy_texture_region as *const ();
@@ -196,9 +198,11 @@ static VTABLE: Vtable<160> = {
     slots[34] = draw::set_root as *const ();
     slots[35] = set_compute_table as *const ();
     slots[36] = draw::set_table as *const ();
+    slots[47] = draw::index_buffer as *const ();
     slots[50] = draw::targets as *const ();
     slots[51] = clear_depth as *const ();
     slots[52] = clear_render as *const ();
+    slots[59] = indirect::execute as *const ();
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
@@ -624,15 +628,19 @@ impl List {
             return None;
         }
         let call = writeback::ShaderCall::Dispatch([x, y, z]);
-        self.record_work(call, ![x, y, z].contains(&0), |host| unsafe {
-            host.Dispatch(x, y, z)
-        })
+        self.record_work(
+            call,
+            ![x, y, z].contains(&0),
+            indirect::Operands::default(),
+            |host| unsafe { host.Dispatch(x, y, z) },
+        )
     }
 
     fn record_work(
         &self,
         call: writeback::ShaderCall,
         active: bool,
+        mut operands: indirect::Operands,
         command: impl FnOnce(&ID3D12GraphicsCommandList),
     ) -> Option<()> {
         let mut recording = self.recording.lock().ok()?;
@@ -640,35 +648,54 @@ impl List {
             return None;
         }
         let (bindings, kind) = match call {
-            writeback::ShaderCall::Dispatch(_) => (&recording.bindings, PipelineKind::Compute),
-            writeback::ShaderCall::Draw if recording.raster.ready() => {
-                (&recording.graphics_bindings, PipelineKind::Graphics)
+            writeback::ShaderCall::Dispatch(_) | writeback::ShaderCall::IndirectDispatch => {
+                (&recording.bindings, PipelineKind::Compute)
             }
-            writeback::ShaderCall::Draw => return None,
+            writeback::ShaderCall::Draw
+            | writeback::ShaderCall::Indexed(_)
+            | writeback::ShaderCall::Mesh => {
+                if !recording
+                    .raster
+                    .ready(matches!(call, writeback::ShaderCall::Mesh))
+                {
+                    return None;
+                }
+                if let writeback::ShaderCall::Indexed(range) = call {
+                    let index = recording.raster.index.as_ref()?;
+                    if let Some((first, count)) = range
+                        && first.checked_add(count)? > index.count()
+                    {
+                        return None;
+                    }
+                    operands.index = Some(index.clone());
+                }
+                let kind = if matches!(call, writeback::ShaderCall::Mesh) {
+                    PipelineKind::Mesh
+                } else {
+                    PipelineKind::Graphics
+                };
+                (&recording.graphics_bindings, kind)
+            }
         };
         let program = recording
             .program
             .as_ref()
             .filter(|program| program.kind == kind)?;
         let device = unsafe { &*self.parent.as_ptr() };
-        let work = Arc::new(bindings.prepare(device, program, &recording.heaps, active)?);
+        let mut work = bindings.prepare(device, program, &recording.heaps, active)?;
+        work.operands = operands;
+        let work = Arc::new(work);
         recording.shader_work.try_reserve(1).ok()?;
         recording.allocator.hold_shader_work(work.clone()).ok()?;
-        if !work.shadow_uses().is_empty() {
+        let uses: Vec<_> = work.shadow_uses().collect();
+        if !uses.is_empty() {
             let id = self.id?;
             let barriers = self.barriers.as_ref()?;
             let mut runtime = device.commands.lock().ok()?;
-            writeback::record_shader_work(
-                &mut runtime.tracker,
-                id,
-                barriers,
-                call,
-                work.shadow_uses(),
-            )
-            .ok()?;
+            writeback::record_shader_work(&mut runtime.tracker, id, barriers, call, &uses).ok()?;
         }
         work.bind(&self.host);
-        command(&self.host);
+        work.operands.issue(&self.host, command);
         recording.shader_work.push(work);
         recording.pending_cache_sync = false;
         Some(())
@@ -679,7 +706,7 @@ unsafe extern "system" fn set_pipeline(this: *const List, object: *const c_void)
     let list = unsafe { &*this };
     if !list.record_shader_state(|recording| {
         let program = unsafe { compute::program(list.parent.as_ptr(), object) }?;
-        if program.kind == PipelineKind::Graphics
+        if program.kind != PipelineKind::Compute
             && list.guest.kind != D3D12_COMMAND_LIST_TYPE_DIRECT
         {
             return None;

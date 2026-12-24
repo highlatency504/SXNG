@@ -170,6 +170,25 @@ impl ViewBook {
         Some((source, *shapes.entries.get(index as usize)?))
     }
 
+    pub(super) fn input_at(
+        &self,
+        address: u64,
+        size: u64,
+    ) -> Option<(Backing, D3D12_RESOURCE_FLAGS, u64)> {
+        if let Some((source, offset)) = self.address_source(address, size) {
+            return Some((source.backing, source.desc.Flags, offset));
+        }
+        let book = self.0.lock().ok()?;
+        let (&start, id) = book.native.range(..=address).next_back()?;
+        let source = &book.buffers.get(id)?.0;
+        let offset = address - start;
+        if source.heap == D3D12_HEAP_TYPE_READBACK || offset.checked_add(size)? > source.desc.Width
+        {
+            return None;
+        }
+        Some((source.backing.clone(), source.desc.Flags, offset))
+    }
+
     pub(super) fn buffer_at(&self, address: u64, size: u64) -> Option<ID3D12Resource> {
         let book = self.0.lock().ok()?;
         let (&start, id) = book.native.range(..=address).next_back()?;

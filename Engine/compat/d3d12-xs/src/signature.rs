@@ -24,9 +24,11 @@ const XBOX_DISPATCH_SINGLE: D3D12_INDIRECT_ARGUMENT_TYPE = D3D12_INDIRECT_ARGUME
 const SIGNATURE_IID: GUID = GUID::from_u128(0xc36a797c_ec80_4f0a_8985_a7b2475082d1);
 
 #[repr(C)]
-struct Signature {
+pub(super) struct Signature {
     object: Header<8>,
-    native: ID3D12CommandSignature,
+    pub(super) native: ID3D12CommandSignature,
+    pub(super) kind: D3D12_INDIRECT_ARGUMENT_TYPE,
+    stride: u32,
     parent: DeviceRef,
 }
 
@@ -114,10 +116,30 @@ pub(super) unsafe extern "system" fn create(
     let signature = Box::new(Signature {
         object: Header::new(&VTABLE),
         native,
+        kind,
+        stride: desc.ByteStride,
         parent: unsafe { DeviceRef::retain(parent) },
     });
     unsafe { out.write(Box::into_raw(signature).cast()) };
     S_OK
+}
+
+impl Signature {
+    pub(super) unsafe fn acquire<'a>(
+        object: *const c_void,
+        parent: *mut Device,
+    ) -> Option<&'a Self> {
+        let table = object.cast::<*const Vtable<8>>();
+        if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
+            return None;
+        }
+        let signature = unsafe { &*object.cast::<Self>() };
+        (signature.parent.as_ptr() == parent).then_some(signature)
+    }
+
+    pub(super) fn span(&self, count: u32) -> u64 {
+        u64::from(count) * u64::from(self.stride)
+    }
 }
 
 unsafe fn validate_interface(iid: *const GUID, out: *mut *mut c_void) -> i32 {
