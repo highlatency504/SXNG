@@ -65,7 +65,7 @@ fn place(
     Some(total)
 }
 
-fn footprint(desc: &D3D12_RESOURCE_DESC) -> Option<D3D12_RESOURCE_ALLOCATION_INFO> {
+pub(super) fn footprint(desc: &D3D12_RESOURCE_DESC) -> Option<D3D12_RESOURCE_ALLOCATION_INFO> {
     if desc.Alignment != 0 && !desc.Alignment.is_power_of_two() {
         return None;
     }

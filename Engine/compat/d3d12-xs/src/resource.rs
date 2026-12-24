@@ -25,7 +25,9 @@ use windows_sys::{
 };
 
 use super::{
+    allocation,
     device::{Device, DeviceRef},
+    display_budget::Reservation,
     object::{
         DEVICE, Header, RESOURCE, Vtable, pageable_interface, unsupported_slot, unsupported_slots,
     },
@@ -57,6 +59,7 @@ struct Resource {
     desc: D3D12_RESOURCE_DESC,
     heap: D3D12_HEAP_PROPERTIES,
     heap_flags: D3D12_HEAP_FLAGS,
+    display_bytes: u64,
     parent: DeviceRef,
 }
 
@@ -73,6 +76,9 @@ impl Drop for Resource {
             );
         }
         device.views.remove(self.generation);
+        if self.display_bytes != 0 {
+            device.display_budget.release(self.display_bytes);
+        }
     }
 }
 
@@ -394,6 +400,17 @@ unsafe fn create_committed_resource(
             return E_INVALIDARG;
         }
     }
+    let reservation = if heap_flags == D3D12_HEAP_FLAG_ALLOW_DISPLAY {
+        match device
+            .display_budget
+            .reserve(|| allocation::footprint(&guest_desc).map(|layout| layout.SizeInBytes))
+        {
+            Ok(reservation) => reservation,
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
     let host = match committed_native(device, heap, &host_desc, state, clear) {
         Ok(host) => host,
         Err(error) => return error,
@@ -406,6 +423,7 @@ unsafe fn create_committed_resource(
             *heap,
             heap_flags,
             Backing::Committed(host),
+            reservation,
             out,
         )
     }
@@ -517,6 +535,7 @@ pub(super) unsafe extern "system" fn create_at_address(
             heap,
             D3D12_HEAP_FLAG_NONE,
             backing,
+            None,
             out,
         )
     }
@@ -543,6 +562,7 @@ unsafe fn publish(
     heap: D3D12_HEAP_PROPERTIES,
     heap_flags: D3D12_HEAP_FLAGS,
     backing: Backing,
+    reservation: Option<Reservation<'_>>,
     out: *mut *mut c_void,
 ) -> i32 {
     let Some(generation) = unsafe { &*parent }
@@ -558,6 +578,7 @@ unsafe fn publish(
         desc,
         heap,
         heap_flags,
+        display_bytes: reservation.map_or(0, Reservation::commit),
         parent: unsafe { DeviceRef::retain(parent) },
     });
     unsafe { out.write(Box::into_raw(buffer).cast()) };
