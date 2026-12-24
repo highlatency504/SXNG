@@ -251,6 +251,44 @@ fn committed(
     Ok((buffer, address))
 }
 
+pub const POSTBUILD_ALIGNMENT: u64 = 8;
+
+pub fn record_compacted_sizes(
+    list: &ID3D12GraphicsCommandList4,
+    support: &Support,
+    destination: u64,
+    sources: &[u64],
+) -> Result<(), Error> {
+    support.require(Feature::Structures)?;
+    if sources.is_empty() || destination == 0 {
+        return Err(Error::Invalid("postbuild destination or sources"));
+    }
+    if !destination.is_multiple_of(POSTBUILD_ALIGNMENT) {
+        return Err(Error::Misaligned {
+            field: "postbuild destination",
+            alignment: POSTBUILD_ALIGNMENT,
+        });
+    }
+    if sources
+        .iter()
+        .any(|source| *source == 0 || !source.is_multiple_of(STRUCTURE_ALIGNMENT))
+    {
+        return Err(Error::Misaligned {
+            field: "structure",
+            alignment: STRUCTURE_ALIGNMENT,
+        });
+    }
+    let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+        DestBuffer: destination,
+        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+    };
+    unsafe {
+        list.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, sources);
+        list.ResourceBarrier(&[uav_barrier()]);
+    }
+    Ok(())
+}
+
 pub fn structure_buffer(device: &ID3D12Device5, size: u64) -> Result<(ID3D12Resource, u64), Error> {
     committed(
         device,

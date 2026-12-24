@@ -188,6 +188,32 @@ impl<B> Registry<B> {
         Ok(host)
     }
 
+    pub fn compactable(&self, address: u64) -> Result<u64, Error> {
+        let structure = self
+            .structures
+            .get(&address)
+            .ok_or(Error::NoStructure { address })?;
+        if structure.flags & flags::ALLOW_COMPACTION == 0 {
+            return Err(Error::Invalid(
+                "compaction of a structure built without ALLOW_COMPACTION",
+            ));
+        }
+        Ok(structure.host)
+    }
+
+    pub fn compact(
+        &mut self,
+        source: u64,
+        destination: u64,
+        size: u64,
+    ) -> Result<(u64, u64), Error> {
+        self.compactable(source)?;
+        if size == 0 {
+            return Err(Error::Invalid("compacted size"));
+        }
+        self.copy(source, destination, size)
+    }
+
     pub fn copy(&mut self, source: u64, destination: u64, size: u64) -> Result<(u64, u64), Error> {
         let previous = self
             .structures

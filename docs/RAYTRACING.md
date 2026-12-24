@@ -31,7 +31,7 @@ A `Build` holds build flags and either bottom-level geometries or a top-level in
 
 Structure memory consists of blocks: guest address ranges backed by host buffers in the acceleration structure state, both 256-byte aligned and not overlapping. `host::structure_buffer` creates such a buffer. A structure is placed at a 256-byte aligned guest address inside a block, with at least the host prebuild result size before the block ends; otherwise placement returns `Misaligned`, `Unmapped` or `TooSmall`. Guests size their structures with the host prebuild sizes.
 
-`Registry::record` places a build and returns the host destination. A new structure replaces every structure whose range it overlaps. An update needs a source structure of the same level that was built with allow update and has the same flags apart from perform update; otherwise it returns `NoStructure` or `Invalid`. `Registry::copy` places a clone or compaction of a structure, keeping its level, flags and held blocks.
+`Registry::record` places a build and returns the host destination. A new structure replaces every structure whose range it overlaps. An update needs a source structure of the same level that was built with allow update and has the same flags apart from perform update; otherwise it returns `NoStructure` or `Invalid`. `Registry::copy` places a clone of a structure, keeping its level, flags and held blocks. `Registry::compact` does the same for a compaction and requires a structure built with allow compaction and a nonzero compacted size; `Registry::compactable` returns the host address to query.
 
 ## Instances
 
@@ -55,12 +55,13 @@ The registry is not synchronized internally. Its owner, the graphics device adap
 | `prebuild` | Host result, scratch and update scratch sizes for a valid build; zero sizes without support. |
 | `record_build` | Validates the build and records it with 256-byte aligned destination and scratch. An update requires a source address and a build rejects one. |
 | `record_copy` | Records a clone or compaction between 256-byte aligned structures. |
+| `record_compacted_sizes` | Records the compacted size of each 256-byte aligned source structure as a u64 at an 8-byte aligned destination, followed by a UAV barrier. |
 | `structure_buffer` | Default-heap buffer with unordered access in the acceleration structure state. |
 | `inactive_structure` | Inactive structure for unknown instance references. |
 | `read_inputs` | Unsafe: the inputs and every geometry description they name must be readable during the call. |
 
 ## Verification and limitations
 
-The kit covers Windows header constants and input layouts, validation and registry errors, capability results, a synthetic two-level scene traced with inline ray queries against a CPU reference, unknown and masked instances, clone copies and in-place updates, and release during in-flight work, on hardware and WARP.
+The kit covers Windows header constants and input layouts, validation and registry errors, capability results, a synthetic two-level scene traced with inline ray queries against a CPU reference, unknown and masked instances, compaction through the emitted size, clone copies and in-place updates, procedural boxes, and release during in-flight work.
 
-The console's own structure builder interface and its console-specific geometry formats are not connected yet. Compacted size queries, box geometry tracing, ray dispatch state objects and indirect dispatch need their own cases.
+The console's own structure builder interface and its console-specific geometry formats are not connected yet. Ray dispatch state objects and indirect dispatch need their own cases.
