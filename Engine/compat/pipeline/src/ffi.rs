@@ -2,7 +2,7 @@ use std::{ffi::c_void, os::windows::ffi::OsStringExt, path::PathBuf, ptr, slice}
 
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK},
+        Foundation::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, ERROR_INSUFFICIENT_BUFFER, S_OK},
         Graphics::Direct3D12::ID3D12Device,
     },
     core::{IUnknown, Interface},
@@ -11,6 +11,7 @@ use windows::{
 use super::{
     diagnostic::{Diagnostic, Failure, Phase},
     identity::AdapterIdentity,
+    interface::{self, InterfaceDesc},
     pipeline::{Binding, CreateResult, Factory, GRAPHICS, Pipeline, Stage},
     stream::{GraphicsState, MAX_STREAM},
 };
@@ -464,4 +465,35 @@ unsafe extern "system" fn pipeline_destroy(pipeline: *mut PipelineObject) -> i32
     unsafe { (*pipeline).tag = 0 };
     drop(unsafe { Box::from_raw(pipeline) });
     S_OK.0
+}
+
+#[unsafe(export_name = "SxngPipelineBuildRootSignature")]
+unsafe extern "system" fn build_root_signature(
+    desc: *const InterfaceDesc,
+    buffer: *mut u8,
+    capacity: usize,
+    size: *mut usize,
+    diagnostic: *mut Diagnostic,
+) -> i32 {
+    if size.is_null() || !size.is_aligned() {
+        return E_POINTER.0;
+    }
+    unsafe { size.write(0) };
+    if let Err(code) = unsafe { begin(diagnostic) } {
+        return code;
+    }
+    let Some(desc) = (unsafe { desc.as_ref() }).filter(|_| desc.is_aligned()) else {
+        return unsafe { report(diagnostic, Failure::invalid(Phase::Config)) };
+    };
+    match unsafe { interface::build(desc) } {
+        Ok(bytes) => {
+            unsafe { size.write(bytes.len()) };
+            if buffer.is_null() || capacity < bytes.len() {
+                return ERROR_INSUFFICIENT_BUFFER.to_hresult().0;
+            }
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len()) };
+            S_OK.0
+        }
+        Err(failure) => unsafe { report(diagnostic, failure) },
+    }
 }

@@ -4,5 +4,6 @@ mod cache;
 mod diagnostic;
 mod ffi;
 mod identity;
+mod interface;
 mod pipeline;
 mod stream;

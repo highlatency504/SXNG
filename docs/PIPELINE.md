@@ -30,6 +30,7 @@ All functions use the `system` calling convention, return an HRESULT and never u
 | `SxngPipelineRootSignature(pipeline, out root)` | Returns `ID3D12RootSignature` with a new reference. |
 | `SxngPipelineCheckBindings(pipeline, bindings, count, resources, samplers, out diagnostic?)` | Checks root bindings against heap sizes. |
 | `SxngPipelineDestroy(pipeline)` | Destroys the pipeline object and releases its references. |
+| `SxngPipelineBuildRootSignature(interface, buffer?, capacity, out size, out diagnostic?)` | Serializes the host root signature for a translated shader interface. |
 
 ## Structures
 
@@ -45,6 +46,9 @@ All structures use C layout, natural alignment and little-endian fields. Version
 | `AdapterIdentity` | 32 | `u32 vendor`, `u32 device`, `u32 subsystem`, `u32 revision`, `u64 driver`, `u64 luid` |
 | `Binding` | 24 | `u32 parameter`, `u32 kind`, `u32 first`, `u32 reserved`, `u64 address` |
 | `Diagnostic` | 24 | `u32 phase`, `i32 hresult`, `u32 subobject`, `u32 offset`, `u32 parameter`, `u32 range` |
+| `InterfaceDesc` | 32 | `u32 version`, `u32 flags`, `u32 stage_count`, `u32 view_count`, `const StageInterface* stages`, `const RootView* views` |
+| `StageInterface` | 24 | `u32 stage`, `u32 user_data`, `u32 sampler_count`, `u32 reserved`, `const D3D12_STATIC_SAMPLER_DESC* samplers` |
+| `RootView` | 8 | `u32 kind`, `u32 register` |
 
 The cache directory is a NUL-terminated UTF-16 path of up to 1,024 units, created when missing. Shader and root signature blobs hold up to 64 MiB. Diagnostic fields that do not apply hold `0xFFFFFFFF`.
 
@@ -91,6 +95,27 @@ With a cache directory, each pipeline has the entry `<identity in lowercase hex>
 | 4 | The entry was unreadable, short, of another format or identity, or failed its hash; it was rewritten. |
 | 5 | The pipeline was created, but its entry could not be written. |
 
+## Shader interface
+
+Translated shaders and the D3D12.X adapter share one root signature layout, built by `SxngPipelineBuildRootSignature` from the interface that shader translation reports for each pipeline. Shaders read stage data from register `b0` in space 1000, root views from space 1001 and static samplers from space 1002.
+
+| Parameter | Contents |
+| --- | --- |
+| 0 to stage count − 1 | One block of root constants per stage, in the order of `stages`, at `b0` space 1000 with the stage's visibility. It holds `max(user_data, 1)` 32-bit values; `user_data` is at most 64. |
+| Following parameters | One parameter per distinct root view, sorted by kind and then register, visible to all stages, in space 1001. |
+
+| View kind | Root parameter | DWORD cost |
+| ---: | --- | ---: |
+| 1 | Root CBV at `b<register>` | 2 |
+| 2 | Root SRV at `t<register>` | 2 |
+| 3 | Root UAV at `u<register>` | 2 |
+| 4 | Table with one SRV at `t<register>` | 1 |
+| 5 | Table with one UAV at `u<register>` | 1 |
+
+Root descriptors and table ranges use volatile data and descriptors, the D3D12 root signature 1.0 semantics. Each stage's samplers become static samplers `s0` to `s<n−1>` in space 1002 with the stage's visibility; the module assigns their register, space and visibility and keeps the remaining fields. Stage values are the subobject types 1 to 6, 24 and 25; compute (6) stands alone. Interface flag 1 indexes the CBV/SRV/UAV heap directly, flag 2 the sampler heap, and flag 4 allows an input layout.
+
+The total cost must stay within the 64-DWORD root signature limit; a larger interface returns `E_INVALIDARG` with phase `RootSignature` and the parameter that exceeded it. Unknown or repeated stages, compute mixed with other stages, more than 64 user-data values or 256 samplers per stage, unknown view kinds and nonzero reserved fields return `E_INVALIDARG` with phase `Config` and the parameter. The output is a version 1.1 serialization. When `buffer` is null or `capacity` is smaller than the result, the call writes the required `size` and returns `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` without a diagnostic.
+
 ## Bindings
 
 `SxngPipelineCheckBindings` takes one binding per root parameter, up to 64, and the descriptor counts of the bound CBV/SRV/UAV and sampler heaps.
@@ -127,4 +152,4 @@ A range outside its heap returns `E_BOUNDS` with the parameter and range. An unk
 
 The pipeline kit verifies compute results and drawn pixels with root constants, descriptor tables, root views, a static sampler, vertex input and blend state; identities and their adapter and driver prefix; cache storage, loading, damage and rejection; error phases; and binding bounds.
 
-Mesh and amplification pipelines are validated and created through the same path, but the kit's compiler cannot produce them. Stream output, view instancing, depth-stencil 2 and the newer rasterizer subobjects are not supported. Asynchronous compilation, ahead-of-time creation lists and root signatures derived from translated shader bindings belong to the shader translation and integration tasks; read the [roadmap](ROADMAP.md).
+Mesh and amplification pipelines are validated and created through the same path, but the kit's compiler cannot produce them. Stream output, view instancing, depth-stencil 2 and the newer rasterizer subobjects are not supported. Asynchronous compilation, ahead-of-time creation lists and the translator's choice of root views belong to the shader translation and integration tasks; read the [roadmap](ROADMAP.md).
