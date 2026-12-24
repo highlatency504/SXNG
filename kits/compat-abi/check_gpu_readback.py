@@ -3,7 +3,6 @@ import ctypes as c
 from pathlib import Path
 import struct
 import unittest
-from unittest.mock import patch
 
 import check_views as views
 import check_xmem as memory
@@ -166,8 +165,7 @@ class GpuReadback(views.DescriptorCompute):
 
     def exercise(self, separate_queues, guest_publication=False):
         root = self.root_signature()
-        with patch.object(views, "SHADER", SHADER):
-            shader = views.compile_shader()
+        shader = views.compile_shader(SHADER)
         pipeline_desc = views.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
         pipeline = self.create_object(11, views.PIPELINE, (PTR,), c.byref(pipeline_desc))
         constants = self.buffer(256, 2, 0xAC3)
@@ -251,6 +249,11 @@ class GpuReadback(views.DescriptorCompute):
                 self.signal(consumer_queue, finished, turn)
                 self.assertEqual(method(finished, 9, HR, U64, PTR)(finished, turn, event), 0)
                 self.assertEqual(wait_event(event, 10), 258, f"readback finished before producer gate, turn {turn}")
+                if turn == 1:
+                    for allocator in (producer_allocator, consumer_allocator):
+                        self.assertEqual(method(allocator, 8, HR)(allocator) & MASK, 0x80070057)
+                    execute = method(producer_queue, 10, None, U32, PTR)
+                    self.assert_diagnostic(execute, producer_queue, 1, (PTR * 1)(producer))
                 if publication is not None:
                     publication.assert_unchanged()
                     if stale:
