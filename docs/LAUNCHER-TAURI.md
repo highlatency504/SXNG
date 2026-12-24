@@ -26,10 +26,10 @@ The window has no system frame. The launcher draws its own title area, which dra
 | --- | --- |
 | Home | Featured title beside its landscape artwork, recent titles, the last seven days and the latest sessions |
 | Library | Grid or list, filters for favorites, not played and unavailable titles, name search and four sort orders |
-| Title | Launch, play totals and three tabs: summary, session configuration and executable inspection |
+| Title | Launch, play totals and three tabs: summary, assigned profiles with title overrides, and executable inspection |
 | Activity | Weekly chart, retained totals and a session history filtered by result |
 | System | Engine runner state, graphics adapters, processor, memory, storage and a copyable report |
-| Settings | Language, startup page, maximized start, theme, animations, controller mode, data folder and interface licenses |
+| Settings | Seven sections with their own navigation: general, appearance, library, controls, engine, shortcuts and about |
 
 Sizes derive from the root font size, which grows with the window so the layout keeps its proportions on large displays. Controller mode opens full screen, raises that size further, shows button hints, hides the desktop window controls and keeps the focus on a usable control after every page change. The top bar holds the wordmark, the five sections, search, controller mode and the window controls. On narrow windows only the current section keeps its label. It reports the engine only when the runner is unavailable. Titles without declared artwork use a generated placeholder with stable colors. Animations follow the launcher setting and the Windows reduced motion preference.
 
@@ -42,10 +42,13 @@ Sizes derive from the root font size, which grows with the window so the layout 
 | Arrow keys, D-pad or left stick | Move the focus spatially in controller mode |
 | A, B, Y, Menu | Select, back, favorite and play |
 | LB, RB | Previous or next page |
+| LT, RT | Previous or next settings section or title tab |
 
 A failed session shows the message from the runner report, with the raw text below it. Reaching the session deadline is reported as a time limit and links to the title configuration.
 
 Controller input uses the WebView Gamepad API and is ignored while the launcher window is not focused, so a running title does not move the launcher.
+
+The interface size can be set between 80% and 130%. Button icons follow the connected controller through its USB vendor identifier, or stay on Xbox, PlayStation or Nintendo names when one is chosen. With `MinimizeOnLaunch` the window is minimized while a session runs and restored when it ends.
 
 ## Visual identity
 
@@ -70,26 +73,57 @@ Writers use the existing exclusive `game-library.lock` and replace the JSON docu
 
 Removing a title deletes only its catalog entry. Game files, saves, cache and profile stay in place. The removed GUID, executable path and first import date are kept in `launcher-removed.json` (schema 1); importing the same executable again restores that identity and therefore its profile, saves and play totals. The favorite flag is not restored. A title with a running session cannot be removed.
 
-The launcher reads and writes the existing `launcher-settings.json` fields for language, glass surfaces, animations, startup page and maximized startup. It adds `LibraryView` (`grid` or `list`), `LibrarySort` (`recent`, `title`, `added` or `playtime`) and `ControllerOnConnect`. Unknown values fall back to their defaults. The WinUI launcher rewrites the document without the added fields, which then return to their defaults.
+The launcher reads and writes the existing `launcher-settings.json` fields for language, glass surfaces, animations, startup page and maximized startup. It adds `LibraryView` (`grid` or `list`), `LibrarySort` (`recent`, `title`, `added` or `playtime`), `ControllerOnConnect`, `ButtonPrompts` (`auto`, `xbox`, `playstation` or `nintendo`), `InterfaceScale` (80 to 130), `AmbientArtwork` and `MinimizeOnLaunch`. Unknown values fall back to their defaults. The WinUI launcher rewrites the document without the added fields, which then return to their defaults.
+
+Importing a folder that contains titles remembers it in `launcher-folders.json` (schema 1, up to 32 folders). The library settings list those folders, forget them without touching their titles, and scan them on request or when the launcher starts. A scan adds new installations and refreshes known ones, but leaves out the ones removed from the catalog; only an explicit import restores those. Folders on a disconnected drive are reported and kept.
+
+## Shared presets
+
+Settings that several titles can share are stored as named presets. Controls use `launcher-control-presets.json` and engine settings use `launcher-engine-presets.json`. Both documents have the same schema 1 structure: the preset list, the default preset and the assignments from installation GUID to preset. The base preset has a fixed identifier; it can be edited and reset, but not renamed or removed. Removing another preset returns its titles to the default one. Names have 1 to 40 characters and are unique without regard to case.
+
+The value used for a title is resolved in this order:
+
+1. The override saved for that title, for engine settings only.
+2. The preset assigned to the title.
+3. The default preset.
+4. The engine configuration, for values that remain unset.
+
+A preset can be exported to a JSON file and imported as a new preset. The file holds a format name, a version, the preset name and its settings, without paths, titles or identifiers. An import is limited to 64 KB and is rejected as a whole when its format, version, fields or ranges are not valid. The native backend opens both file dialogs, so the interface never supplies a path.
+
+### Control presets
+
+| Group | Settings |
+| --- | --- |
+| Buttons | Physical source for each of the 16 console buttons, or none |
+| Sticks | Dead zone, full travel, response curve and axis inversion per stick, and stick swap |
+| Triggers | Start and end of travel per trigger |
+| Vibration | Strength for the grips and for the triggers |
+| Keyboard and mouse | One input for each console button and left stick direction, mouse sensitivity and vertical inversion |
+
+Keys are stored as physical positions (`KeyboardEvent.code`) and shown with the names of the active keyboard layout. Mouse buttons use `Mouse0` to `Mouse4` and the wheel uses `WheelUp` and `WheelDown`. Assigning an input that is already in use swaps both assignments.
+
+The controls section draws the state of the connected controller after applying the preset. Its test mode stops the controller from moving the interface until the right face button is held or Esc is pressed. Vibration can be tested when the WebView reports the corresponding effect.
+
+The engine has no input consumer yet, so control presets are stored, assigned and tested in the launcher but do not reach a running title. The interface states this. A consumer has to apply the button map first, then the trigger range and the radial stick response shown in the test view.
 
 ## Installation profiles
 
-The library detail view opens a dedicated configuration page for the selected installation. Profiles are keyed by the catalog GUID in `launcher-title-profiles.json`; installations of the same title remain independent. Schema 1 stores optional `cacheMode` and `sessionTimeoutMs` overrides. An omitted or null value inherits the engine configuration. Writes use an exclusive profile lock and atomic document replacement. An unknown schema or invalid value is reported and preserved.
+The library detail view opens a dedicated configuration page for the selected installation, with its assigned presets and its own overrides. Overrides are keyed by the catalog GUID in `launcher-title-profiles.json`; installations of the same title remain independent. Schema 1 stores optional `cacheMode` and `sessionTimeoutMs` overrides. An omitted or null value inherits the engine configuration. Writes use an exclusive profile lock and atomic document replacement. An unknown schema or invalid value is reported and preserved.
 
-The runner is invoked with validated `--set` arguments built from saved overrides. Profiles are captured at session start; subsequent edits apply to later sessions. The launcher can ask the runner to resolve the effective settings through `session` without executing the guest. The result includes its values, origin and fallbacks. A resolved preview may create installation data; the engine's own `settings.json`, saves and cache remain under the engine's ownership. Terminal run reports retain effective configuration when the runner provides it.
+The runner is invoked with validated `--set` arguments built from the title overrides and the engine preset. Profiles are captured at session start; subsequent edits apply to later sessions. The launcher can ask the runner to resolve the effective settings through `session` without executing the guest. The result includes its values, origin and fallbacks. A resolved preview may create installation data; the engine's own `settings.json`, saves and cache remain under the engine's ownership. Terminal run reports retain effective configuration when the runner provides it.
 
 | Profile group | Contract and planned controls |
 | --- | --- |
 | Session | Session deadline is available. Xbox Series S / X console profile, system language/region, launch behavior and compatibility overrides require consumer contracts. |
 | Graphics | D3D12 adapter, a PS5 Pro-class quality and performance target, internal resolution, scaling, anti-aliasing, textures, anisotropic filtering, quality presets, ray tracing and pipeline policy. |
 | Display | Monitor, window mode, aspect ratio, output resolution, FPS cap, VSync/tearing, frame pacing, HDR and color parameters. |
-| Input | Devices, keyboard/mouse and controller bindings, dead zones, sensitivities, response curves, vibration and F10 shortcuts. |
+| Input | Control presets are available in the launcher. Device selection, F10 shortcuts and the engine consumer are pending. |
 | Audio | Output device, volume, channel configuration, buffer, latency and synchronization. |
 | Performance | Memory and streaming budgets, asynchronous queues, compilation workers, prewarming and optional device features. |
 | Data and cache | Conversion cache access is available. Cache budget, eviction and save tools require their corresponding services. |
 | Diagnostics | Logging, crash diagnostics, timing, performance overlay and trace capture with controlled local retention. |
 
-Pending controls are listed for integration planning. Future settings require typed validation, detected hardware capabilities, an effective value with origin/fallback and a defined application phase (live, renderer restart or next session). Portable named profiles should carry only supported tuning values; local paths and device identity should remain local. The runtime F10 overlay uses the same effective setting definitions when the corresponding engine consumers are connected.
+Pending controls are listed for integration planning. Future settings require typed validation, detected hardware capabilities, an effective value with origin/fallback and a defined application phase (live, renderer restart or next session). The runtime F10 overlay uses the same effective setting definitions when the corresponding engine consumers are connected.
 
 Xbox Series S and X identify the guest console profiles. Plan three graphics presets: Series S, Series X and PS5 Pro. The PS5 Pro-class presentation target uses the Series X guest profile as its base and applies host-side quality and performance overrides. Its resolution, scaling, graphics features and frame pacing will resolve against the supported D3D12 renderer capabilities.
 
@@ -99,7 +133,7 @@ The normal runner location is `sxng-runner.exe` next to the executable. Develope
 
 The read-only inspect operation accepts report schema 1. Inspection does not establish commercial compatibility. Launch requires explicit confirmation for trusted local synthetic executables. The runner owns execution and its guest resources. The launcher owns the runner process, captures bounded stdout/stderr, validates the report schema and waits for process exit. Cancellation terminates the runner and waits for its exit. During normal launcher shutdown an active worker is cancelled and joined.
 
-Each start creates a unique session identifier and sends ordered running, cancelling and terminal events over a Tauri IPC channel. A snapshot permits initial loading and recovery. Exit code zero is completed; a nonzero guest exit, process failure or invalid report is failed; a cancelled launch is cancelled. The history contains the installation ID, session ID, title, start/end timestamps, terminal phase, guest exit code and diagnostic if available. A launcher-level lock serializes active sessions sharing a data directory. Terminal records are written atomically to `launcher-sessions.json`, with the most recent 100 records retained. The renderer does not receive a general-purpose shell or filesystem capability. Its window permissions are limited to closing, minimizing, maximizing, full screen, dragging and drop events. The `open_folder` command accepts a folder kind and a catalog identifier, never a path from the renderer.
+Each start creates a unique session identifier and sends ordered running, cancelling and terminal events over a Tauri IPC channel. A snapshot permits initial loading and recovery. Exit code zero is completed; a nonzero guest exit, process failure or invalid report is failed; a cancelled launch is cancelled. The history contains the installation ID, session ID, title, start/end timestamps, terminal phase, guest exit code and diagnostic if available. A launcher-level lock serializes active sessions sharing a data directory. Terminal records are written atomically to `launcher-sessions.json`, with the most recent 100 records retained. The renderer does not receive a general-purpose shell or filesystem capability. Its window permissions are limited to closing, minimizing, restoring, focusing, maximizing, full screen, dragging and drop events. The `open_folder` command accepts a folder kind and a catalog identifier, never a path from the renderer.
 
 Play totals live in `launcher-activity.json` (schema 1): session count, total seconds and last start per installation GUID. The document is seeded from the retained history the first time and updated when a session ends, so totals continue beyond the 100 session records. Clearing the history empties `launcher-sessions.json`, preserves the totals and is refused while a session runs. An unknown activity schema is reported and preserved.
 
@@ -116,4 +150,4 @@ These Win32 calls hold the following invariants:
 
 ## Integration
 
-The conversion has its own build and CI entry point while the shared product build remains on the existing launcher. Switch the shared default after the coordinated integration review. The [synthetic lab kit](https://github.com/highlatency504/SXNG/tree/lab/kits/launcher-tauri) covers discovery, legacy data, persistence, writer serialization, runner outcomes and event ordering. The native runner integration uses the same checked-out engine and synthetic guest fixture. The preview harness in the same kit uses synthetic titles only. Runtime overlay and its F10 controls are subsequent engine integration work.
+The conversion has its own build and CI entry point while the shared product build remains on the existing launcher. Switch the shared default after the coordinated integration review. The [synthetic lab kit](https://github.com/highlatency504/SXNG/tree/lab/kits/launcher-tauri) covers discovery, legacy data, persistence, shared presets, library folders, writer serialization, runner outcomes and event ordering. The native runner integration uses the same checked-out engine and synthetic guest fixture. The preview harness in the same kit uses synthetic titles only. Runtime overlay and its F10 controls are subsequent engine integration work.

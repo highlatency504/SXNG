@@ -1,227 +1,172 @@
 <script lang="ts">
-  import { app } from "../store.svelte";
-  import { api } from "../bridge";
+  import type { Component } from "svelte";
   import Icon from "../components/Icon.svelte";
-  import Licenses from "../components/Licenses.svelte";
-  import Switch from "../components/Switch.svelte";
+  import PadGlyph from "../components/PadGlyph.svelte";
+  import { settingsSections } from "../navigation";
+  import { app } from "../store.svelte";
+  import type { SettingsSection } from "../types";
+  import About from "./settings/About.svelte";
+  import Appearance from "./settings/Appearance.svelte";
+  import Controls from "./settings/Controls.svelte";
+  import Engine from "./settings/Engine.svelte";
+  import Folders from "./settings/Folders.svelte";
+  import General from "./settings/General.svelte";
+  import Shortcuts from "./settings/Shortcuts.svelte";
+  let { section }: { section: SettingsSection } = $props();
   const t = app.t;
-  let licenses = $state(false);
-  let shortcuts = $derived<[string[], string][]>([
-    [["Ctrl", "K"], t("Buscar títulos y acciones", "Search titles and actions")],
-    [["Ctrl", "1–5"], t("Cambiar de sección", "Change section")],
-    [["Alt", "←"], t("Volver", "Go back")],
-    [["F11"], t("Pantalla completa", "Full screen")],
-  ]);
+  const pages: Record<SettingsSection, Component> = {
+    general: General,
+    appearance: Appearance,
+    library: Folders,
+    controls: Controls,
+    engine: Engine,
+    shortcuts: Shortcuts,
+    about: About,
+  };
+  let Page = $derived(pages[section]);
+  let entry = $derived(
+    settingsSections.find((item) => item.id === section) ?? settingsSections[0],
+  );
 </script>
 
-<header class="page-header"><h1>{t("Ajustes", "Settings")}</h1></header>
-
-<div class="groups">
-  <section>
-    <h2>{t("General", "General")}</h2>
-    <div class="panel">
-      <div class="row">
-        <strong>{t("Idioma", "Language")}</strong>
-        <select
-          aria-label={t("Idioma", "Language")}
-          value={app.preferences.Language}
-          onchange={(event) =>
-            void app.save({
-              Language: event.currentTarget.value === "en" ? "en" : "es",
-            })}
-          ><option value="es">Español</option><option value="en">English</option
-          ></select
-        >
-      </div>
-      <div class="row">
-        <strong>{t("Abrir SXNG en", "Open SXNG on")}</strong>
-        <select
-          aria-label={t("Abrir SXNG en", "Open SXNG on")}
-          value={app.preferences.StartupPage}
-          onchange={(event) =>
-            void app.save({
-              StartupPage: event.currentTarget.value === "1" ? 1 : 0,
-            })}
-          ><option value={0}>{t("Inicio", "Home")}</option><option value={1}
-            >{t("Biblioteca", "Library")}</option
-          ></select
-        >
-      </div>
-      <div class="row">
-        <div>
-          <strong>{t("Abrir maximizado", "Open maximized")}</strong>
-          <small
-            >{t(
-              "Se aplica la próxima vez que abras SXNG.",
-              "Applies the next time you open SXNG.",
-            )}</small
-          >
-        </div>
-        <Switch
-          label={t("Abrir maximizado", "Open maximized")}
-          checked={app.preferences.StartMaximized}
-          onchange={(value) => void app.save({ StartMaximized: value })}
-        />
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <h2>{t("Apariencia", "Appearance")}</h2>
-    <div class="panel">
-      <div class="row">
-        <strong>{t("Tema", "Theme")}</strong>
-        <div
-          class="segmented"
-          role="group"
-          aria-label={t("Tema", "Theme")}
-        >
-          <button
-            aria-pressed={app.preferences.UseGlass}
-            onclick={() => void app.save({ UseGlass: true })}
-            >Glass</button
-          >
-          <button
-            aria-pressed={!app.preferences.UseGlass}
-            onclick={() => void app.save({ UseGlass: false })}
-            >{t("Grafito", "Graphite")}</button
-          >
-        </div>
-      </div>
-      <div class="row">
-        <strong>{t("Animaciones", "Animations")}</strong>
-        <Switch
-          label={t("Animaciones", "Animations")}
-          checked={app.preferences.Animations}
-          onchange={(value) => void app.save({ Animations: value })}
-        />
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <h2>{t("Mando", "Controller")}</h2>
-    <div class="panel">
-      <div class="row">
-        <div>
-          <strong
-            >{t(
-              "Entrar en modo mando al conectarlo",
-              "Enter controller mode when connected",
-            )}</strong
-          >
-          <small
-            >{t(
-              "Pantalla completa, textos más grandes y ayuda de botones. El mando también funciona en la ventana normal.",
-              "Full screen, larger text and button hints. The controller also works in the regular window.",
-            )}</small
-          >
-        </div>
-        <Switch
-          label={t(
-            "Entrar en modo mando al conectarlo",
-            "Enter controller mode when connected",
-          )}
-          checked={app.preferences.ControllerOnConnect}
-          onchange={(value) => void app.save({ ControllerOnConnect: value })}
-        />
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <h2>{t("Teclado", "Keyboard")}</h2>
-    <div class="panel">
-      {#each shortcuts as [keys, label] (label)}
-        <div class="row compact">
-          <span>{label}</span>
-          <span class="keys"
-            >{#each keys as key (key)}<kbd>{key}</kbd>{/each}</span
-          >
-        </div>
-      {/each}
-    </div>
-  </section>
-
-  <section>
-    <h2>{t("Datos y proyecto", "Data and project")}</h2>
-    <div class="panel">
-      <div class="row">
-        <div>
-          <strong>{t("Carpeta de datos", "Data folder")}</strong>
-          <small class="selectable">{app.dataDirectory}</small>
-        </div>
-        <button
-          class="button ghost"
-          disabled={app.busy}
-          onclick={() => app.openFolder("data")}
-          ><Icon name="folder" size={16} />{t("Abrir", "Open")}</button
-        >
-      </div>
-      <div class="row">
-        <div>
-          <strong>SXNG {app.version}</strong>
-          <small
-            >{t(
-              "Código abierto con licencia MIT",
-              "Open source under the MIT license",
-            )}</small
-          >
-        </div>
-        <div class="actions">
-          <button class="button ghost" onclick={() => (licenses = true)}
-            >{t("Licencias", "Licenses")}</button
-          >
-          <button
-            class="button ghost"
-            disabled={app.busy}
-            onclick={() => void app.task(() => api.project())}
-            ><Icon name="external" size={16} />GitHub</button
-          >
-        </div>
-      </div>
-    </div>
-  </section>
+<div class="settings">
+  <nav aria-label={t("Apartados de ajustes", "Settings sections")}>
+    <h1>{t("Ajustes", "Settings")}</h1>
+    {#each settingsSections as item (item.id)}
+      <button
+        class={{ current: item.id === section }}
+        aria-current={item.id === section ? "true" : undefined}
+        data-initial={item.id === section ? "" : undefined}
+        onclick={() => app.showSection(item.id)}
+        ><Icon
+          name={item.icon}
+          size={20}
+          tone={item.id === section ? "duotone" : "regular"}
+        />{t(item.es, item.en)}</button
+      >
+    {/each}
+    {#if app.controller}<p>
+        <PadGlyph button="leftTrigger" /><PadGlyph button="rightTrigger" />
+      </p>{/if}
+  </nav>
+  <div class={["content", { wide: section === "controls" }]}>
+    <h2>{t(entry.es, entry.en)}</h2>
+    <Page />
+  </div>
 </div>
 
-{#if licenses}<Licenses onclose={() => (licenses = false)} />{/if}
-
 <style>
-  .groups {
-    display: grid;
-    gap: 1.8rem;
-  }
-  section {
+  .settings {
     display: grid;
     grid-template-columns: 14rem minmax(0, 1fr);
-    gap: 1.5rem;
+    gap: 3rem;
     align-items: start;
   }
-  h2 {
-    padding-top: 1.4rem;
-    font-size: 1.12rem;
+  nav {
+    position: sticky;
+    top: 6rem;
+    display: grid;
+    gap: 0.2rem;
   }
-  .panel {
-    padding-block: 0.3rem;
+  h1 {
+    margin-bottom: 1.1rem;
+    padding-left: 0.9rem;
   }
-  .compact {
-    min-height: 3rem;
+  nav button {
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    align-items: center;
+    gap: 0.8rem;
+    min-height: 2.75rem;
+    padding: 0 1rem;
+    border: 0;
+    background: transparent;
+    color: var(--text-2);
+    font-family: var(--font-display);
+    font-size: 1.02rem;
+    font-weight: 560;
+    text-align: left;
+    white-space: nowrap;
+  }
+  nav button::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: 0.6rem;
+    transform: skewX(-12deg);
+    transition: background 0.14s;
+  }
+  nav button:hover {
+    color: var(--text);
+  }
+  nav button:hover::before {
+    background: var(--hover);
+  }
+  nav button:focus-visible {
+    outline: none;
+  }
+  nav button:focus-visible::before {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  nav .current {
+    color: var(--text);
+  }
+  nav .current::before {
+    background: var(--selected);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  nav .current :global(svg) {
+    color: var(--accent);
+  }
+  nav p {
+    display: flex;
+    gap: 0.4rem;
+    padding: 0.8rem 1rem;
+  }
+  .content {
+    container: content / inline-size;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.1rem;
+    max-width: 58rem;
+  }
+  .content.wide {
+    max-width: none;
+  }
+  .content > h2 {
+    margin-bottom: 0.3rem;
+    font-size: 1.5rem;
+    line-height: 2.2rem;
+  }
+  .content :global(.panel) {
     padding-block: 0.4rem;
   }
-  .keys {
-    display: flex;
-    gap: 0.35rem;
+  .content :global(.group) {
+    margin-top: 0.7rem;
+    font-size: 1.08rem;
   }
-  small.selectable {
-    overflow-wrap: anywhere;
-  }
-  @media (max-width: 1020px) {
-    section {
+  @media (max-width: 60rem) {
+    .settings {
       grid-template-columns: minmax(0, 1fr);
-      gap: 0.8rem;
+      gap: 1.4rem;
     }
-    h2 {
-      padding-top: 0;
+    nav {
+      position: static;
+      display: flex;
+      flex-wrap: wrap;
+    }
+    h1 {
+      flex-basis: 100%;
+      margin-bottom: 0.4rem;
+    }
+    nav p {
+      display: none;
+    }
+    .content {
+      max-width: none;
     }
   }
 </style>

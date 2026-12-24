@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from "../store.svelte";
   import { api } from "../bridge";
-  import { navigation } from "../navigation";
+  import { navigation, settingsSections } from "../navigation";
   import Artwork from "./Artwork.svelte";
   import Dialog from "./Dialog.svelte";
   import type { IconName } from "../icons";
@@ -35,6 +35,18 @@
       icon: item.icon,
       run: () => app.open(item.page),
     })),
+    ...settingsSections.map((item) => ({
+      key: `settings:${item.id}`,
+      label: `${t("Ajustes", "Settings")} · ${t(item.es, item.en)}`,
+      icon: item.icon,
+      run: () => app.openSettings(item.id),
+    })),
+    {
+      key: "scan",
+      label: t("Buscar títulos nuevos", "Find new titles"),
+      icon: "refresh",
+      run: () => void app.scanFolders(),
+    },
     {
       key: "folder",
       label: t("Añadir carpeta", "Add folder"),

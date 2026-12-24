@@ -12,14 +12,10 @@
   import Phase from "../components/Phase.svelte";
   import Executable from "./Executable.svelte";
   import TitleProfile from "./TitleProfile.svelte";
+  import { gameTabs } from "../navigation";
   import type { Game, GameTab } from "../types";
   let { game, tab }: { game: Game; tab: GameTab } = $props();
   const t = app.t;
-  const tabs: [GameTab, string, string][] = [
-    ["overview", "Resumen", "Overview"],
-    ["profile", "Configuración", "Configuration"],
-    ["executable", "Ejecutable", "Executable"],
-  ];
   let activity = $derived(app.activity[game.Id]);
   let missing = $derived(app.unavailable.has(game.Id));
   let running = $derived(
@@ -102,7 +98,7 @@
 {/if}
 
 <div class="tabs segmented" role="tablist">
-  {#each tabs as [id, es, en] (id)}
+  {#each gameTabs as { id, es, en } (id)}
     <button
       role="tab"
       aria-selected={tab === id}

@@ -104,6 +104,14 @@ impl Library {
     }
 
     pub fn import(&self, path: &Path) -> Result<ImportResult> {
+        self.merge(path, true)
+    }
+
+    pub fn scan(&self, path: &Path) -> Result<ImportResult> {
+        self.merge(path, false)
+    }
+
+    fn merge(&self, path: &Path, restore: bool) -> Result<ImportResult> {
         let (detected, skipped_folders) = discover(path)?;
         if detected.is_empty() {
             return Ok(ImportResult {
@@ -138,6 +146,9 @@ impl Library {
                     paths_equal(&entry.executable_path, &candidate.executable_path)
                         && games.iter().all(|game| game.id != entry.id)
                 }) {
+                    if !restore {
+                        continue;
+                    }
                     let entry = removed.swap_remove(index);
                     candidate.id = entry.id;
                     candidate.imported_at = entry.imported_at;

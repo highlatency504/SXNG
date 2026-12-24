@@ -2,7 +2,7 @@ use crate::activity;
 use crate::storage::{lock, read, write};
 use crate::{
     Activities, EffectiveProfile, GameInstallation, LauncherError, Result, Runner, RunnerError,
-    TitleProfiles,
+    launch_profile,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -154,7 +154,7 @@ impl SessionSupervisor {
             return Err(LauncherError("The runner is unavailable.".into()));
         }
         let gate = lock(&self.root, "launcher-session.lock")?;
-        let profile = TitleProfiles::new(&self.root).get(game.id)?;
+        let profile = launch_profile(&self.root, game.id)?;
         let session = Session {
             id: Uuid::new_v4(),
             installation_id: game.id,

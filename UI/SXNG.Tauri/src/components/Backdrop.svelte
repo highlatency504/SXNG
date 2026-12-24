@@ -21,7 +21,7 @@
 </script>
 
 <div class="backdrop" aria-hidden="true">
-  {#if app.preferences.UseGlass && game}
+  {#if app.preferences.UseGlass && app.preferences.AmbientArtwork && game}
     {#key game.Id}
       <div class="ambient" transition:fade={{ duration }}>
         <Artwork id={game.Id} title="" landscape eager />
@@ -119,7 +119,9 @@
     content: "";
     position: absolute;
     inset: 0;
-    background: linear-gradient(rgb(6 8 11 / 0.55), transparent 24%);
+    background:
+      linear-gradient(rgb(6 8 11 / 0.55), transparent 24%),
+      linear-gradient(transparent 46%, rgb(6 8 11 / 0.76) 80%);
   }
   .slab,
   .slit {

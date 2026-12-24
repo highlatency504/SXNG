@@ -5,6 +5,10 @@ const current = getCurrentWindow();
 
 export const host = {
   minimize: () => current.minimize(),
+  restore: async () => {
+    await current.unminimize();
+    await current.setFocus();
+  },
   toggleMaximize: () => current.toggleMaximize(),
   close: () => current.close(),
   destroy: () => current.destroy(),

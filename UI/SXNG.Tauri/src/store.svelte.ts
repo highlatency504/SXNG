@@ -1,15 +1,18 @@
 import { api } from "./bridge";
 import { failure } from "./failure";
 import type { IconName } from "./icons";
+import { host } from "./window";
 import type {
   Activity,
   Game,
   GameTab,
+  LibraryFolders,
   LibrarySort,
   Preferences,
   Route,
   Section,
   Session,
+  SettingsSection,
   Folder,
 } from "./types";
 
@@ -49,9 +52,14 @@ class Launcher {
     LibraryView: "grid",
     LibrarySort: "recent",
     ControllerOnConnect: false,
+    ButtonPrompts: "auto",
+    InterfaceScale: 100,
+    AmbientArtwork: true,
+    MinimizeOnLaunch: false,
   });
   games = $state.raw<Game[]>([]);
   unavailable = $state.raw<ReadonlySet<string>>(new Set());
+  folders = $state.raw<LibraryFolders>({ scanOnStart: false, folders: [] });
   sessions = $state.raw<Session[]>([]);
   activity = $state.raw<Record<string, Activity>>({});
   highlighted = $state<string | null>(null);
@@ -133,7 +141,15 @@ class Launcher {
     this.route = route;
   }
   open(page: Section) {
-    this.navigate({ page });
+    if (page === "settings") {
+      if (this.route.page !== "settings") this.openSettings("general");
+    } else this.navigate({ page });
+  }
+  openSettings(section: SettingsSection) {
+    this.navigate({ page: "settings", section });
+  }
+  showSection(section: SettingsSection) {
+    if (this.route.page === "settings") this.route = { page: "settings", section };
   }
   openGame(id: string, tab: GameTab = "overview") {
     this.navigate({ page: "game", id, tab });
@@ -191,9 +207,60 @@ class Launcher {
         this.route = { page: "library" };
       await this.refreshSessions();
       this.ready = true;
+      void this.#loadFolders();
     } catch (reason) {
       this.failure = reason instanceof Error ? reason.message : String(reason);
     }
+  }
+
+  async #loadFolders() {
+    try {
+      this.folders = await api.folders({ type: "list" });
+      if (this.folders.scanOnStart && this.folders.folders.length)
+        await this.scanFolders(true);
+    } catch (reason) {
+      this.report(reason);
+    }
+  }
+  changeFolders(action: Parameters<typeof api.folders>[0]) {
+    return this.task(async () => {
+      this.folders = await api.folders(action);
+    });
+  }
+  scanFolders(quiet = false) {
+    return this.task(async () => {
+      const result = await api.scanFolders();
+      const { Added: added } = result.library;
+      if (added) this.#artwork.clear();
+      const library = await api.library();
+      this.games = library.games;
+      this.unavailable = new Set(library.unavailable);
+      if (quiet && !added) return;
+      this.toast({
+        tone: result.missing.length ? "info" : "success",
+        text: this.#addedText(added),
+        detail: result.missing.length
+          ? this.t(
+              `Carpetas no disponibles: ${result.missing.join(", ")}`,
+              `Unavailable folders: ${result.missing.join(", ")}`,
+            )
+          : undefined,
+        action:
+          added && this.route.page !== "library"
+            ? {
+                label: this.t("Ver biblioteca", "View library"),
+                run: () => this.open("library"),
+              }
+            : undefined,
+      });
+    });
+  }
+  #addedText(added: number) {
+    return added === 0
+      ? this.t("La biblioteca ya estaba al día", "Library already up to date")
+      : added === 1
+        ? this.t("1 título añadido", "1 title added")
+        : this.t(`${added} títulos añadidos`, `${added} titles added`);
   }
 
   async refreshLibrary() {
@@ -234,6 +301,7 @@ class Launcher {
       ...this.sessions.filter((item) => item.id !== session.id),
     ];
     if (!session.endedAt) return;
+    if (this.preferences.MinimizeOnLaunch) void host.restore();
     void this.refreshSessions();
     const failed = session.phase === "failed";
     const deadline = failed && failure(session)?.deadline;
@@ -352,7 +420,11 @@ class Launcher {
     this.launching = null;
     void this.task(
       async () => {
-        this.#update(await api.start(game.Id, (session) => this.#update(session)));
+        const session = await api.start(game.Id, (update) =>
+          this.#update(update),
+        );
+        this.#update(session);
+        if (this.preferences.MinimizeOnLaunch && this.active) void host.minimize();
       },
       this.t("No se pudo iniciar la sesión", "The session could not start"),
     );
@@ -408,16 +480,14 @@ class Launcher {
       });
       return;
     }
-    if (detected.size === 1) this.openGame(first.Id);
-    else this.open("library");
+    this.folders = await api.folders({ type: "list" });
+    if (this.route.page !== "settings") {
+      if (detected.size === 1) this.openGame(first.Id);
+      else this.open("library");
+    }
     this.toast({
       tone: "success",
-      text:
-        added === 0
-          ? this.t("La biblioteca ya estaba al día", "Library already up to date")
-          : added === 1
-            ? this.t("1 título añadido", "1 title added")
-            : this.t(`${added} títulos añadidos`, `${added} titles added`),
+      text: this.#addedText(added),
       detail: skipped
         ? this.t(
             `${skipped} carpetas no se pudieron leer`,

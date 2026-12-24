@@ -1,5 +1,6 @@
 import { app } from "./store.svelte";
-import { navigation } from "./navigation";
+import { gameTabs, navigation, settingsSections } from "./navigation";
+import { pads } from "./pad.svelte";
 
 const sections = navigation.map((item) => item.page);
 
@@ -59,6 +60,16 @@ export function moveFocus(direction: Direction) {
     focusFirst();
     return;
   }
+  if (
+    current instanceof HTMLInputElement &&
+    current.type === "range" &&
+    (direction === "left" || direction === "right")
+  ) {
+    if (direction === "right") current.stepUp();
+    else current.stepDown();
+    current.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
   const from = current.getBoundingClientRect();
   const horizontal = direction === "left" || direction === "right";
   const sign = direction === "right" || direction === "down" ? 1 : -1;
@@ -99,6 +110,13 @@ export function moveFocus(direction: Direction) {
   });
 }
 
+function activate(element: HTMLElement) {
+  if (element instanceof HTMLSelectElement) {
+    element.selectedIndex = (element.selectedIndex + 1) % element.length;
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  } else element.click();
+}
+
 function dismiss() {
   if (document.querySelector("[data-menu]")) {
     window.dispatchEvent(new CustomEvent("sxng:dismiss"));
@@ -115,6 +133,21 @@ function step(offset: number) {
   const page = app.route.page === "game" ? "library" : app.route.page;
   const index = sections.indexOf(page);
   app.open(sections[(index + offset + sections.length) % sections.length]);
+  requestAnimationFrame(focusFirst);
+}
+
+function stepWithin(offset: number) {
+  if (document.querySelector("dialog[open]")) return;
+  const { route } = app;
+  const next = <T extends { id: string }>(items: T[], current: string) =>
+    items[
+      (items.findIndex((item) => item.id === current) + offset + items.length) %
+        items.length
+    ].id as T["id"];
+  if (route.page === "settings")
+    app.showSection(next(settingsSections, route.section));
+  else if (route.page === "game") app.showTab(next(gameTabs, route.tab));
+  else return;
   requestAnimationFrame(focusFirst);
 }
 
@@ -136,6 +169,8 @@ export function watchGamepads() {
     const pad = Array.from(navigator.getGamepads()).find(
       (gamepad) => gamepad?.connected,
     );
+    const { suspended } = pads;
+    pads.update(pad ?? undefined);
     if (!pad) {
       pressed = [];
       held = null;
@@ -143,7 +178,7 @@ export function watchGamepads() {
     }
     frame = requestAnimationFrame(poll);
     const buttons = pad.buttons.map((button) => button.pressed);
-    if (!document.hasFocus()) {
+    if (!document.hasFocus() || suspended) {
       pressed = buttons;
       held = null;
       return;
@@ -169,7 +204,7 @@ export function watchGamepads() {
     }
     const fresh = (index: number) => buttons[index] && !pressed[index];
     if (fresh(0) && document.activeElement instanceof HTMLElement) {
-      document.activeElement.click();
+      activate(document.activeElement);
       recoverFocus();
     }
     if (fresh(1)) {
@@ -179,6 +214,8 @@ export function watchGamepads() {
     }
     if (fresh(4)) step(-1);
     if (fresh(5)) step(1);
+    if (fresh(6)) stepWithin(-1);
+    if (fresh(7)) stepWithin(1);
     const modal = document.querySelector("dialog[open], [data-menu]");
     const game = modal ? undefined : gameInFocus();
     if (fresh(3) && game) app.toggleFavorite(game);

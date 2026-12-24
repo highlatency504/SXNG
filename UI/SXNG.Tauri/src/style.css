@@ -8,7 +8,7 @@
   --font-text: "Archivo Variable", "Segoe UI Variable Text", "Segoe UI",
     system-ui, sans-serif;
   font-family: var(--font-text);
-  font-size: clamp(15px, min(1.5vh, 0.95vw), 21px);
+  font-size: calc(clamp(15px, min(1.5vh, 0.95vw), 21px) * var(--scale, 1));
   line-height: 1.4;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -73,7 +73,7 @@
   --line-3: #59616a;
 }
 :root[data-input="controller"] {
-  font-size: clamp(19px, min(2.1vh, 1.3vw), 32px);
+  font-size: calc(clamp(19px, min(2.1vh, 1.3vw), 32px) * var(--scale, 1));
 }
 * {
   box-sizing: border-box;

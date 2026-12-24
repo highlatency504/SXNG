@@ -1,16 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
 use sxng_launcher_core::{
-    Activities, EffectiveProfile, GameInstallation, ImportResult, Inspection, Library, Preferences,
-    Runner, Session, SessionSupervisor, SystemInfo, TitleProfile, TitleProfiles, data_directory,
-    installation_directory, load_preferences, save_preferences, system_info as host_information,
+    Activities, ControlSettings, EffectiveProfile, FolderScan, FolderStore, GameInstallation,
+    ImportResult, Inspection, Library, LibraryFolders, Preferences, PresetAction, PresetSettings,
+    PresetState, Presets, Runner, Session, SessionSupervisor, SystemInfo, TitleProfile,
+    TitleProfiles, data_directory, installation_directory, launch_profile, load_preferences,
+    save_preferences, system_info as host_information,
 };
 use tauri::{Manager, State, ipc::Channel};
+use tauri_plugin_dialog::{DialogExt, FileDialogBuilder};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
@@ -53,6 +57,21 @@ struct Sessions {
     sessions: Vec<Session>,
     activity: Activities,
     storage_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PresetKind {
+    Controls,
+    Engine,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", tag = "type")]
+enum FolderAction {
+    List,
+    Remove { path: PathBuf },
+    ScanOnStart { enabled: bool },
 }
 
 fn error(message: impl std::fmt::Display) -> String {
@@ -158,9 +177,156 @@ async fn system_info(state: State<'_, Launcher>) -> Result<SystemInfo, String> {
 #[tauri::command]
 async fn import_games(path: PathBuf, state: State<'_, Launcher>) -> Result<ImportResult, String> {
     let root = state.root.clone();
-    tauri::async_runtime::spawn_blocking(move || Library::new(root).import(&path).map_err(error))
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = Library::new(&root).import(&path).map_err(error)?;
+        if path.is_dir() && !result.imported.is_empty() {
+            FolderStore::new(root).add(&path).map_err(error)?;
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command]
+async fn library_folders(
+    action: FolderAction,
+    state: State<'_, Launcher>,
+) -> Result<LibraryFolders, String> {
+    let store = FolderStore::new(&state.root);
+    tauri::async_runtime::spawn_blocking(move || {
+        match action {
+            FolderAction::List => store.load(),
+            FolderAction::Remove { path } => store.remove(&path),
+            FolderAction::ScanOnStart { enabled } => store.set_scan_on_start(enabled),
+        }
+        .map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command]
+async fn scan_folders(state: State<'_, Launcher>) -> Result<FolderScan, String> {
+    let store = FolderStore::new(&state.root);
+    tauri::async_runtime::spawn_blocking(move || store.scan().map_err(error))
         .await
         .map_err(error)?
+}
+
+fn preset_value<T: PresetSettings>(state: PresetState<T>) -> Result<Value, String> {
+    let mut value = serde_json::to_value(state).map_err(error)?;
+    value["initial"] = serde_json::to_value(T::default()).map_err(error)?;
+    Ok(value)
+}
+
+fn apply_preset<T: PresetSettings>(root: &Path, action: Value) -> Result<Value, String> {
+    let action: PresetAction<T> = serde_json::from_value(action).map_err(error)?;
+    if let PresetAction::Assign { installation, .. } = &action {
+        Library::new(root).get(*installation).map_err(error)?;
+    }
+    preset_value(Presets::<T>::new(root).apply(action).map_err(error)?)
+}
+
+fn export_file<T: PresetSettings>(
+    root: &Path,
+    id: Uuid,
+    dialog: FileDialogBuilder<tauri::Wry>,
+) -> Result<bool, String> {
+    let presets = Presets::<T>::new(root);
+    let state = presets.load().map_err(error)?;
+    let name: String = state
+        .preset(id)
+        .ok_or("The preset no longer exists.")?
+        .name
+        .chars()
+        .map(|character| {
+            if r#"<>:"/\|?*"#.contains(character) {
+                '-'
+            } else {
+                character
+            }
+        })
+        .collect();
+    let Some(path) = dialog
+        .set_file_name(format!("{name}.{}.json", T::FORMAT))
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    presets
+        .export(id, &path.into_path().map_err(error)?)
+        .map_err(error)?;
+    Ok(true)
+}
+
+fn import_file<T: PresetSettings>(
+    root: &Path,
+    dialog: FileDialogBuilder<tauri::Wry>,
+) -> Result<Option<Value>, String> {
+    let Some(path) = dialog.blocking_pick_file() else {
+        return Ok(None);
+    };
+    let state = Presets::<T>::new(root)
+        .import(&path.into_path().map_err(error)?)
+        .map_err(error)?;
+    preset_value(state).map(Some)
+}
+
+fn preset_dialog(window: &tauri::WebviewWindow) -> FileDialogBuilder<tauri::Wry> {
+    window
+        .dialog()
+        .file()
+        .set_parent(window)
+        .add_filter("JSON", &["json"])
+}
+
+#[tauri::command]
+async fn presets(
+    kind: PresetKind,
+    action: Value,
+    state: State<'_, Launcher>,
+) -> Result<Value, String> {
+    let root = state.root.clone();
+    tauri::async_runtime::spawn_blocking(move || match kind {
+        PresetKind::Controls => apply_preset::<ControlSettings>(&root, action),
+        PresetKind::Engine => apply_preset::<TitleProfile>(&root, action),
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command]
+async fn export_preset(
+    kind: PresetKind,
+    id: Uuid,
+    window: tauri::WebviewWindow,
+    state: State<'_, Launcher>,
+) -> Result<bool, String> {
+    let root = state.root.clone();
+    let dialog = preset_dialog(&window);
+    tauri::async_runtime::spawn_blocking(move || match kind {
+        PresetKind::Controls => export_file::<ControlSettings>(&root, id, dialog),
+        PresetKind::Engine => export_file::<TitleProfile>(&root, id, dialog),
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command]
+async fn import_preset(
+    kind: PresetKind,
+    window: tauri::WebviewWindow,
+    state: State<'_, Launcher>,
+) -> Result<Option<Value>, String> {
+    let root = state.root.clone();
+    let dialog = preset_dialog(&window);
+    tauri::async_runtime::spawn_blocking(move || match kind {
+        PresetKind::Controls => import_file::<ControlSettings>(&root, dialog),
+        PresetKind::Engine => import_file::<TitleProfile>(&root, dialog),
+    })
+    .await
+    .map_err(error)?
 }
 
 #[tauri::command]
@@ -238,7 +404,7 @@ async fn resolve_title_profile(
     let runner = state.runner.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let game = Library::new(&root).get(id).map_err(error)?;
-        let profile = TitleProfiles::new(&root).get(id).map_err(error)?;
+        let profile = launch_profile(&root, id).map_err(error)?;
         runner
             .effective_profile(&game, &root, &profile)
             .map_err(error)
@@ -351,6 +517,11 @@ fn main() {
             bootstrap,
             library,
             import_games,
+            library_folders,
+            scan_folders,
+            presets,
+            export_preset,
+            import_preset,
             remove_game,
             open_folder,
             system_info,

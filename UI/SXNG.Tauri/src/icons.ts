@@ -46,6 +46,23 @@ import dotsThree from "@phosphor-icons/core/bold/dots-three-bold.svg?raw";
 import playFill from "@phosphor-icons/core/fill/play-fill.svg?raw";
 import starFill from "@phosphor-icons/core/fill/star-fill.svg?raw";
 import stopFill from "@phosphor-icons/core/fill/stop-fill.svg?raw";
+import counterClockwise from "@phosphor-icons/core/regular/arrow-counter-clockwise.svg?raw";
+import downloadSimple from "@phosphor-icons/core/regular/download-simple.svg?raw";
+import engine from "@phosphor-icons/core/regular/engine.svg?raw";
+import exportIcon from "@phosphor-icons/core/regular/export.svg?raw";
+import keyboard from "@phosphor-icons/core/regular/keyboard.svg?raw";
+import mouse from "@phosphor-icons/core/regular/mouse.svg?raw";
+import palette from "@phosphor-icons/core/regular/palette.svg?raw";
+import pencil from "@phosphor-icons/core/regular/pencil-simple.svg?raw";
+import pin from "@phosphor-icons/core/regular/push-pin.svg?raw";
+import sliders from "@phosphor-icons/core/regular/sliders.svg?raw";
+import vibrate from "@phosphor-icons/core/regular/vibrate.svg?raw";
+import engineDuotone from "@phosphor-icons/core/duotone/engine-duotone.svg?raw";
+import keyboardDuotone from "@phosphor-icons/core/duotone/keyboard-duotone.svg?raw";
+import paletteDuotone from "@phosphor-icons/core/duotone/palette-duotone.svg?raw";
+import slidersDuotone from "@phosphor-icons/core/duotone/sliders-duotone.svg?raw";
+import mouseDuotone from "@phosphor-icons/core/duotone/mouse-duotone.svg?raw";
+import vibrateDuotone from "@phosphor-icons/core/duotone/vibrate-duotone.svg?raw";
 
 const content = (svg: string) => svg.replace(/^<svg[^>]*>|<\/svg>\s*$/g, "");
 
@@ -84,6 +101,17 @@ const regular = {
   more: content(dotsThree),
   play: content(playFill),
   stop: content(stopFill),
+  undo: content(counterClockwise),
+  import: content(downloadSimple),
+  export: content(exportIcon),
+  engine: content(engine),
+  keyboard: content(keyboard),
+  mouse: content(mouse),
+  palette: content(palette),
+  pencil: content(pencil),
+  pin: content(pin),
+  sliders: content(sliders),
+  vibrate: content(vibrate),
 };
 
 export type IconName = keyof typeof regular;
@@ -107,6 +135,12 @@ const alternatives: Record<
     disk: content(hardDriveDuotone),
     display: content(monitorDuotone),
     search: content(magnifyingGlassDuotone),
+    engine: content(engineDuotone),
+    keyboard: content(keyboardDuotone),
+    mouse: content(mouseDuotone),
+    palette: content(paletteDuotone),
+    sliders: content(slidersDuotone),
+    vibrate: content(vibrateDuotone),
   },
   fill: { star: content(starFill) },
 };

@@ -47,6 +47,7 @@
     root.dataset.surface = app.preferences.UseGlass ? "glass" : "graphite";
     root.dataset.motion = app.preferences.Animations ? "on" : "off";
     root.dataset.input = app.controller ? "controller" : "pointer";
+    root.style.setProperty("--scale", `${app.preferences.InterfaceScale / 100}`);
   });
   let entered = false;
   $effect(() => {
@@ -56,8 +57,11 @@
     void host.setFullscreen(enabled);
     if (enabled) requestAnimationFrame(focusFirst);
   });
+  let position = $derived(
+    app.route.page === "settings" ? `settings:${app.route.section}` : location,
+  );
   $effect(() => {
-    void location;
+    void position;
     offset = 0;
     if (view) view.scrollTop = 0;
   });
@@ -92,7 +96,8 @@
 
   function keydown(event: KeyboardEvent) {
     const editing =
-      event.target instanceof HTMLInputElement ||
+      (event.target instanceof HTMLInputElement &&
+        (event.target.type !== "range" || /Left|Right/.test(event.key))) ||
       event.target instanceof HTMLSelectElement;
     const modal = !!document.querySelector("dialog[open], [data-menu]");
     if (event.ctrlKey && event.key.toLowerCase() === "k") {
@@ -132,7 +137,8 @@
   onkeydown={keydown}
   onfocus={() => void app.refreshLibrary()}
   onmouseup={(event) => {
-    if (event.button === 3) app.goBack();
+    if (event.button === 3 && !document.querySelector("dialog[open]"))
+      app.goBack();
   }}
 />
 <svelte:document
@@ -171,7 +177,9 @@
           {:else if app.route.page === "library"}<Library />
           {:else if app.route.page === "activity"}<Activity />
           {:else if app.route.page === "system"}<System />
-          {:else if app.route.page === "settings"}<Settings />
+          {:else if app.route.page === "settings"}<Settings
+              section={app.route.section}
+            />
           {:else if app.current}<Game
               game={app.current}
               tab={app.route.page === "game" ? app.route.tab : "overview"}

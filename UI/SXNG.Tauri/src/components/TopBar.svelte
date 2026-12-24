@@ -3,6 +3,7 @@
   import { navigation } from "../navigation";
   import { host } from "../window";
   import Icon from "./Icon.svelte";
+  import PadGlyph from "./PadGlyph.svelte";
   import Wordmark from "./Wordmark.svelte";
   let { scrolled }: { scrolled: boolean } = $props();
   let maximized = $state(false);
@@ -28,7 +29,7 @@
 <header class={["bar", { scrolled }]} data-tauri-drag-region>
   <div class="brand" data-tauri-drag-region><Wordmark /></div>
   <nav aria-label={t("Navegación principal", "Main navigation")}>
-    {#if app.controller}<kbd aria-hidden="true">LB</kbd>{/if}
+    {#if app.controller}<PadGlyph button="leftBumper" />{/if}
     {#each navigation as item (item.page)}
       <button
         class={["tab", { current: current === item.page }]}
@@ -42,7 +43,7 @@
         /><span>{t(item.es, item.en)}</span></button
       >
     {/each}
-    {#if app.controller}<kbd aria-hidden="true">RB</kbd>{/if}
+    {#if app.controller}<PadGlyph button="rightBumper" />{/if}
   </nav>
   <div class="space" data-tauri-drag-region></div>
   {#if app.ready && !app.runner}
@@ -135,9 +136,6 @@
     display: flex;
     align-items: center;
     gap: 0.35rem;
-  }
-  nav kbd {
-    margin-inline: 0.4rem;
   }
   .tab {
     position: relative;

@@ -18,7 +18,13 @@ export interface Preferences {
   LibraryView: "grid" | "list";
   LibrarySort: LibrarySort;
   ControllerOnConnect: boolean;
+  ButtonPrompts: ButtonPrompts;
+  InterfaceScale: number;
+  AmbientArtwork: boolean;
+  MinimizeOnLaunch: boolean;
 }
+export type ButtonPrompts = "auto" | PadFamily;
+export type PadFamily = "xbox" | "playstation" | "nintendo";
 export type LibrarySort = "recent" | "title" | "added" | "playtime";
 export interface LibraryState {
   games: Game[];
@@ -35,6 +41,14 @@ export interface ImportResult {
   Imported: Game[];
   Added: number;
   SkippedFolders: number;
+}
+export interface LibraryFolders {
+  scanOnStart: boolean;
+  folders: string[];
+}
+export interface FolderScan {
+  library: ImportResult;
+  missing: string[];
 }
 export interface Inspection {
   schemaVersion: number;
@@ -59,6 +73,68 @@ export interface EffectiveProfile {
   sessionTimeoutMs: EffectiveValue<number>;
   ignored: string[];
 }
+export type PadButton =
+  | "a"
+  | "b"
+  | "x"
+  | "y"
+  | "leftBumper"
+  | "rightBumper"
+  | "leftTrigger"
+  | "rightTrigger"
+  | "view"
+  | "menu"
+  | "leftStick"
+  | "rightStick"
+  | "up"
+  | "down"
+  | "left"
+  | "right";
+export type KeyTarget =
+  PadButton | "moveUp" | "moveDown" | "moveLeft" | "moveRight";
+export type StickCurve = "linear" | "precise" | "fast";
+export interface StickSettings {
+  deadZone: number;
+  outerZone: number;
+  curve: StickCurve;
+  invertX: boolean;
+  invertY: boolean;
+}
+export interface TriggerSettings {
+  start: number;
+  end: number;
+}
+export interface ControlSettings {
+  buttons: Partial<Record<PadButton, PadButton | null>>;
+  swapSticks: boolean;
+  leftStick: StickSettings;
+  rightStick: StickSettings;
+  leftTrigger: TriggerSettings;
+  rightTrigger: TriggerSettings;
+  vibration: { grips: number; triggers: number };
+  keys: Partial<Record<KeyTarget, string | null>>;
+  mouse: { sensitivity: number; invertY: boolean };
+}
+export type PresetKind = "controls" | "engine";
+export interface Preset<T> {
+  id: string;
+  name: string;
+  settings: T;
+}
+export interface PresetState<T> {
+  initial: T;
+  defaultPreset: string;
+  presets: Preset<T>[];
+  assignments: Record<string, string>;
+}
+export type PresetAction<T> =
+  | { type: "list" }
+  | { type: "create"; name: string; settings: T | null }
+  | { type: "update"; id: string; settings: T }
+  | { type: "rename"; id: string; name: string }
+  | { type: "remove"; id: string }
+  | { type: "setDefault"; id: string }
+  | { type: "assign"; installation: string; id: string | null };
 export type Phase =
   | "running"
   | "cancelling"
@@ -108,5 +184,15 @@ export interface SystemInfo {
 export type Folder = "installation" | "saves" | "logs" | "data";
 export type Section = "home" | "library" | "activity" | "system" | "settings";
 export type GameTab = "overview" | "profile" | "executable";
+export type SettingsSection =
+  | "general"
+  | "appearance"
+  | "library"
+  | "controls"
+  | "engine"
+  | "shortcuts"
+  | "about";
 export type Route =
-  { page: Section } | { page: "game"; id: string; tab: GameTab };
+  | { page: Exclude<Section, "settings"> }
+  | { page: "settings"; section: SettingsSection }
+  | { page: "game"; id: string; tab: GameTab };
