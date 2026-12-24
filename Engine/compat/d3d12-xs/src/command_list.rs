@@ -85,24 +85,37 @@ struct GuestList {
 #[repr(C)]
 struct List {
     guest: GuestList,
-    host: ID3D12GraphicsCommandList,
-    barriers: Option<ID3D12GraphicsCommandList7>,
     recording: Mutex<Recording>,
     parent: DeviceRef,
-    id: Option<ListId>,
 }
 
-struct Recording {
-    allocator: AllocatorRef,
+struct NativeRecording {
+    list: ID3D12GraphicsCommandList,
+    barriers: Option<ID3D12GraphicsCommandList7>,
+    id: Option<ListId>,
     address_reads: Vec<AddressRead>,
     value_writes: Vec<writeback::ValueWrite>,
     timestamp_queries: Option<values::TimestampQueries>,
+    shader_work: Vec<Arc<ShaderWork>>,
+}
+
+impl NativeRecording {
+    fn clear(&mut self) {
+        self.address_reads.clear();
+        self.value_writes.clear();
+        self.timestamp_queries = None;
+        self.shader_work.clear();
+    }
+}
+
+struct Recording {
+    native: NativeRecording,
+    allocator: AllocatorRef,
     bindings: Bindings,
     graphics_bindings: Bindings,
     raster: draw::Raster,
     heaps: ShaderHeaps,
     program: Option<Arc<Program>>,
-    shader_work: Vec<Arc<ShaderWork>>,
     targets: Vec<ID3D12DescriptorHeap>,
     queries: queries::Queries,
     pending_cache_sync: bool,
@@ -153,7 +166,11 @@ impl SubmissionList {
 
 impl Drop for List {
     fn drop(&mut self) {
-        if let Some(id) = self.id {
+        let recording = self
+            .recording
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(id) = recording.native.id {
             unsafe { &*self.parent.as_ptr() }.commands.retired_list(id);
         }
     }
@@ -166,7 +183,7 @@ const _: () = {
     assert!(std::mem::offset_of!(GuestList, kind) == 0x10);
     assert!(std::mem::offset_of!(GuestList, command_buffer) == 0x18);
     assert!(std::mem::offset_of!(GuestList, inline_state) == 0x40);
-    assert!(std::mem::offset_of!(List, host) == 0x960);
+    assert!(std::mem::offset_of!(List, recording) == 0x960);
 };
 
 static VTABLE: Vtable<160> = {
@@ -340,19 +357,22 @@ pub(super) unsafe extern "system" fn create_x(
             command_buffer: UnsafeCell::new([0; 5]),
             inline_state: UnsafeCell::new([0; 0x920]),
         },
-        host,
-        barriers,
         recording: Mutex::new(Recording {
+            native: NativeRecording {
+                list: host,
+                barriers,
+                id,
+                address_reads: Vec::new(),
+                value_writes: Vec::new(),
+                timestamp_queries: None,
+                shader_work: Vec::new(),
+            },
             allocator,
-            address_reads: Vec::new(),
-            value_writes: Vec::new(),
-            timestamp_queries: None,
             bindings: Bindings::default(),
             graphics_bindings: Bindings::default(),
             raster: draw::Raster::default(),
             heaps: ShaderHeaps::default(),
             program: None,
-            shader_work: Vec::new(),
             targets: Vec::new(),
             queries: queries::Queries::default(),
             pending_cache_sync: false,
@@ -360,7 +380,6 @@ pub(super) unsafe extern "system" fn create_x(
             generation: 1,
         }),
         parent: unsafe { DeviceRef::retain(parent) },
-        id,
     });
     unsafe { out.write(Box::into_raw(list).cast()) };
     S_OK
@@ -394,7 +413,12 @@ unsafe extern "system" fn set_name(this: *const List, name: *const u16) -> i32 {
     if name.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { (*this).host.SetName(PCWSTR(name)) }.map_or_else(|error| error.code().0, |()| S_OK)
+    let list = unsafe { &*this };
+    let Ok(recording) = list.recording.lock() else {
+        return E_FAIL;
+    };
+    unsafe { recording.native.list.SetName(PCWSTR(name)) }
+        .map_or_else(|error| error.code().0, |()| S_OK)
 }
 
 unsafe extern "system" fn get_device(
@@ -414,7 +438,7 @@ unsafe extern "system" fn close(this: *const List) -> i32 {
     let Ok(mut recording) = list.recording.lock() else {
         return E_FAIL;
     };
-    let mut commands = if let Some(id) = list.id {
+    let mut commands = if let Some(id) = recording.native.id {
         let commands = match unsafe { &*list.parent.as_ptr() }.commands.lock() {
             Ok(commands) => commands,
             Err(error) => return error,
@@ -429,10 +453,10 @@ unsafe extern "system" fn close(this: *const List) -> i32 {
     if !recording.queries.balanced() {
         return E_INVALIDARG;
     }
-    if let Err(error) = unsafe { list.host.Close() } {
+    if let Err(error) = unsafe { recording.native.list.Close() } {
         return error.code().0;
     }
-    if let (Some(commands), Some(id)) = (&mut commands, list.id)
+    if let (Some(commands), Some(id)) = (&mut commands, recording.native.id)
         && let Err(error) = commands.tracker.close_list(id)
     {
         return submission::hresult(error);
@@ -462,7 +486,7 @@ unsafe extern "system" fn reset(
     let Some(generation) = recording.generation.checked_add(1) else {
         return E_FAIL;
     };
-    let mut commands = if let (Some(id), Some(next)) = (list.id, next.id()) {
+    let mut commands = if let (Some(id), Some(next)) = (recording.native.id, next.id()) {
         let commands = match unsafe { &*list.parent.as_ptr() }.commands.lock() {
             Ok(commands) => commands,
             Err(error) => return error,
@@ -474,25 +498,27 @@ unsafe extern "system" fn reset(
     } else {
         None
     };
-    if let Err(error) = unsafe { list.host.Reset(next.host(), None::<&ID3D12PipelineState>) } {
+    if let Err(error) = unsafe {
+        recording
+            .native
+            .list
+            .Reset(next.host(), None::<&ID3D12PipelineState>)
+    } {
         return error.code().0;
     }
-    if let (Some(commands), Some(id), Some(next)) = (&mut commands, list.id, next.id())
+    if let (Some(commands), Some(id), Some(next)) = (&mut commands, recording.native.id, next.id())
         && let Err(error) = commands.tracker.reset_list(id, next)
     {
         return submission::hresult(error);
     }
     drop(commands);
     recording.allocator = next;
-    recording.address_reads.clear();
-    recording.value_writes.clear();
-    recording.timestamp_queries = None;
+    recording.native.clear();
     recording.bindings = Bindings::default();
     recording.graphics_bindings = Bindings::default();
     recording.raster = draw::Raster::default();
     recording.heaps = ShaderHeaps::default();
     recording.program = None;
-    recording.shader_work.clear();
     recording.targets.clear();
     recording.queries = queries::Queries::default();
     recording.pending_cache_sync = false;
@@ -530,13 +556,14 @@ impl DxrRecording<'_> {
         length: usize,
     ) -> Result<u64, i32> {
         self.recording
+            .native
             .address_reads
             .try_reserve(1)
             .map_err(|_| windows_sys::Win32::Foundation::E_OUTOFMEMORY)?;
         let read = AddressRead::new(device, guest, length)?;
         let address = unsafe { read.resource.GetGPUVirtualAddress() };
         self.hold(&read.resource)?;
-        self.recording.address_reads.push(read);
+        self.recording.native.address_reads.push(read);
         Ok(address)
     }
 
@@ -570,7 +597,11 @@ pub(super) unsafe fn record_dxr(
     if recording.closed {
         return Err(E_INVALIDARG);
     }
-    let native = list.host.cast().map_err(|error| error.code().0)?;
+    let native = recording
+        .native
+        .list
+        .cast()
+        .map_err(|error| error.code().0)?;
     work(&mut DxrRecording {
         native,
         recording: &mut recording,
@@ -595,12 +626,12 @@ pub(super) unsafe fn native_for_execution(
         return None;
     }
     Some(SubmissionList {
-        id: list.id?,
+        id: recording.native.id?,
         generation: recording.generation,
-        native: list.host.clone(),
-        reads: recording.address_reads.clone(),
-        shader_work: recording.shader_work.clone(),
-        value_writes: recording.value_writes.clone(),
+        native: recording.native.list.clone(),
+        reads: recording.native.address_reads.clone(),
+        shader_work: recording.native.shader_work.clone(),
+        value_writes: recording.native.value_writes.clone(),
         _allocator: recording.allocator.snapshot(),
         _targets: recording.targets.clone(),
         _queries: recording.queries.snapshot(),
@@ -620,8 +651,8 @@ impl Recording {
             resource::CopySource::Address(address) => {
                 let read = AddressRead::new(device, address, bytes.try_into().ok()?).ok()?;
                 let host = read.resource.clone();
-                self.address_reads.try_reserve(1).ok()?;
-                self.address_reads.push(read);
+                self.native.address_reads.try_reserve(1).ok()?;
+                self.native.address_reads.push(read);
                 (host, 0)
             }
         };
@@ -713,18 +744,18 @@ impl List {
         let mut work = bindings.prepare(device, program, &recording.heaps, active)?;
         work.operands = operands;
         let work = Arc::new(work);
-        recording.shader_work.try_reserve(1).ok()?;
+        recording.native.shader_work.try_reserve(1).ok()?;
         recording.allocator.hold_shader_work(work.clone()).ok()?;
         let uses: Vec<_> = work.shadow_uses().collect();
         if !uses.is_empty() {
-            let id = self.id?;
-            let barriers = self.barriers.as_ref()?;
+            let id = recording.native.id?;
+            let barriers = recording.native.barriers.as_ref()?;
             let mut runtime = device.commands.lock().ok()?;
             writeback::record_shader_work(&mut runtime.tracker, id, barriers, call, &uses).ok()?;
         }
-        work.bind(&self.host);
-        work.operands.issue(&self.host, command);
-        recording.shader_work.push(work);
+        work.bind(&recording.native.list);
+        work.operands.issue(&recording.native.list, command);
+        recording.native.shader_work.push(work);
         recording.pending_cache_sync = false;
         Some(())
     }
@@ -954,7 +985,7 @@ fn record_transitions(list: &List, barriers: &[GuestBarrier]) -> Option<()> {
         recording.allocator.hold_upload(host).ok()?;
     }
     native.extend(translated.into_iter().map(TranslatedBarrier::native));
-    unsafe { list.host.ResourceBarrier(&native) };
+    unsafe { recording.native.list.ResourceBarrier(&native) };
     for barrier in native {
         let resource = if barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
             unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) }.pResource
@@ -1033,7 +1064,7 @@ unsafe extern "system" fn copy_buffer_region(
         unsupported_slot::<COMMAND_LIST, 15>();
     }
     unsafe {
-        list.host.CopyBufferRegion(
+        recording.native.list.CopyBufferRegion(
             destination,
             destination_offset,
             &source,
@@ -1285,7 +1316,7 @@ unsafe fn record_texture_copy(
         .hold_upload(to.location.pResource.as_ref()?)
         .ok()?;
     unsafe {
-        list.host.CopyTextureRegion(
+        recording.native.list.CopyTextureRegion(
             &to.location,
             origin[0],
             origin[1],
@@ -1342,7 +1373,7 @@ unsafe extern "system" fn resolve_subresource(
         recording.allocator.hold_upload(source).ok()?;
         recording.allocator.hold_upload(destination).ok()?;
         unsafe {
-            list.host.ResolveSubresource(
+            recording.native.list.ResolveSubresource(
                 destination,
                 destination_index,
                 source,
@@ -1404,12 +1435,17 @@ unsafe extern "system" fn sync_wait(
     {
         unsupported_slot::<COMMAND_LIST, 132>();
     }
-    let Some(barriers) = list.barriers.as_ref() else {
-        unsupported_slot::<COMMAND_LIST, 132>();
-    };
     let Ok(mut recording) = list.recording.lock() else {
         unsupported_slot::<COMMAND_LIST, 132>();
     };
+    let Some(barriers) = recording.native.barriers.as_ref() else {
+        drop(recording);
+        unsupported_slot::<COMMAND_LIST, 132>();
+    };
+    if recording.closed {
+        drop(recording);
+        unsupported_slot::<COMMAND_LIST, 132>();
+    }
     let global = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_ALL,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -1503,7 +1539,7 @@ impl List {
         recording.targets.try_reserve(1).ok()?;
         recording.allocator.hold_upload(&target.resource).ok()?;
         let rects = (!rects.is_empty()).then_some(rects.as_slice());
-        if !clear(&self.host, &target, rects) {
+        if !clear(&recording.native.list, &target, rects) {
             return None;
         }
         recording.targets.push(target.heap);

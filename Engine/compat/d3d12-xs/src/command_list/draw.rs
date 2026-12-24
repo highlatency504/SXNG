@@ -6,7 +6,7 @@ use windows::Win32::{
         Direct3D::D3D_PRIMITIVE_TOPOLOGY,
         Direct3D12::{
             D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
-            D3D12_VIEWPORT,
+            D3D12_VIEWPORT, ID3D12GraphicsCommandList,
         },
     },
 };
@@ -24,16 +24,50 @@ use super::{
 
 #[derive(Default)]
 pub(super) struct Raster {
-    topology: bool,
-    viewports: u32,
-    scissors: u32,
+    topology: Option<D3D_PRIMITIVE_TOPOLOGY>,
+    viewports: Vec<D3D12_VIEWPORT>,
+    scissors: Vec<RECT>,
+    blend: Option<[f32; 4]>,
+    stencil: u32,
+    targets: Targets,
     pub(super) index: Option<Arc<IndexBuffer>>,
+}
+
+#[derive(Default)]
+struct Targets {
+    handles: [D3D12_CPU_DESCRIPTOR_HANDLE; 8],
+    depth: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    count: u32,
+}
+
+impl Targets {
+    fn bind(&self, native: &ID3D12GraphicsCommandList) {
+        unsafe {
+            native.OMSetRenderTargets(
+                self.count,
+                (self.count != 0).then_some(self.handles.as_ptr()),
+                false,
+                self.depth.as_ref().map(ptr::from_ref),
+            )
+        };
+    }
 }
 
 impl Raster {
     pub(super) fn ready(&self, mesh: bool) -> bool {
-        (mesh || self.topology) && self.viewports != 0 && self.viewports == self.scissors
+        (mesh || self.topology.is_some())
+            && !self.viewports.is_empty()
+            && self.viewports.len() == self.scissors.len()
     }
+}
+
+fn replace<T: Copy>(target: &mut Vec<T>, values: &[T]) -> Option<()> {
+    target
+        .try_reserve(values.len().saturating_sub(target.len()))
+        .ok()?;
+    target.clear();
+    target.extend_from_slice(values);
+    Some(())
 }
 
 impl List {
@@ -57,11 +91,9 @@ pub(super) unsafe extern "system" fn topology(this: *const List, topology: i32) 
     let list = unsafe { &*this };
     if !matches!(topology, 1..=5 | 10..=13 | 33..=64)
         || !list.record_graphics(|recording| {
-            unsafe {
-                list.host
-                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology))
-            };
-            recording.raster.topology = true;
+            let topology = D3D_PRIMITIVE_TOPOLOGY(topology);
+            recording.raster.topology = Some(topology);
+            unsafe { recording.native.list.IASetPrimitiveTopology(topology) };
             Some(())
         })
     {
@@ -88,8 +120,13 @@ pub(super) unsafe extern "system" fn viewports(
         }) {
             return None;
         }
-        unsafe { list.host.RSSetViewports(viewports) };
-        recording.raster.viewports = count;
+        replace(&mut recording.raster.viewports, viewports)?;
+        unsafe {
+            recording
+                .native
+                .list
+                .RSSetViewports(&recording.raster.viewports)
+        };
         Some(())
     }) {
         unsupported_slot::<COMMAND_LIST, 21>()
@@ -106,8 +143,13 @@ pub(super) unsafe extern "system" fn scissors(this: *const List, count: u32, dat
         {
             return None;
         }
-        unsafe { list.host.RSSetScissorRects(scissors) };
-        recording.raster.scissors = count;
+        replace(&mut recording.raster.scissors, scissors)?;
+        unsafe {
+            recording
+                .native
+                .list
+                .RSSetScissorRects(&recording.raster.scissors)
+        };
         Some(())
     }) {
         unsupported_slot::<COMMAND_LIST, 22>()
@@ -117,12 +159,18 @@ pub(super) unsafe extern "system" fn scissors(this: *const List, count: u32, dat
 pub(super) unsafe extern "system" fn blend_factor(this: *const List, factor: *const [f32; 4]) {
     let list = unsafe { &*this };
     if !factor.is_aligned()
-        || !list.record_graphics(|_| {
+        || !list.record_graphics(|recording| {
             let factor = unsafe { factor.as_ref() };
             if factor.is_some_and(|values| values.iter().any(|value| !value.is_finite())) {
                 return None;
             }
-            unsafe { list.host.OMSetBlendFactor(factor) };
+            recording.raster.blend = factor.copied();
+            unsafe {
+                recording
+                    .native
+                    .list
+                    .OMSetBlendFactor(recording.raster.blend.as_ref())
+            };
             Some(())
         })
     {
@@ -132,8 +180,14 @@ pub(super) unsafe extern "system" fn blend_factor(this: *const List, factor: *co
 
 pub(super) unsafe extern "system" fn stencil_ref(this: *const List, reference: u32) {
     let list = unsafe { &*this };
-    if !list.record_graphics(|_| {
-        unsafe { list.host.OMSetStencilRef(reference) };
+    if !list.record_graphics(|recording| {
+        recording.raster.stencil = reference;
+        unsafe {
+            recording
+                .native
+                .list
+                .OMSetStencilRef(recording.raster.stencil)
+        };
         Some(())
     }) {
         unsupported_slot::<COMMAND_LIST, 24>()
@@ -204,14 +258,12 @@ pub(super) unsafe extern "system" fn targets(
         if let Some(target) = depth.as_ref() {
             recording.allocator.hold_upload(&target.resource).ok()?;
         }
-        unsafe {
-            list.host.OMSetRenderTargets(
-                count,
-                (count != 0).then_some(resources.as_ptr()),
-                false,
-                depth.as_ref().map(|target| ptr::from_ref(&target.handle)),
-            )
+        recording.raster.targets = Targets {
+            count,
+            handles: resources,
+            depth: depth.as_ref().map(|target| target.handle),
         };
+        recording.raster.targets.bind(&recording.native.list);
         recording
             .targets
             .extend(targets.into_iter().chain(depth).map(|target| target.heap));
