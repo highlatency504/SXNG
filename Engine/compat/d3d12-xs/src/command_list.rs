@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use sxng_command_state::ListId;
 use windows::{
     Win32::Foundation::RECT,
     Win32::Graphics::Direct3D12::{
@@ -31,16 +32,16 @@ use windows_sys::{
 };
 
 use super::{
-    allocator::AllocatorRef,
+    allocator::{AllocatorRef, RetainedAllocator},
     compute::{Bindings, Dispatch},
     device::{Device, DeviceRef},
     object::{
         COMMAND_LIST, DEVICE_CHILD, Header, IUNKNOWN, OBJECT, Vtable, same_interface,
         unsupported_slot, unsupported_slots,
     },
-    resource, texture,
+    resource, submission, texture,
     upload::AddressRead,
-    views,
+    views, writeback,
 };
 
 const COMMAND_LIST_IID: GUID = GUID::from_u128(0x7116d91c_e7e4_47ce_b8c6_ec8168f437e5);
@@ -81,6 +82,7 @@ struct List {
     barriers: Option<ID3D12GraphicsCommandList7>,
     recording: Mutex<Recording>,
     parent: DeviceRef,
+    id: Option<ListId>,
 }
 
 struct Recording {
@@ -91,6 +93,49 @@ struct Recording {
     targets: Vec<ID3D12DescriptorHeap>,
     pending_cache_sync: bool,
     closed: bool,
+    generation: u64,
+}
+
+pub(super) struct SubmissionList {
+    pub id: ListId,
+    pub generation: u64,
+    pub native: ID3D12GraphicsCommandList,
+    reads: Vec<AddressRead>,
+    dispatches: Vec<Arc<Dispatch>>,
+    _allocator: RetainedAllocator,
+    _targets: Vec<ID3D12DescriptorHeap>,
+}
+
+impl SubmissionList {
+    pub(super) fn refresh(&self) -> bool {
+        self.reads.iter().all(|read| read.refresh().is_ok())
+            && self.dispatches.iter().all(|dispatch| dispatch.refresh())
+    }
+
+    pub(super) fn shadow_uses(&self) -> impl Iterator<Item = &writeback::ShadowUse> {
+        self.dispatches
+            .iter()
+            .flat_map(|dispatch| dispatch.shadow_uses())
+    }
+
+    pub(super) fn staged_reads(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.reads
+            .iter()
+            .chain(
+                self.dispatches
+                    .iter()
+                    .flat_map(|dispatch| dispatch.address_reads()),
+            )
+            .map(AddressRead::range)
+    }
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            unsafe { &*self.parent.as_ptr() }.commands.retired_list(id);
+        }
+    }
 }
 
 const _: () = {
@@ -194,6 +239,24 @@ pub(super) unsafe extern "system" fn create_x(
         return E_INVALIDARG;
     };
     let device = unsafe { &*parent };
+    let mut commands = if submission::kind(desc.kind).is_some() {
+        match device.commands.lock() {
+            Ok(commands) => Some(commands),
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
+    let id = if let (Some(commands), Some(kind), Some(allocator_id)) =
+        (&mut commands, submission::kind(desc.kind), allocator.id())
+    {
+        match commands.tracker.create_list(kind, allocator_id) {
+            Ok(id) => Some(id),
+            Err(error) => return submission::hresult(error),
+        }
+    } else {
+        None
+    };
     let host: ID3D12GraphicsCommandList = match unsafe {
         device.host.CreateCommandList(
             desc.nodes,
@@ -203,8 +266,14 @@ pub(super) unsafe extern "system" fn create_x(
         )
     } {
         Ok(host) => host,
-        Err(error) => return error.code().0,
+        Err(error) => {
+            if let (Some(commands), Some(id)) = (&mut commands, id) {
+                let _ = commands.tracker.release_list(id);
+            }
+            return error.code().0;
+        }
     };
+    drop(commands);
     let barriers = if matches!(
         desc.kind,
         D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
@@ -232,8 +301,10 @@ pub(super) unsafe extern "system" fn create_x(
             targets: Vec::new(),
             pending_cache_sync: false,
             closed: false,
+            generation: 1,
         }),
         parent: unsafe { DeviceRef::retain(parent) },
+        id,
     });
     unsafe { out.write(Box::into_raw(list).cast()) };
     S_OK
@@ -287,10 +358,27 @@ unsafe extern "system" fn close(this: *const List) -> i32 {
     let Ok(mut recording) = list.recording.lock() else {
         return E_FAIL;
     };
-    recording.pending_cache_sync = false;
+    let mut commands = if let Some(id) = list.id {
+        let commands = match unsafe { &*list.parent.as_ptr() }.commands.lock() {
+            Ok(commands) => commands,
+            Err(error) => return error,
+        };
+        if let Err(error) = commands.tracker.can_close_list(id) {
+            return submission::hresult(error);
+        }
+        Some(commands)
+    } else {
+        None
+    };
     if let Err(error) = unsafe { list.host.Close() } {
         return error.code().0;
     }
+    if let (Some(commands), Some(id)) = (&mut commands, list.id)
+        && let Err(error) = commands.tracker.close_list(id)
+    {
+        return submission::hresult(error);
+    }
+    recording.pending_cache_sync = false;
     recording.closed = true;
     S_OK
 }
@@ -312,9 +400,30 @@ unsafe extern "system" fn reset(
     let Ok(mut recording) = list.recording.lock() else {
         return E_FAIL;
     };
+    let Some(generation) = recording.generation.checked_add(1) else {
+        return E_FAIL;
+    };
+    let mut commands = if let (Some(id), Some(next)) = (list.id, next.id()) {
+        let commands = match unsafe { &*list.parent.as_ptr() }.commands.lock() {
+            Ok(commands) => commands,
+            Err(error) => return error,
+        };
+        if let Err(error) = commands.tracker.can_reset_list(id, next) {
+            return submission::hresult(error);
+        }
+        Some(commands)
+    } else {
+        None
+    };
     if let Err(error) = unsafe { list.host.Reset(next.host(), None::<&ID3D12PipelineState>) } {
         return error.code().0;
     }
+    if let (Some(commands), Some(id), Some(next)) = (&mut commands, list.id, next.id())
+        && let Err(error) = commands.tracker.reset_list(id, next)
+    {
+        return submission::hresult(error);
+    }
+    drop(commands);
     recording.allocator = next;
     recording.address_reads.clear();
     recording.bindings = Bindings::default();
@@ -322,6 +431,7 @@ unsafe extern "system" fn reset(
     recording.targets.clear();
     recording.pending_cache_sync = false;
     recording.closed = false;
+    recording.generation = generation;
     S_OK
 }
 
@@ -341,7 +451,7 @@ pub(super) unsafe fn native_for_execution(
     object: *const c_void,
     parent: *mut Device,
     kind: D3D12_COMMAND_LIST_TYPE,
-) -> Option<*mut c_void> {
+) -> Option<SubmissionList> {
     let table = object.cast::<*const Vtable<160>>();
     if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
         return None;
@@ -351,19 +461,18 @@ pub(super) unsafe fn native_for_execution(
         return None;
     }
     let recording = list.recording.lock().ok()?;
-    if !recording.closed
-        || recording
-            .address_reads
-            .iter()
-            .any(|read| read.refresh().is_err())
-        || recording
-            .dispatches
-            .iter()
-            .any(|dispatch| !dispatch.refresh())
-    {
+    if !recording.closed {
         return None;
     }
-    Some(list.host.as_raw())
+    Some(SubmissionList {
+        id: list.id?,
+        generation: recording.generation,
+        native: list.host.clone(),
+        reads: recording.address_reads.clone(),
+        dispatches: recording.dispatches.clone(),
+        _allocator: recording.allocator.snapshot(),
+        _targets: recording.targets.clone(),
+    })
 }
 
 impl Recording {
@@ -417,10 +526,24 @@ impl List {
         let dispatch = Arc::new(
             recording
                 .bindings
-                .prepare(unsafe { &*self.parent.as_ptr() })?,
+                .prepare(unsafe { &*self.parent.as_ptr() }, [x, y, z])?,
         );
         recording.dispatches.try_reserve(1).ok()?;
         recording.allocator.hold_dispatch(dispatch.clone()).ok()?;
+        if !dispatch.shadow_uses().is_empty() {
+            let id = self.id?;
+            let barriers = self.barriers.as_ref()?;
+            let device = unsafe { &*self.parent.as_ptr() };
+            let mut runtime = device.commands.lock().ok()?;
+            writeback::record_dispatch(
+                &mut runtime.tracker,
+                id,
+                barriers,
+                [x, y, z],
+                dispatch.shadow_uses(),
+            )
+            .ok()?;
+        }
         dispatch.record(&self.host, x, y, z);
         recording.dispatches.push(dispatch);
         recording.pending_cache_sync = false;
