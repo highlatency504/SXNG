@@ -1,6 +1,6 @@
 use crate::shader::{
-    Access, Analysis, Binary, BufferLayout, Conversion, Definition, Element, Operation,
-    ResourceClass, ResourceKind, Semantic, Shader, Stage, Ternary, Type,
+    Access, Analysis, Binary, Binding, BufferLayout, Conversion, Definition, Element, Operation,
+    Resource, ResourceClass, ResourceKind, Semantic, Shader, Stage, Ternary, Type,
 };
 
 const LIMITED_UNORDERED_ACCESS: u32 = 8;
@@ -20,6 +20,8 @@ pub(super) struct Features {
     pub(super) unordered_access_everywhere: bool,
     pub(super) waves: bool,
     pub(super) wide_integers: bool,
+    pub(super) resource_heap: bool,
+    pub(super) sampler_heap: bool,
 }
 
 impl Features {
@@ -32,7 +34,7 @@ impl Features {
             ..Self::default()
         };
         let mut writable = 0_u32;
-        for resource in &shader.resources {
+        for resource in shader.resources.iter().filter_map(Resource::range) {
             if resource.kind.class() == ResourceClass::UnorderedAccess {
                 writable = writable.saturating_add(resource.count.unwrap_or(u32::MAX));
             }
@@ -73,6 +75,15 @@ impl Features {
     fn operation(&mut self, shader: &Shader, operation: &Operation) {
         operation.operands(|value| self.ty(shader.ty(value)));
         self.waves |= operation.is_wave();
+        operation.resources(|access| {
+            let resource = shader.resources[access.resource.0 as usize];
+            if resource.binding == Binding::Heap {
+                match resource.kind {
+                    ResourceKind::Sampler { .. } => self.sampler_heap = true,
+                    _ => self.resource_heap = true,
+                }
+            }
+        });
         match operation {
             Operation::Convert(conversion, value, to) => {
                 self.ty(*to);
@@ -139,6 +150,8 @@ impl Features {
             (19, self.waves),
             (20, self.wide_integers),
             (23, self.native_half),
+            (30, self.resource_heap),
+            (31, self.sampler_heap),
         ]
         .into_iter()
         .fold(0, |flags, (bit, set)| flags | u64::from(set) << bit)
@@ -157,6 +170,8 @@ impl Features {
             (14, self.waves),
             (15, self.wide_integers),
             (18, self.native_half),
+            (25, self.resource_heap),
+            (26, self.sampler_heap),
         ]
         .into_iter()
         .fold(0, |flags, (bit, set)| flags | u64::from(set) << bit)

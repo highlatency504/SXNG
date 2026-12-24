@@ -17,7 +17,7 @@ A `Shader` has a stage, input and output elements, resources, group-shared words
 - Block 0 is the entry and has no predecessor. Every reachable block has a terminator, and control flow is reducible.
 - Every use is dominated by its definition. Each phi lists exactly the reachable predecessors of its block.
 - Operand types, address components and resource kinds match the operation, and the operation is available in the stage.
-- Constant descriptor indices are inside their range, bindings of one class do not overlap, and signature registers do not overlap.
+- Constant descriptor indices are inside their range, binding ranges of one class do not overlap, and signature registers do not overlap.
 
 Unreachable blocks are ignored. Operations without effects are removed when no live value uses them.
 
@@ -33,7 +33,7 @@ Unreachable blocks are ignored. Operations without effects are removed when no l
 | Fast math | Never enabled, so NaN, infinity and signed zero reach the driver unchanged. |
 | Denormals | `Any` leaves the choice to the device. `Preserve` and `Flush` apply to 32-bit operations. |
 | Barriers | A global resource barrier includes the group scope. Synchronization without a memory scope also orders group-shared memory. |
-| Descriptors | The index is relative to the start of the range. Mark it `non_uniform` when lanes may disagree. |
+| Descriptors | `Binding::Range` indexes from the start of the range and `Binding::Heap` from the start of the bound heap, which the root signature must allow. Mark the index `non_uniform` when lanes may disagree. |
 | Buffer addresses | Raw buffers take a byte offset, structured buffers an element and a byte offset, and typed buffers an element. Byte offsets are aligned to the component size, up to four bytes. |
 | Shared memory | Addresses count 32-bit words. An address outside the declared size has no defined result; a constant one is an error. |
 | Constants | A constant-buffer load returns every component of one 16-byte row. |

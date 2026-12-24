@@ -1,7 +1,7 @@
 use super::{
-    Access, AtomicTarget, Binary, BufferLayout, Builtin, Component, Conversion, Definition,
-    Dimension, Element, Operation, Reduction, ResourceAccess, ResourceKind, Sampling, Shader,
-    Stage, Ternary, Texel, Type, Unary, Value,
+    Access, AtomicTarget, Binary, Binding, BufferLayout, Builtin, Component, Conversion,
+    Definition, Dimension, Element, Operation, Reduction, ResourceAccess, ResourceKind, Sampling,
+    Shader, Stage, Ternary, Texel, Type, Unary, Value,
 };
 use crate::error::ErrorKind;
 
@@ -116,7 +116,7 @@ impl Rules<'_> {
             .ok_or(ErrorKind::UnknownResource(access.resource))?;
         self.expect(access.index, Type::I32)?;
         if let Definition::Constant(index) = self.0.values[access.index.0 as usize].definition
-            && resource.count.is_some_and(|count| index >= count.into())
+            && matches!(resource.binding, Binding::Range { count: Some(count), .. } if index >= count.into())
         {
             return Err(ErrorKind::InvalidBinding);
         }

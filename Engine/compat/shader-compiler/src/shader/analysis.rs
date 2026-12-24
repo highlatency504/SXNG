@@ -1,6 +1,6 @@
 use super::{
-    Access, Block, BlockId, BufferLayout, Definition, Element, Interpolation, Operation,
-    ResourceId, ResourceKind, Semantic, Shader, Stage, Terminator, Type, Value, rules,
+    Access, Binding, Block, BlockId, BufferLayout, Definition, Element, Interpolation, Operation,
+    Resource, ResourceId, ResourceKind, Semantic, Shader, Stage, Terminator, Type, Value, rules,
 };
 use crate::error::{Error, ErrorKind, Location};
 
@@ -498,27 +498,28 @@ fn resources(shader: &Shader) -> Result<(), Error> {
     for (index, resource) in shader.resources.iter().enumerate() {
         let location = Location::Resource(ResourceId(index as u32));
         let fail = |kind| Err(Error::new(location, kind));
-        let last = match resource.count {
-            Some(0) => None,
-            Some(count) => resource.register.checked_add(count - 1),
-            None => Some(u32::MAX),
-        };
-        let Some(last) = last else {
-            return fail(ErrorKind::InvalidBinding);
-        };
-        if resource.space >= RESERVED_SPACES {
+        if let Binding::Range {
+            space,
+            register,
+            count,
+        } = resource.binding
+            && (space >= RESERVED_SPACES
+                || count
+                    .is_some_and(|count| count == 0 || register.checked_add(count - 1).is_none()))
+        {
             return fail(ErrorKind::InvalidBinding);
         }
-        let overlaps = shader.resources[..index].iter().any(|other| {
-            let end = other
-                .count
-                .map_or(u32::MAX, |count| other.register + (count - 1));
-            other.space == resource.space
-                && other.kind.class() == resource.kind.class()
-                && other.register <= last
-                && resource.register <= end
-        });
-        if overlaps {
+        if let Some(range) = resource.range()
+            && shader.resources[..index]
+                .iter()
+                .filter_map(Resource::range)
+                .any(|other| {
+                    other.space == range.space
+                        && other.kind.class() == range.kind.class()
+                        && other.first <= range.last
+                        && range.first <= other.last
+                })
+        {
             return fail(ErrorKind::InvalidBinding);
         }
         let layout = match resource.kind {

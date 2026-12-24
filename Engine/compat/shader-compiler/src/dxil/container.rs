@@ -249,8 +249,9 @@ const fn binding_code(kind: ResourceKind) -> u32 {
 }
 
 fn bindings(out: &mut Vec<u8>, resources: &[Resource]) {
-    out.put(resources.len() as u32);
-    if resources.is_empty() {
+    let ranges: Vec<_> = resources.iter().filter_map(Resource::range).collect();
+    out.put(ranges.len() as u32);
+    if ranges.is_empty() {
         return;
     }
     out.put(BINDING_SIZE);
@@ -260,19 +261,12 @@ fn bindings(out: &mut Vec<u8>, resources: &[Resource]) {
         ResourceClass::ShaderResource,
         ResourceClass::UnorderedAccess,
     ] {
-        for resource in resources
-            .iter()
-            .filter(|resource| resource.kind.class() == class)
-        {
-            out.put(binding_code(resource.kind));
-            out.put(resource.space);
-            out.put(resource.register);
-            out.put(
-                resource
-                    .count
-                    .map_or(u32::MAX, |count| resource.register + (count - 1)),
-            );
-            out.put(resource.kind.shape());
+        for range in ranges.iter().filter(|range| range.kind.class() == class) {
+            out.put(binding_code(range.kind));
+            out.put(range.space);
+            out.put(range.first);
+            out.put(range.last);
+            out.put(range.kind.shape());
             out.put(0);
         }
     }

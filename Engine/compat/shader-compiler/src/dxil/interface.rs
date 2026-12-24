@@ -4,8 +4,8 @@ use super::signature::{self, Usage};
 use super::{DXIL_VERSION, ENTRY_NAME, SHADER_MODEL, VALIDATOR_VERSION};
 use crate::options::Options;
 use crate::shader::{
-    Access, BufferLayout, Component, Element, Resource, ResourceClass, ResourceKind, Shader, Stage,
-    Texel,
+    Access, BindingRange, BufferLayout, Component, Element, Resource, ResourceClass, ResourceKind,
+    Shader, Stage, Texel,
 };
 
 const RAW_BUFFER: u32 = 11;
@@ -216,7 +216,12 @@ fn element(module: &mut Module, index: usize, element: &Element, used: u8) -> Me
 }
 
 fn resources(module: &mut Module, shader: &Shader) -> Option<MetadataId> {
-    if shader.resources.is_empty() {
+    let ranges: Vec<_> = shader
+        .resources
+        .iter()
+        .filter_map(Resource::range)
+        .collect();
+    if ranges.is_empty() {
         return None;
     }
     let groups = [
@@ -226,19 +231,18 @@ fn resources(module: &mut Module, shader: &Shader) -> Option<MetadataId> {
         ResourceClass::Sampler,
     ]
     .map(|class| {
-        let nodes: Vec<_> = shader
-            .resources
+        let nodes: Vec<_> = ranges
             .iter()
-            .filter(|resource| resource.kind.class() == class)
+            .filter(|range| range.kind.class() == class)
             .enumerate()
-            .map(|(index, resource)| Some(self::resource(module, index, resource)))
+            .map(|(index, range)| Some(resource(module, index, range)))
             .collect();
         (!nodes.is_empty()).then(|| module.node(nodes))
     });
     Some(module.node(groups))
 }
 
-fn resource(module: &mut Module, index: usize, resource: &Resource) -> MetadataId {
+fn resource(module: &mut Module, index: usize, resource: &BindingRange) -> MetadataId {
     let mut ty = resource_type(module, resource.kind);
     if resource.count != Some(1) {
         ty = module.ty(TypeRecord::Array {
@@ -255,7 +259,7 @@ fn resource(module: &mut Module, index: usize, resource: &Resource) -> MetadataI
         variable,
         module.text(""),
         module.number(32, resource.space.into()),
-        module.number(32, resource.register.into()),
+        module.number(32, resource.first.into()),
         module.number(32, count),
     ];
     let shape = i64::from(resource.kind.shape());

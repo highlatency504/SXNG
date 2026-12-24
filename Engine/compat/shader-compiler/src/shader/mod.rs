@@ -6,11 +6,11 @@ mod rules;
 
 pub(crate) use analysis::Analysis;
 pub use builder::Builder;
-pub(crate) use interface::ResourceClass;
 pub use interface::{
-    Access, BufferLayout, Component, Dimension, Element, Interpolation, Register, Resource,
-    ResourceKind, Semantic, Stage, Texel,
+    Access, Binding, BufferLayout, Component, Dimension, Element, Interpolation, Register,
+    Resource, ResourceKind, Semantic, Stage, Texel,
 };
+pub(crate) use interface::{Range as BindingRange, ResourceClass};
 pub use operation::{
     AtomicOperation, AtomicTarget, Axis, Barrier, Binary, Builtin, Conversion, FloatClass,
     FloatComparison, IntegerComparison, Operation, QuadDirection, Reduction, ResourceAccess,

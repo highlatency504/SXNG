@@ -107,11 +107,57 @@ pub enum ResourceKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Binding {
+    Range {
+        space: u32,
+        register: u32,
+        count: Option<u32>,
+    },
+    Heap,
+}
+
+impl Binding {
+    pub const fn slot(space: u32, register: u32) -> Self {
+        Self::Range {
+            space,
+            register,
+            count: Some(1),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Resource {
     pub kind: ResourceKind,
-    pub space: u32,
-    pub register: u32,
-    pub count: Option<u32>,
+    pub binding: Binding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub(crate) kind: ResourceKind,
+    pub(crate) space: u32,
+    pub(crate) first: u32,
+    pub(crate) last: u32,
+    pub(crate) count: Option<u32>,
+}
+
+impl Resource {
+    pub(crate) fn range(&self) -> Option<Range> {
+        match self.binding {
+            Binding::Range {
+                space,
+                register,
+                count,
+            } => Some(Range {
+                kind: self.kind,
+                space,
+                first: register,
+                last: count.map_or(u32::MAX, |count| register + (count - 1)),
+                count,
+            }),
+            Binding::Heap => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

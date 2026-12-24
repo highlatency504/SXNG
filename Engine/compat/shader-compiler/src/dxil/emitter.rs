@@ -221,36 +221,52 @@ impl Emitter<'_> {
             return Argument { operand, ty };
         }
         let resource = self.resource(access);
-        let last = resource
-            .count
-            .map_or(u32::MAX, |count| resource.register + (count - 1));
-        let word = self.module.integer_type(32);
-        let byte = self.module.integer_type(8);
-        let binding_type = self
-            .module
-            .structure("dx.types.ResBind", vec![word, word, word, byte]);
-        let fields = vec![
-            self.module.integer(32, resource.register.into()),
-            self.module.integer(32, last.into()),
-            self.module.integer(32, resource.space.into()),
-            self.module.integer(8, resource.kind.class() as i64),
-        ];
-        let binding = Argument {
-            operand: self.aggregate(binding_type, fields),
-            ty: binding_type,
-        };
-        let index = self.register(access.index, resource.register);
         let non_uniform = self.module.number_argument(1, access.non_uniform.into());
-        let handle = self.module.call(
-            &Call {
-                code: 217,
-                class: "createHandleFromBinding",
-                overload: None,
-                effects: Effects::Pure,
-                arguments: &[binding, index, non_uniform],
-            },
-            ty,
-        );
+        let word = self.module.integer_type(32);
+        let handle = match resource.range() {
+            Some(range) => {
+                let byte = self.module.integer_type(8);
+                let binding_type = self
+                    .module
+                    .structure("dx.types.ResBind", vec![word, word, word, byte]);
+                let fields = vec![
+                    self.module.integer(32, range.first.into()),
+                    self.module.integer(32, range.last.into()),
+                    self.module.integer(32, range.space.into()),
+                    self.module.integer(8, range.kind.class() as i64),
+                ];
+                let binding = Argument {
+                    operand: self.aggregate(binding_type, fields),
+                    ty: binding_type,
+                };
+                let index = self.register(access.index, range.first);
+                self.module.call(
+                    &Call {
+                        code: 217,
+                        class: "createHandleFromBinding",
+                        overload: None,
+                        effects: Effects::Pure,
+                        arguments: &[binding, index, non_uniform],
+                    },
+                    ty,
+                )
+            }
+            None => {
+                let sampler = matches!(resource.kind, ResourceKind::Sampler { .. });
+                let index = self.argument(access.index);
+                let sampler = self.module.number_argument(1, sampler.into());
+                self.module.call(
+                    &Call {
+                        code: 218,
+                        class: "createHandleFromHeap",
+                        overload: None,
+                        effects: Effects::Pure,
+                        arguments: &[index, sampler, non_uniform],
+                    },
+                    ty,
+                )
+            }
+        };
         let property_type = self
             .module
             .structure("dx.types.ResourceProperties", vec![word, word]);
