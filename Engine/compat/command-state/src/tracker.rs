@@ -612,6 +612,16 @@ impl<P> DeviceState<P> {
         groups: [u32; 3],
         accesses: &[Access],
     ) -> Result<(), Error> {
+        self.record_dispatch_with_barriers(list, groups, &[], accesses)
+    }
+
+    pub fn record_dispatch_with_barriers(
+        &mut self,
+        list: ListId,
+        groups: [u32; 3],
+        barriers: &[Barrier],
+        accesses: &[Access],
+    ) -> Result<(), Error> {
         if groups.iter().any(|&count| count > 65535) {
             return Err(Error::InvalidRange);
         }
@@ -621,7 +631,28 @@ impl<P> DeviceState<P> {
             self.lists.get_mut(&list).unwrap().cache_pending = false;
             return Ok(());
         }
-        self.record_accesses(list, Operation::Dispatch, accesses)
+        self.validate_barriers(kind, barriers)?;
+        let mut copied_barriers = Vec::new();
+        copied_barriers
+            .try_reserve_exact(barriers.len())
+            .map_err(|_| Error::AllocationFailed)?;
+        copied_barriers.extend_from_slice(barriers);
+        let mut copied_accesses = Vec::new();
+        copied_accesses
+            .try_reserve_exact(accesses.len())
+            .map_err(|_| Error::AllocationFailed)?;
+        copied_accesses.extend_from_slice(accesses);
+        let record = self.lists.get_mut(&list).unwrap();
+        record
+            .commands
+            .try_reserve(1 + usize::from(!barriers.is_empty()))
+            .map_err(|_| Error::AllocationFailed)?;
+        if !barriers.is_empty() {
+            record.commands.push(Recorded::Barriers(copied_barriers));
+        }
+        record.commands.push(Recorded::Accesses(copied_accesses));
+        record.cache_pending = false;
+        Ok(())
     }
 
     pub fn record_copy_buffer(
@@ -660,8 +691,7 @@ impl<P> DeviceState<P> {
         )
     }
 
-    pub fn record_barriers(&mut self, list: ListId, barriers: &[Barrier]) -> Result<(), Error> {
-        let kind = self.open_list(list)?.kind;
+    fn validate_barriers(&self, kind: QueueKind, barriers: &[Barrier]) -> Result<(), Error> {
         for barrier in barriers {
             match *barrier {
                 Barrier::Transition {
@@ -745,6 +775,12 @@ impl<P> DeviceState<P> {
                 Barrier::EnhancedGlobal => {}
             }
         }
+        Ok(())
+    }
+
+    pub fn record_barriers(&mut self, list: ListId, barriers: &[Barrier]) -> Result<(), Error> {
+        let kind = self.open_list(list)?.kind;
+        self.validate_barriers(kind, barriers)?;
         if barriers.is_empty() {
             return Ok(());
         }
@@ -1034,6 +1070,10 @@ impl<P> PreparedSubmission<'_, P> {
 
     pub fn readback_plan(&self) -> &[PlannedReadback] {
         &self.readback_plan
+    }
+
+    pub fn readback_tickets(&self) -> &[ReadbackTicket] {
+        &self.readbacks
     }
 
     pub fn require_publication(&mut self) -> Result<(), Error> {
