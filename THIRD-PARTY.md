@@ -19,6 +19,10 @@ SXNG's own code is under [MIT](LICENSE). Third-party components retain their lic
 
 The lockfile includes procedural macros and build dependencies. Exact license texts are available from the source packages at their locked versions.
 
+## Shader instruction tables
+
+Operation names and opcode numbers in `Engine/compat/shader-ir` are extracted from LLVM 22.1.8 under Apache-2.0 WITH LLVM-exception. The crate includes its [provenance record](Engine/compat/shader-ir/PROVENANCE.md) and [license](Engine/compat/shader-ir/LICENSE-LLVM.txt).
+
 ## Native graphics memory backend
 
 The [AMD Address Library](Engine/compat/xg-xs/vendor/addrlib/PROVENANCE.md) is incorporated under MIT from a pinned GPUOpen PAL revision. Its original notices are preserved. The SXNG C++ wrapper uses the GFX10.3 CPU address backend for tiled layouts. The provenance record contains the revision and hashes of original and modified files.
