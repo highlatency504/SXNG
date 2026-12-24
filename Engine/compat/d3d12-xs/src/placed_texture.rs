@@ -53,9 +53,20 @@ impl Layout {
         NonNull::new(object).map(Self).ok_or(E_FAIL)
     }
 
-    unsafe fn untile(&self, source: &[u8], target: *mut u8, pitch: u32) -> i32 {
+    unsafe fn untile(&self, source: &[u8], target: *mut u8, pitch: u32, slice_pitch: u32) -> i32 {
         let table = unsafe { self.0.as_ref() }.table;
-        unsafe { (table.untile)(self.0.as_ptr(), target, 0, 0, 0, source.as_ptr(), pitch, 0) }
+        unsafe {
+            (table.untile)(
+                self.0.as_ptr(),
+                target,
+                0,
+                0,
+                0,
+                source.as_ptr(),
+                pitch,
+                slice_pitch,
+            )
+        }
     }
 }
 
@@ -69,7 +80,8 @@ impl Drop for Layout {
 pub(super) struct View {
     address: usize,
     width: u32,
-    height: u32,
+    height: u16,
+    volume_depth: u16,
     format: DXGI_FORMAT,
     layout: D3D12_TEXTURE_LAYOUT,
     mapping: u32,
@@ -78,9 +90,7 @@ pub(super) struct View {
 impl View {
     pub(super) unsafe fn from_guest(declaration: *const u32, words: *const u32) -> Option<Self> {
         let declaration = unsafe { declaration.cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
-        if declaration.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            || declaration.Alignment != 0
-            || declaration.DepthOrArraySize != 1
+        if declaration.Alignment != 0
             || declaration.MipLevels != 1
             || declaration.SampleDesc.Count != 1
             || declaration.SampleDesc.Quality != 0
@@ -89,16 +99,28 @@ impl View {
             return None;
         }
         let words = unsafe { words.cast::<[u32; 12]>().read() };
-        if words[0] != declaration.Format.0 as u32
-            || words[1] != D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32
-            || words[4..8] != [0, 1, 0, 0]
-        {
+        let view = D3D12_SRV_DIMENSION(words[1] as i32);
+        let volume_depth = match (declaration.Dimension, view) {
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2D)
+                if declaration.DepthOrArraySize == 1 && words[7] == 0 =>
+            {
+                0
+            }
+            (D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURE3D)
+                if declaration.DepthOrArraySize != 0 =>
+            {
+                declaration.DepthOrArraySize
+            }
+            _ => return None,
+        };
+        if words[0] != declaration.Format.0 as u32 || words[4..7] != [0, 1, 0] {
             return None;
         }
         Some(Self {
             address: (u64::from(words[10]) | u64::from(words[11]) << 32) as usize,
             width: declaration.Width.try_into().ok()?,
-            height: declaration.Height,
+            height: declaration.Height.try_into().ok()?,
+            volume_depth,
             format: declaration.Format,
             layout: declaration.Layout,
             mapping: words[2],
@@ -109,7 +131,8 @@ impl View {
         Self {
             address: (u64::from(words[1]) | u64::from(words[2]) << 32) as usize,
             width: words[3],
-            height: words[4],
+            height: words[4] as u16,
+            volume_depth: (words[4] >> 16) as u16,
             format: DXGI_FORMAT(words[5] as i32),
             layout: D3D12_TEXTURE_LAYOUT(words[6] as i32),
             mapping: words[7],
@@ -122,7 +145,7 @@ impl View {
             self.address as u32,
             (self.address as u64 >> 32) as u32,
             self.width,
-            self.height,
+            u32::from(self.height) | (u32::from(self.volume_depth) << 16),
             self.format.0 as u32,
             self.layout.0 as u32,
             self.mapping,
@@ -130,11 +153,16 @@ impl View {
     }
 
     fn desc(&self, layout: D3D12_TEXTURE_LAYOUT) -> D3D12_RESOURCE_DESC {
+        let dimension = if self.volume_depth == 0 {
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        } else {
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        };
         D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Dimension: dimension,
             Width: u64::from(self.width),
-            Height: self.height,
-            DepthOrArraySize: 1,
+            Height: u32::from(self.height),
+            DepthOrArraySize: self.volume_depth.max(1),
             MipLevels: 1,
             Format: self.format,
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -147,13 +175,27 @@ impl View {
     }
 
     pub(super) fn source(&self, device: &Device) -> Option<Range<usize>> {
+        let required = if self.volume_depth == 0 {
+            D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        } else {
+            let limit = D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
+            if self
+                .width
+                .max(u32::from(self.height))
+                .max(u32::from(self.volume_depth))
+                > limit
+            {
+                return None;
+            }
+            D3D12_FORMAT_SUPPORT1_TEXTURE3D
+        };
         if self.address == 0
             || !super::views::valid_mapping(self.mapping)
             || texture::view_format(self.format, self.format) != Some(self.format)
             || !texture::supports(
                 device,
                 self.format,
-                D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD,
+                required | D3D12_FORMAT_SUPPORT1_SHADER_LOAD,
             )
         {
             return None;
@@ -179,6 +221,7 @@ impl View {
         texture::validate(device, heap.Type, &native_desc, state.0, None)?;
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut upload_bytes = 0;
+        let mut rows = 0;
         unsafe {
             device.host.GetCopyableFootprints(
                 &native_desc,
@@ -186,15 +229,20 @@ impl View {
                 1,
                 0,
                 Some(&mut footprint),
-                None,
+                Some(&mut rows),
                 None,
                 Some(&mut upload_bytes),
             )
         };
         let bytes = usize::try_from(upload_bytes).map_err(|_| E_INVALIDARG)?;
-        if upload_bytes == u64::MAX || bytes == 0 || footprint.Offset != 0 {
+        if upload_bytes == u64::MAX || bytes == 0 || footprint.Offset != 0 || rows == 0 {
             return Err(E_INVALIDARG);
         }
+        let slice_pitch = footprint
+            .Footprint
+            .RowPitch
+            .checked_mul(rows)
+            .ok_or(E_INVALIDARG)?;
         let mut scratch = Vec::new();
         scratch
             .try_reserve_exact(range.len())
@@ -202,16 +250,32 @@ impl View {
         scratch.resize(range.len(), 0);
         let native = resource::committed_on(&device.host, &heap, &native_desc, state, None)?;
         let upload = upload::upload_buffer(&device.host, upload_bytes)?;
+        let (dimension, data) = if self.volume_depth == 0 {
+            (
+                D3D12_SRV_DIMENSION_TEXTURE2D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            )
+        } else {
+            (
+                D3D12_SRV_DIMENSION_TEXTURE3D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            )
+        };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: self.format,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            ViewDimension: dimension,
             Shader4ComponentMapping: self.mapping,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV {
-                    MipLevels: 1,
-                    ..Default::default()
-                },
-            },
+            Anonymous: data,
         };
         unsafe {
             device
@@ -223,6 +287,7 @@ impl View {
             scratch: Mutex::new(scratch),
             layout,
             footprint,
+            slice_pitch,
             bytes,
             upload,
             native,
@@ -236,6 +301,7 @@ pub(super) struct Read {
     scratch: Mutex<Vec<u8>>,
     layout: Layout,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    slice_pitch: u32,
     bytes: usize,
     upload: ID3D12Resource,
     native: ID3D12Resource,
@@ -258,8 +324,12 @@ impl Read {
             E_FAIL
         } else {
             unsafe {
-                self.layout
-                    .untile(&scratch, target.cast(), self.footprint.Footprint.RowPitch)
+                self.layout.untile(
+                    &scratch,
+                    target.cast(),
+                    self.footprint.Footprint.RowPitch,
+                    self.slice_pitch,
+                )
             }
         };
         let written = D3D12_RANGE {
