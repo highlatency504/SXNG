@@ -1,4 +1,4 @@
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, ptr, sync::Arc};
 
 use windows::{
     Win32::Graphics::Direct3D12::{
@@ -9,7 +9,7 @@ use windows::{
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ID3D12Resource,
+        ID3D12Device, ID3D12Resource,
     },
     core::PCWSTR,
 };
@@ -24,6 +24,7 @@ use super::{
         DEVICE, Header, RESOURCE, Vtable, pageable_interface, unsupported_slot, unsupported_slots,
     },
     texture,
+    writeback::AddressBuffer,
 };
 
 const RESOURCE_IID: GUID = GUID::from_u128(0x696442be_a72e_4059_bc79_5b5c98040fad);
@@ -37,7 +38,7 @@ unsafe extern "system" {
 #[derive(Clone)]
 pub(super) enum Backing {
     Committed(ID3D12Resource),
-    Address(usize),
+    Address(Arc<AddressBuffer>),
 }
 
 #[repr(C)]
@@ -278,9 +279,19 @@ pub(super) fn committed_native(
     state: D3D12_RESOURCE_STATES,
     clear: Option<&D3D12_CLEAR_VALUE>,
 ) -> Result<ID3D12Resource, i32> {
+    committed_on(&device.host, heap, desc, state, clear)
+}
+
+pub(super) fn committed_on(
+    device: &ID3D12Device,
+    heap: &D3D12_HEAP_PROPERTIES,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+) -> Result<ID3D12Resource, i32> {
     let mut native: Option<ID3D12Resource> = None;
     unsafe {
-        device.host.CreateCommittedResource(
+        device.CreateCommittedResource(
             heap,
             D3D12_HEAP_FLAG_NONE,
             desc,
@@ -362,7 +373,8 @@ pub(super) unsafe extern "system" fn create_at_address(
         Flags: desc.Flags,
     };
     let heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
-    unsafe { publish(parent, desc, heap, Backing::Address(address), out) }
+    let backing = Backing::Address(Arc::new(AddressBuffer::new(address, desc.Width)));
+    unsafe { publish(parent, desc, heap, backing, out) }
 }
 
 unsafe fn publish(
@@ -451,7 +463,7 @@ pub(super) unsafe fn copy_source<'a>(
         {
             Some(CopySource::Native(host))
         }
-        Backing::Address(base) => Some(CopySource::Address(*base + offset as usize)),
+        Backing::Address(buffer) => Some(CopySource::Address(buffer.base() + offset as usize)),
         _ => None,
     }
 }
@@ -547,13 +559,13 @@ unsafe extern "system" fn map(
                     (range.Begin, range.End - range.Begin)
                 });
             if bytes != 0 {
-                let result = unsafe { SxngValidateGraphicsRange(address + start, bytes, 1) };
+                let result = unsafe { SxngValidateGraphicsRange(address.base() + start, bytes, 1) };
                 if result != S_OK {
                     return result;
                 }
             }
             if !out.is_null() {
-                unsafe { out.write(ptr::with_exposed_provenance_mut(*address)) };
+                unsafe { out.write(ptr::with_exposed_provenance_mut(address.base())) };
             }
             S_OK
         }
@@ -584,7 +596,7 @@ unsafe extern "system" fn get_desc(this: *const Resource, out: *mut D3D12_RESOUR
 unsafe extern "system" fn gpu_address(this: *const Resource) -> u64 {
     match &unsafe { &*this }.backing {
         Backing::Committed(host) => unsafe { host.GetGPUVirtualAddress() },
-        Backing::Address(address) => *address as u64,
+        Backing::Address(address) => address.base() as u64,
     }
 }
 

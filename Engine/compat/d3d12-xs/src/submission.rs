@@ -1,11 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     thread::{self, JoinHandle},
 };
 
 use sxng_command_state::{
-    AllocatorId, DeviceState, Error, ListId, QueueId, QueueKind, SignalPoint, SignalVisibility,
+    AllocatorId, CompletionPoint, DeviceState, Error, ListId, QueueId, QueueKind, ResourceId,
+    SignalPoint, SignalVisibility,
 };
 use windows::{
     Win32::{
@@ -26,7 +27,11 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{command_list::SubmissionList, fence::FenceValues};
+use super::{
+    command_list::SubmissionList,
+    fence::FenceValues,
+    writeback::{self, PendingWrite, Shadow, Transfers},
+};
 
 pub(super) fn kind(native: D3D12_COMMAND_LIST_TYPE) -> Option<QueueKind> {
     match native {
@@ -70,6 +75,8 @@ impl Drop for WakeEvent {
 
 struct NativeQueue {
     _host: ID3D12CommandQueue,
+    native_kind: D3D12_COMMAND_LIST_TYPE,
+    kind: QueueKind,
     completion: ID3D12Fence,
     signal_completion: ID3D12Fence,
     signal_serial: u64,
@@ -88,12 +95,18 @@ struct PendingSignal {
 
 pub(super) struct Flight {
     _lists: Vec<SubmissionList>,
+    point: CompletionPoint,
+    transfers: Transfers,
 }
 
 pub(super) struct Runtime {
     host: ID3D12Device,
     pub(super) tracker: DeviceState<Flight>,
     queues: BTreeMap<QueueId, NativeQueue>,
+    shadows: BTreeMap<ResourceId, Weak<Shadow>>,
+    pending_writes: Vec<PendingWrite>,
+    ready_flights: Vec<Flight>,
+    unobserved_flights: usize,
     retired_allocators: BTreeSet<AllocatorId>,
     failed: Option<i32>,
     stopping: bool,
@@ -117,6 +130,10 @@ impl Commands {
                     host: host.clone(),
                     tracker: DeviceState::new().map_err(hresult)?,
                     queues: BTreeMap::new(),
+                    shadows: BTreeMap::new(),
+                    pending_writes: Vec::new(),
+                    ready_flights: Vec::new(),
+                    unobserved_flights: 0,
                     retired_allocators: BTreeSet::new(),
                     failed: None,
                     stopping: false,
@@ -236,9 +253,11 @@ impl Shared {
 
 impl Runtime {
     fn pending(&self) -> bool {
-        self.queues
-            .values()
-            .any(|queue| queue.observed < queue.submitted || !queue.signals.is_empty())
+        !self.ready_flights.is_empty()
+            || self
+                .queues
+                .values()
+                .any(|queue| queue.observed < queue.submitted || !queue.signals.is_empty())
     }
 
     pub(super) fn register_queue(
@@ -256,6 +275,8 @@ impl Runtime {
             id,
             NativeQueue {
                 _host: native.clone(),
+                native_kind: unsafe { native.GetDesc() }.Type,
+                kind,
                 completion,
                 signal_completion,
                 signal_serial: 0,
@@ -266,6 +287,12 @@ impl Runtime {
             },
         );
         Ok(id)
+    }
+
+    pub(super) fn register_shadow(&mut self, base: usize, bytes: u64) -> Result<Arc<Shadow>, i32> {
+        let shadow = Arc::new(Shadow::create(&self.host, &mut self.tracker, base, bytes)?);
+        self.shadows.insert(shadow.id, Arc::downgrade(&shadow));
+        Ok(shadow)
     }
 
     pub(super) fn signal(
@@ -372,30 +399,102 @@ impl Runtime {
         lists: Vec<SubmissionList>,
         event: HANDLE,
     ) -> Result<(), i32> {
-        let queue = self.queues.get_mut(&id).ok_or(E_INVALIDARG)?;
-        let mut ids = Vec::<ListId>::new();
-        let mut native = Vec::new();
-        ids.try_reserve_exact(lists.len())
-            .map_err(|_| E_OUTOFMEMORY)?;
-        native
-            .try_reserve_exact(lists.len())
-            .map_err(|_| E_OUTOFMEMORY)?;
+        let queue = self.queues.get(&id).ok_or(E_INVALIDARG)?;
+        let native_kind = queue.native_kind;
+        let kind = queue.kind;
         for list in &lists {
             if self.tracker.list_generation(list.id).map_err(hresult)? != list.generation {
                 return Err(E_INVALIDARG);
             }
+        }
+        let plans = writeback::plan(
+            lists.iter().flat_map(SubmissionList::shadow_uses),
+            lists.iter().flat_map(SubmissionList::staged_reads),
+            &self.pending_writes,
+        )?;
+        let mut transfers = Some(Transfers::prepare(
+            &mut self.tracker,
+            &self.host,
+            native_kind,
+            kind,
+            plans,
+        )?);
+        let result = self.submit_batch(id, host, lists, event, &mut transfers);
+        if let Some(mut unused) = transfers {
+            unused.release(&mut self.tracker);
+        }
+        result
+    }
+
+    fn submit_batch(
+        &mut self,
+        id: QueueId,
+        host: &ID3D12CommandQueue,
+        lists: Vec<SubmissionList>,
+        event: HANDLE,
+        transfers: &mut Option<Transfers>,
+    ) -> Result<(), i32> {
+        let queue = self.queues.get_mut(&id).ok_or(E_INVALIDARG)?;
+        let staging = transfers.as_mut().ok_or(E_FAIL)?;
+        let mut ids = Vec::<ListId>::new();
+        let mut native = Vec::new();
+        ids.try_reserve_exact(lists.len() + 1)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        native
+            .try_reserve_exact(lists.len() + 2)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        if let Some(prelude) = staging.prelude_id() {
+            ids.push(prelude);
+        }
+        if let Some(prelude) = staging.prelude() {
+            native.push(prelude.as_raw());
+        }
+        for list in &lists {
             ids.push(list.id);
             native.push(list.native.as_raw());
         }
+        let copies = staging.copies();
+        self.pending_writes
+            .try_reserve(staging.write_count())
+            .map_err(|_| E_OUTOFMEMORY)?;
+        let outstanding = self
+            .unobserved_flights
+            .checked_add(1)
+            .ok_or(E_OUTOFMEMORY)?;
+        self.ready_flights
+            .try_reserve(outstanding)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        let mut prepared = self
+            .tracker
+            .prepare_with_readbacks(id, &ids, &copies)
+            .map_err(hresult)?;
+        if !copies.is_empty() {
+            prepared.require_publication().map_err(hresult)?;
+        }
+        staging.record_tail(
+            &self.host,
+            queue.native_kind,
+            prepared.readback_plan(),
+            prepared.readback_tickets(),
+        )?;
+        if let Some(tail) = staging.tail() {
+            native.push(tail.as_raw());
+        }
         let count = u32::try_from(native.len()).map_err(|_| E_INVALIDARG)?;
-        let prepared = self.tracker.prepare_submission(id, &ids).map_err(hresult)?;
+        staging.refresh()?;
         if lists.iter().any(|list| !list.refresh()) {
             return Err(E_INVALIDARG);
         }
         let point = prepared.point();
         unsafe { (host.vtable().ExecuteCommandLists)(host.as_raw(), count, native.as_ptr()) };
         let signal = unsafe { host.Signal(&queue.completion, point.serial()) };
-        prepared.commit(Flight { _lists: lists });
+        staging.append_pending(point, &mut self.pending_writes);
+        prepared.commit(Flight {
+            _lists: lists,
+            point,
+            transfers: transfers.take().unwrap(),
+        });
+        self.unobserved_flights = outstanding;
         queue.submitted = point.serial();
         if let Err(error) = signal {
             self.failed = Some(error.code().0);
@@ -422,11 +521,24 @@ impl Runtime {
                 match tracker.observe_completion(id, completed) {
                     Ok(retired) => {
                         queue.observed = completed;
-                        drop(retired);
+                        self.unobserved_flights -= retired.len();
+                        self.ready_flights.extend(retired);
                     }
                     Err(error) => failure = Some(hresult(error)),
                 }
             }
+        }
+        while let Some(index) = self
+            .ready_flights
+            .iter()
+            .position(|flight| writeback::can_publish(flight.point, &self.pending_writes))
+        {
+            let flight = self.ready_flights.swap_remove(index);
+            let point = flight.point;
+            if let Err(error) = flight.transfers.publish_and_release(tracker, point) {
+                failure = Some(error);
+            }
+            self.pending_writes.retain(|pending| pending.point != point);
         }
         if self.failed.is_none() {
             self.failed = failure;
@@ -464,5 +576,8 @@ impl Runtime {
         });
         self.retired_allocators
             .retain(|&id| tracker.release_allocator(id).is_err());
+        self.shadows.retain(|&id, shadow| {
+            shadow.strong_count() != 0 || tracker.retire_resource(id).is_err()
+        });
     }
 }
