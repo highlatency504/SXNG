@@ -327,6 +327,21 @@ pub(super) struct ComputeHead {
     bytecode: D3D12_SHADER_BYTECODE,
 }
 
+pub(super) unsafe extern "system" fn precompiled_unavailable(
+    _: *const Device,
+    _: *const c_void,
+    _: *const GUID,
+    out: Output,
+) -> i32 {
+    if !out.is_aligned() {
+        return E_POINTER;
+    }
+    if !out.is_null() {
+        unsafe { out.write(ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
 pub(super) unsafe extern "system" fn create_pipeline(
     parent: *mut Device,
     desc: *const ComputeHead,
@@ -344,6 +359,23 @@ pub(super) unsafe extern "system" fn create_pipeline(
         return E_INVALIDARG;
     };
     unsafe { create_compute(parent, root, desc.bytecode, out) }
+}
+
+pub(super) unsafe extern "system" fn create_pipeline_x(
+    parent: *mut Device,
+    desc: *const ComputeHead,
+    extensions: u32,
+    _: *const c_void,
+    iid: *const GUID,
+    out: Output,
+) -> i32 {
+    if extensions == 0 {
+        return unsafe { create_pipeline(parent, desc, iid, out) };
+    }
+    match unsafe { validate(iid, out, false) } {
+        Ok(()) => E_NOTIMPL,
+        Err(status) => status,
+    }
 }
 
 pub(super) unsafe fn create_compute(
