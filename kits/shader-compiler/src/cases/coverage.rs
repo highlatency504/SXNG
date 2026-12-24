@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use shader_compiler::Options;
 use shader_compiler::shader::{
-    Access, AtomicOperation, AtomicTarget, Barrier, Builtin, Component, Conversion, Dimension,
-    Element, Interpolation, Operation, Register, Resource, ResourceId, ResourceKind, Sampling,
-    Semantic, Stage, Terminator, Texel, Type, Unary, Value,
+    Access, AtomicOperation, AtomicTarget, Barrier, Binding, Builtin, Component, Conversion,
+    Dimension, Element, Interpolation, Operation, Register, Resource, ResourceId, ResourceKind,
+    Sampling, Semantic, Stage, Terminator, Texel, Type, Unary, Value,
 };
 use shader_compiler::{Builder, compile};
 
@@ -70,9 +70,7 @@ impl Surface {
                 },
                 access,
             },
-            space: 2,
-            register,
-            count: Some(1),
+            binding: Binding::slot(2, register),
         })
     }
 
@@ -80,9 +78,7 @@ impl Surface {
         self.registers[2] += 1;
         self.b.resource(Resource {
             kind: ResourceKind::Sampler { comparison },
-            space: 2,
-            register: self.registers[2],
-            count: Some(1),
+            binding: Binding::slot(2, self.registers[2]),
         })
     }
 

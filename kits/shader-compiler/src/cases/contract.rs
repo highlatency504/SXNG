@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail, ensure};
 use shader_compiler::shader::{
-    Access, Axis, Barrier, Binary, BlockId, BufferLayout, Builtin, Component, Conversion,
+    Access, Axis, Barrier, Binary, Binding, BlockId, BufferLayout, Builtin, Component, Conversion,
     Definition, Dimension, Element, IntegerComparison, Interpolation, Operation, Register,
     Resource, ResourceAccess, ResourceId, ResourceKind, Sampling, Semantic, Stage, Terminator,
     Texel, Type, Unary, Value,
@@ -38,9 +38,7 @@ fn with_resource(resource: Resource) -> Built<Shader> {
 fn buffer(layout: BufferLayout, access: Access) -> Resource {
     Resource {
         kind: ResourceKind::Buffer { layout, access },
-        space: 0,
-        register: 0,
-        count: Some(1),
+        binding: Binding::slot(0, 0),
     }
 }
 
@@ -348,11 +346,15 @@ const FAULTS: &[(&str, Fault, Matcher)] = &[
         || {
             let mut b = Builder::new(COMPUTE);
             b.resource(Resource {
-                count: None,
+                binding: Binding::Range {
+                    space: 0,
+                    register: 0,
+                    count: None,
+                },
                 ..buffer(BufferLayout::Raw, Access::Read)
             });
             b.resource(Resource {
-                register: 40,
+                binding: Binding::slot(0, 40),
                 ..buffer(BufferLayout::Raw, Access::Read)
             });
             finish(b)
@@ -376,9 +378,7 @@ const FAULTS: &[(&str, Fault, Matcher)] = &[
                     },
                     access: Access::Write { coherent: false },
                 },
-                space: 0,
-                register: 0,
-                count: Some(1),
+                binding: Binding::slot(0, 0),
             })
         },
         |kind| kind == ErrorKind::InvalidLayout,
@@ -485,15 +485,11 @@ const FAULTS: &[(&str, Fault, Matcher)] = &[
                         },
                         access: Access::Read,
                     },
-                    space: 0,
-                    register: 0,
-                    count: Some(1),
+                    binding: Binding::slot(0, 0),
                 });
                 let sampler = b.resource(Resource {
                     kind: ResourceKind::Sampler { comparison: true },
-                    space: 0,
-                    register: 0,
-                    count: Some(1),
+                    binding: Binding::slot(0, 0),
                 });
                 let zero = b.float(0.0);
                 Operation::Sample {

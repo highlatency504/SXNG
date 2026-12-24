@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use shader_compiler::Options;
 use shader_compiler::shader::{
-    Access, AtomicOperation, AtomicTarget, Axis, Barrier, Binary, BufferLayout, Builtin, Component,
-    Conversion, IntegerComparison, Operation, Resource, ResourceAccess, ResourceKind, Texel, Type,
-    Unary, Value,
+    Access, AtomicOperation, AtomicTarget, Axis, Barrier, Binary, Binding, BufferLayout, Builtin,
+    Component, Conversion, IntegerComparison, Operation, Resource, ResourceAccess, ResourceKind,
+    Texel, Type, Unary, Value,
 };
 
 use crate::Lab;
@@ -225,9 +225,7 @@ fn structured(lab: &mut Lab) -> Result<()> {
             for (register, access) in [(0, Access::Read), (0, WRITE)] {
                 b.resource(Resource {
                     kind: ResourceKind::Buffer { layout, access },
-                    space: 0,
-                    register,
-                    count: Some(1),
+                    binding: Binding::slot(0, register),
                 });
             }
             let thread = b.value(Operation::Builtin(Builtin::ThreadId(Axis::X)))?;
@@ -288,18 +286,14 @@ fn typed(lab: &mut Lab) -> Result<()> {
                     layout: BufferLayout::Typed(texel(4)),
                     access: Access::Read,
                 },
-                space: 0,
-                register: 7,
-                count: Some(1),
+                binding: Binding::slot(0, 7),
             });
             let output = k.b.resource(Resource {
                 kind: ResourceKind::Buffer {
                     layout: BufferLayout::Typed(texel(1)),
                     access: Access::Write { coherent: true },
                 },
-                space: 0,
-                register: 2,
-                count: Some(1),
+                binding: Binding::slot(0, 2),
             });
             let buffer = k.access(input);
             let values = k.b.values::<4>(Operation::LoadBuffer {

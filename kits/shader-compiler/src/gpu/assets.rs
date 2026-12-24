@@ -8,10 +8,15 @@ pub const READABLE: u32 = 11;
 pub const WRITABLE: u32 = 3;
 
 const TYPED_INPUT: u32 = 6;
-const TYPED_OUTPUT: u32 = READABLE + 1;
+pub const TYPED_OUTPUT: u32 = READABLE + 1;
+const HEAP_FILTERS: [D3D12_FILTER; 2] = [
+    D3D12_FILTER_MIN_MAG_MIP_POINT,
+    D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+];
 
 pub struct Assets {
-    pub heap: ID3D12DescriptorHeap,
+    heap: ID3D12DescriptorHeap,
+    samplers: ID3D12DescriptorHeap,
     step: usize,
     sampled: Vec<Texture>,
     writable: Vec<ID3D12Resource>,
@@ -96,20 +101,38 @@ const SHAPES: [Shape; 10] = [
 
 impl Assets {
     pub fn new(device: &ID3D12Device) -> Result<Self> {
-        let heap: ID3D12DescriptorHeap = unsafe {
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: READABLE + WRITABLE,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                ..Default::default()
-            })
+        let heap = visible_heap(
+            device,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            READABLE + WRITABLE,
+        )?;
+        let samplers = visible_heap(
+            device,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            HEAP_FILTERS.len() as u32,
+        )?;
+        unsafe {
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+            let mut slot = samplers.GetCPUDescriptorHandleForHeapStart();
+            for filter in HEAP_FILTERS {
+                let description = D3D12_SAMPLER_DESC {
+                    Filter: filter,
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    MaxLOD: D3D12_FLOAT32_MAX,
+                    ..Default::default()
+                };
+                device.CreateSampler(&description, slot);
+                slot.ptr += step as usize;
+            }
         }
-        .context("descriptor heap")?;
         let step = unsafe {
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         } as usize;
         let mut assets = Self {
             heap,
+            samplers,
             step,
             sampled: Vec::new(),
             writable: Vec::new(),
@@ -150,6 +173,10 @@ impl Assets {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: start.ptr + index as usize * self.step,
         }
+    }
+
+    pub fn heaps(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
+        [Some(self.heap.clone()), Some(self.samplers.clone())]
     }
 
     pub fn table(&self) -> D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -194,6 +221,22 @@ impl Assets {
             );
         }
     }
+}
+
+fn visible_heap(
+    device: &ID3D12Device,
+    ty: D3D12_DESCRIPTOR_HEAP_TYPE,
+    count: u32,
+) -> Result<ID3D12DescriptorHeap> {
+    unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: ty,
+            NumDescriptors: count,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        })
+    }
+    .context("descriptor heap")
 }
 
 pub fn description(

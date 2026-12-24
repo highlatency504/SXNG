@@ -1,5 +1,6 @@
 pub mod contract;
 pub mod control;
+pub mod control_flow;
 pub mod coverage;
 pub mod float;
 pub mod graphics;
@@ -23,6 +24,7 @@ pub const ALL: &[(&str, Run)] = &[
     ("float", float::run),
     ("memory", memory::run),
     ("control", control::run),
+    ("control-flow", control_flow::run),
     ("texture", texture::run),
     ("wave", wave::run),
     ("graphics", graphics::run),

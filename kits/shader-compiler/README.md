@@ -13,7 +13,8 @@ The kit checks formatting, treats Clippy warnings as errors, builds the product 
 | `integer`, `float` | One readback column per operation, compared with a CPU result over edge-value combinations. 16-bit, 64-bit and denormal modes run when the adapter supports them. |
 | `memory` | Raw, structured, typed and constant buffers, thread identifiers, shared memory, atomics and compare-exchange loops. |
 | `control` | Loops, nested exits, simultaneous phi assignment and unreachable blocks. |
-| `texture` | Loads, sampling modes, gathers, comparisons, descriptor indexing, storage textures and size queries. |
+| `control-flow` | Divergent and uniform branches, multi-exit loops, deep nesting, long block chains and rejected control flow. |
+| `texture` | Loads, sampling modes, gathers, comparisons, descriptor indexing, direct heap access, storage textures and size queries. |
 | `wave` | Reductions, scans, ballots, lane and quad exchange, compared per observed wave, and required wave sizes. |
 | `graphics` | Vertex and pixel pairs with interpolation, derivatives, discard, depth output, two targets, sampling and pixel-shader buffer writes. |
 | `coverage` | Validator-only signatures and resource shapes for each supported stage. |

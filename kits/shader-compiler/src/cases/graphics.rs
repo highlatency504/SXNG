@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use shader_compiler::shader::{
-    Binary, Component, Conversion, Dimension, Element, IntegerComparison, Interpolation, Operation,
-    Register, Resource, ResourceKind, Sampling, Semantic, Stage, Terminator, Texel, Type, Unary,
-    Value,
+    Binary, Binding, Component, Conversion, Dimension, Element, IntegerComparison, Interpolation,
+    Operation, Register, Resource, ResourceKind, Sampling, Semantic, Stage, Terminator, Texel,
+    Type, Unary, Value,
 };
 use shader_compiler::{Builder, Options};
 
@@ -371,15 +371,11 @@ fn resources(lab: &mut Lab) -> Result<()> {
                 },
                 access: shader_compiler::shader::Access::Read,
             },
-            space: 0,
-            register: 1,
-            count: Some(1),
+            binding: Binding::slot(0, 1),
         });
         let sampler = b.resource(Resource {
             kind: ResourceKind::Sampler { comparison: false },
-            space: 0,
-            register: 0,
-            count: Some(1),
+            binding: Binding::slot(0, 0),
         });
         let coordinates = vec![input(b, 1, 0)?, input(b, 1, 1)?];
         let texture = access(b, texture);

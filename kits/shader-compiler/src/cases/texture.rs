@@ -1,13 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use shader_compiler::Options;
 use shader_compiler::shader::{
-    Access, AtomicOperation, AtomicTarget, Component, Conversion, Dimension, Operation, Resource,
-    ResourceAccess, ResourceId, ResourceKind, Sampling, Texel, Type, Value,
+    Access, AtomicOperation, AtomicTarget, Binary, Binding, BufferLayout, Component, Conversion,
+    Dimension, Operation, Resource, ResourceAccess, ResourceId, ResourceKind, Sampling, Texel,
+    Type, Value,
 };
 
 use super::Expected;
 use crate::Lab;
-use crate::gpu::{Dispatch, shadow, texel};
+use crate::gpu::{Dispatch, TYPED_OUTPUT, shadow, texel};
 use crate::kernel::{Built, COLUMNS, Kernel};
 
 const COLOR: Texel = Texel {
@@ -26,9 +27,7 @@ struct Recorder {
 fn sampler(kernel: &mut Kernel, register: u32, comparison: bool) -> ResourceId {
     kernel.b.resource(Resource {
         kind: ResourceKind::Sampler { comparison },
-        space: 0,
-        register,
-        count: Some(1),
+        binding: Binding::slot(0, register),
     })
 }
 
@@ -46,9 +45,11 @@ fn image(
             texel,
             access,
         },
-        space: 0,
-        register,
-        count: Some(count),
+        binding: Binding::Range {
+            space: 0,
+            register,
+            count: Some(count),
+        },
     })
 }
 
@@ -350,8 +351,7 @@ fn indexed(lab: &mut Lab) -> Result<()> {
         |k| {
             let textures = image(k, 8, Dimension::D2, COLOR, Access::Read, 4);
             let mask = k.number(3);
-            let index =
-                k.b.binary(shader_compiler::shader::Binary::And, k.thread, mask)?;
+            let index = k.b.binary(Binary::And, k.thread, mask)?;
             let two = k.number(2);
             for (index, non_uniform) in [(index, true), (two, false)] {
                 let zero = k.number(0);
@@ -375,6 +375,103 @@ fn indexed(lab: &mut Lab) -> Result<()> {
         &[],
         &[],
         |thread| vec![8 + thread % 4, 10],
+    )
+}
+
+fn heap(k: &mut Kernel, kind: ResourceKind) -> ResourceId {
+    k.b.resource(Resource {
+        kind,
+        binding: Binding::Heap,
+    })
+}
+
+fn heap_resources(lab: &mut Lab) -> Result<()> {
+    super::memory::execute(
+        lab,
+        "texture-heap-resources",
+        |k| {
+            let texture = heap(
+                k,
+                ResourceKind::Texture {
+                    dimension: Dimension::D2,
+                    texel: COLOR,
+                    access: Access::Read,
+                },
+            );
+            let output = heap(
+                k,
+                ResourceKind::Buffer {
+                    layout: BufferLayout::Typed(Texel {
+                        component: Component::Unsigned32,
+                        count: 1,
+                    }),
+                    access: Access::Write { coherent: false },
+                },
+            );
+            let (zero, mask, columns) = (k.number(0), k.number(3), k.number(COLUMNS));
+            let index = k.b.binary(Binary::And, k.thread, mask)?;
+            let index = k.add(index, 7)?;
+            let values = k.b.emit(Operation::LoadTexture {
+                texture: ResourceAccess {
+                    resource: texture,
+                    index,
+                    non_uniform: true,
+                },
+                coordinates: vec![zero, zero],
+                level: Some(zero),
+                ty: Type::F32,
+            })?;
+            let id =
+                k.b.convert(Conversion::FloatToUnsigned, values[0], Type::I32)?;
+            let row = k.b.binary(Binary::Multiply, k.thread, columns)?;
+            let slot = k.number(TYPED_OUTPUT);
+            k.b.emit(Operation::StoreBuffer {
+                buffer: ResourceAccess {
+                    resource: output,
+                    index: slot,
+                    non_uniform: false,
+                },
+                address: vec![row],
+                values: vec![id; 4],
+            })?;
+            Ok(())
+        },
+        &[],
+        &[],
+        |thread| vec![8 + thread % 4],
+    )
+}
+
+fn heap_samplers(lab: &mut Lab) -> Result<()> {
+    super::memory::execute(
+        lab,
+        "texture-heap-samplers",
+        |k| {
+            let plane = image(k, 1, Dimension::D2, COLOR, Access::Read, 1);
+            let sampler = heap(k, ResourceKind::Sampler { comparison: false });
+            for (slot, at) in [(0, 0.625), (1, 0.5)] {
+                let (level, at) = (k.b.float(0.0), k.b.float(at));
+                let slot = k.number(slot);
+                let texture = k.access(plane);
+                let values = k.b.emit(Operation::Sample {
+                    texture,
+                    sampler: ResourceAccess {
+                        resource: sampler,
+                        index: slot,
+                        non_uniform: false,
+                    },
+                    coordinates: vec![at, at],
+                    offsets: Vec::new(),
+                    sampling: Sampling::Level(level),
+                    ty: Type::F32,
+                })?;
+                k.write(values[3])?;
+            }
+            Ok(())
+        },
+        &[],
+        &[],
+        |_| vec![2.0_f32.to_bits(), 1.5_f32.to_bits()],
     )
 }
 
@@ -455,5 +552,7 @@ pub fn run(lab: &mut Lab) -> Result<()> {
     samples(lab)?;
     comparisons(lab)?;
     indexed(lab)?;
+    heap_resources(lab)?;
+    heap_samplers(lab)?;
     writes(lab)
 }

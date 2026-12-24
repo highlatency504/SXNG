@@ -109,7 +109,7 @@ impl Device {
 
         self.submit(|this, list| unsafe {
             list.SetPipelineState(&pipeline);
-            list.SetDescriptorHeaps(&[Some(this.assets.heap.clone())]);
+            list.SetDescriptorHeaps(&this.assets.heaps());
             list.SetGraphicsRootSignature(&this.root);
             list.SetGraphicsRootDescriptorTable(3, this.assets.table());
             list.SetGraphicsRootConstantBufferView(0, buffers.constants.GetGPUVirtualAddress());

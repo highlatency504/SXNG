@@ -1,6 +1,6 @@
 use shader_compiler::shader::{
-    Access, Axis, Binary, BufferLayout, Builtin, Conversion, Operation, Resource, ResourceAccess,
-    ResourceId, ResourceKind, Stage, Terminator, Type, Value,
+    Access, Axis, Binary, Binding, BufferLayout, Builtin, Conversion, Operation, Resource,
+    ResourceAccess, ResourceId, ResourceKind, Stage, Terminator, Type, Value,
 };
 use shader_compiler::{Builder, Error, Options};
 
@@ -25,9 +25,7 @@ pub fn bindings(b: &mut Builder) -> (ResourceId, ResourceId, ResourceId) {
     let mut bind = |kind| {
         b.resource(Resource {
             kind,
-            space: 0,
-            register: 0,
-            count: Some(1),
+            binding: Binding::slot(0, 0),
         })
     };
     let input = bind(ResourceKind::Buffer {

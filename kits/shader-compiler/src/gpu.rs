@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, Owned};
 
 use assets::Assets;
-pub use assets::{shadow, texel};
+pub use assets::{TYPED_OUTPUT, shadow, texel};
 pub use draw::{Draw, Frame, SIZE};
 
 const DEADLINE_MS: u32 = 10_000;
@@ -153,7 +153,7 @@ impl Device {
         );
         self.submit(|this, list| unsafe {
             list.SetPipelineState(&pipeline);
-            list.SetDescriptorHeaps(&[Some(this.assets.heap.clone())]);
+            list.SetDescriptorHeaps(&this.assets.heaps());
             list.SetComputeRootSignature(&this.root);
             list.SetComputeRootDescriptorTable(3, this.assets.table());
             list.SetComputeRootConstantBufferView(0, buffers.constants.GetGPUVirtualAddress());
@@ -446,7 +446,8 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         pParameters: parameters.as_ptr(),
         NumStaticSamplers: samplers.len() as u32,
         pStaticSamplers: samplers.as_ptr(),
-        ..Default::default()
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
     };
     let mut blob: Option<ID3DBlob> = None;
     unsafe {
