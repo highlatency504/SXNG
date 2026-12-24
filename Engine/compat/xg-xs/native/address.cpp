@@ -97,7 +97,10 @@ int32_t validate(const NativeSurfaceDesc* desc) noexcept {
         (desc->dimension == 2 && desc->height != 1)) {
         return invalid;
     }
-    if (desc->samples != 1) {
+    if (desc->samples != 1 &&
+        ((desc->samples != 2 && desc->samples != 4 && desc->samples != 8) ||
+         desc->dimension != 3 || desc->mip_count != 1 ||
+         (desc->swizzle != 24 && desc->swizzle != 27))) {
         return unsupported;
     }
     switch (desc->swizzle) {
@@ -165,8 +168,8 @@ ADDR2_COMPUTE_SURFACE_INFO_INPUT surface_input(const NativeSurfaceDesc& desc) no
     input.height = ceil_div(desc.height, desc.block_side);
     input.numSlices = desc.depth_or_array;
     input.numMipLevels = desc.mip_count;
-    input.numSamples = 1;
-    input.numFrags = 1;
+    input.numSamples = desc.samples;
+    input.numFrags = desc.samples;
     return input;
 }
 }

@@ -6,6 +6,7 @@
 | --- | --- |
 | XGSuggestSwizzleMode | Reads a 56-byte descriptor. Encodes the selected mode as 0x100 OR mode; automatic selection uses linear for 1D, mode 5 for ordinary textures, 24 for depth and 27 for render targets. |
 | XGCreateTextureComputer | Creates an immutable plane plan with one initial reference and a null output on failure. |
+| SxngTextureStorage | Reports byte capacity and alignment. The storage query accepts 2×, 4× and 8× multisampled 2D color or depth layouts with one mip and zero sample quality. |
 | Slots 0, 1, 2 | Retain, release and describe the 0x1B40-byte plan (0x6C8 bytes per plane and 0x70 per mip). |
 | Slot 6 | Returns byte offset in format elements, including BC blocks. Optional bit index is zero. Zero may also indicate an invalid operation. |
 | Slots 8, 9 | Copies to and from tiled data with explicit byte pitches; subresource index is mip + arraySlice * mipCount. Volume transfers operate across the active depths of a mip. |
@@ -14,6 +15,8 @@
 Zero requested mips selects the full chain. Dimensions, formats, flags, alignment and sample counts are validated. Linear row pitch aligns to 256 bytes. Copies preserve padding, inactive planes and unrelated subresources. The CPU backend uses GFX10.3 Navi21 with one pipe and 256-byte interleave. Supported non-XOR modes are 1, 2, 5, 6, 9 and 10; supported thick modes are 5 and 9. Modes 24 and 27 currently provide geometry queries only, with single sampling and non-BC formats.
 
 The layout APIs accept guest placement hints in bits `0x00300000` on 1D, 2D and 3D textures. These bits leave the swizzle and the byte footprint unchanged. The native layout still uses the render-target and depth-stencil flags when selecting a mode. Other unknown resource flags return `E_NOTIMPL`.
+
+Multisampled allocation queries account for the hardware sample count in each plane. The texture computer and CPU conversion operations still require a single sample.
 
 ## Format metadata
 
