@@ -1135,7 +1135,7 @@ pub(super) fn upload_texture(
     texture: &ID3D12Resource,
     state: D3D12_RESOURCE_STATES,
     upload: &ID3D12Resource,
-    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    footprints: impl Iterator<Item = D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
 ) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1154,7 +1154,7 @@ pub(super) fn upload_texture(
         drop(ManuallyDrop::into_inner(resource));
     };
     transition(state, D3D12_RESOURCE_STATE_COPY_DEST);
-    for (index, &footprint) in footprints.iter().enumerate() {
+    for (index, footprint) in footprints.enumerate() {
         let source = CopyEnd::buffer(upload, footprint.Offset, footprint);
         let destination =
             CopyEnd::texture(texture, index as u32, source.extent, source.format, false);
