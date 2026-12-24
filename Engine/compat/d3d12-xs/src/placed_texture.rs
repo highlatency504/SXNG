@@ -10,6 +10,7 @@ use super::{allocation, device::Device, resource, texture, upload};
 
 pub(super) const TAG: u32 = u32::from_le_bytes(*b"tSRV");
 const PLACEMENT_FLAGS: i32 = 0x0030_0000;
+const CUBE_FACES: u16 = 6;
 
 #[link(name = "xg_xs", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -53,14 +54,21 @@ impl Layout {
         NonNull::new(object).map(Self).ok_or(E_FAIL)
     }
 
-    unsafe fn untile(&self, source: &[u8], target: *mut u8, pitch: u32, slice_pitch: u32) -> i32 {
+    unsafe fn untile(
+        &self,
+        source: &[u8],
+        target: *mut u8,
+        subresource: u32,
+        pitch: u32,
+        slice_pitch: u32,
+    ) -> i32 {
         let table = unsafe { self.0.as_ref() }.table;
         unsafe {
             (table.untile)(
                 self.0.as_ptr(),
                 target,
                 0,
-                0,
+                subresource,
                 0,
                 source.as_ptr(),
                 pitch,
@@ -77,11 +85,19 @@ impl Drop for Layout {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Shape {
+    Plane = 0,
+    Volume = 1,
+    Cube = 2,
+}
+
 pub(super) struct View {
     address: usize,
     width: u32,
     height: u16,
-    volume_depth: u16,
+    depth_or_array: u16,
+    shape: Shape,
     format: DXGI_FORMAT,
     layout: D3D12_TEXTURE_LAYOUT,
     mapping: u32,
@@ -100,16 +116,22 @@ impl View {
         }
         let words = unsafe { words.cast::<[u32; 12]>().read() };
         let view = D3D12_SRV_DIMENSION(words[1] as i32);
-        let volume_depth = match (declaration.Dimension, view) {
+        let shape = match (declaration.Dimension, view) {
             (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2D)
                 if declaration.DepthOrArraySize == 1 && words[7] == 0 =>
             {
-                0
+                Shape::Plane
             }
             (D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURE3D)
                 if declaration.DepthOrArraySize != 0 =>
             {
-                declaration.DepthOrArraySize
+                Shape::Volume
+            }
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURECUBE)
+                if declaration.DepthOrArraySize == CUBE_FACES
+                    && declaration.Width == u64::from(declaration.Height) =>
+            {
+                Shape::Cube
             }
             _ => return None,
         };
@@ -120,23 +142,31 @@ impl View {
             address: (u64::from(words[10]) | u64::from(words[11]) << 32) as usize,
             width: declaration.Width.try_into().ok()?,
             height: declaration.Height.try_into().ok()?,
-            volume_depth,
+            depth_or_array: declaration.DepthOrArraySize,
+            shape,
             format: declaration.Format,
             layout: declaration.Layout,
             mapping: words[2],
         })
     }
 
-    pub(super) fn from_record(words: [u32; 8]) -> Self {
-        Self {
+    pub(super) fn from_record(words: [u32; 8]) -> Option<Self> {
+        let shape = match words[6] >> 16 {
+            0 => Shape::Plane,
+            1 => Shape::Volume,
+            2 => Shape::Cube,
+            _ => return None,
+        };
+        Some(Self {
             address: (u64::from(words[1]) | u64::from(words[2]) << 32) as usize,
             width: words[3],
             height: words[4] as u16,
-            volume_depth: (words[4] >> 16) as u16,
+            depth_or_array: (words[4] >> 16) as u16,
+            shape,
             format: DXGI_FORMAT(words[5] as i32),
-            layout: D3D12_TEXTURE_LAYOUT(words[6] as i32),
+            layout: D3D12_TEXTURE_LAYOUT(i32::from(words[6] as u16)),
             mapping: words[7],
-        }
+        })
     }
 
     pub(super) fn record(&self) -> [u32; 8] {
@@ -145,24 +175,23 @@ impl View {
             self.address as u32,
             (self.address as u64 >> 32) as u32,
             self.width,
-            u32::from(self.height) | (u32::from(self.volume_depth) << 16),
+            u32::from(self.height) | (u32::from(self.depth_or_array) << 16),
             self.format.0 as u32,
-            self.layout.0 as u32,
+            self.layout.0 as u32 | ((self.shape as u32) << 16),
             self.mapping,
         ]
     }
 
     fn desc(&self, layout: D3D12_TEXTURE_LAYOUT) -> D3D12_RESOURCE_DESC {
-        let dimension = if self.volume_depth == 0 {
-            D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        } else {
-            D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        let dimension = match self.shape {
+            Shape::Plane | Shape::Cube => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Shape::Volume => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         };
         D3D12_RESOURCE_DESC {
             Dimension: dimension,
             Width: u64::from(self.width),
             Height: u32::from(self.height),
-            DepthOrArraySize: self.volume_depth.max(1),
+            DepthOrArraySize: self.depth_or_array,
             MipLevels: 1,
             Format: self.format,
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -175,19 +204,23 @@ impl View {
     }
 
     pub(super) fn source(&self, device: &Device) -> Option<Range<usize>> {
-        let required = if self.volume_depth == 0 {
-            D3D12_FORMAT_SUPPORT1_TEXTURE2D
-        } else {
-            let limit = D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
-            if self
-                .width
-                .max(u32::from(self.height))
-                .max(u32::from(self.volume_depth))
-                > limit
+        let required = match self.shape {
+            Shape::Plane if self.depth_or_array == 1 => D3D12_FORMAT_SUPPORT1_TEXTURE2D,
+            Shape::Volume
+                if self
+                    .width
+                    .max(u32::from(self.height))
+                    .max(u32::from(self.depth_or_array))
+                    <= D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION =>
             {
-                return None;
+                D3D12_FORMAT_SUPPORT1_TEXTURE3D
             }
-            D3D12_FORMAT_SUPPORT1_TEXTURE3D
+            Shape::Cube
+                if self.depth_or_array == CUBE_FACES && self.width == u32::from(self.height) =>
+            {
+                D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE
+            }
+            _ => return None,
         };
         if self.address == 0
             || !super::views::valid_mapping(self.mapping)
@@ -219,30 +252,52 @@ impl View {
         let native_desc = self.desc(D3D12_TEXTURE_LAYOUT_UNKNOWN);
         let heap = resource::heap_properties(D3D12_HEAP_TYPE_DEFAULT);
         texture::validate(device, heap.Type, &native_desc, state.0, None)?;
-        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let count = match self.shape {
+            Shape::Plane | Shape::Volume => 1,
+            Shape::Cube => usize::from(CUBE_FACES),
+        };
+        let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); CUBE_FACES as usize];
         let mut upload_bytes = 0;
-        let mut rows = 0;
+        let mut rows = [0; CUBE_FACES as usize];
+        let mut row_bytes = [0; CUBE_FACES as usize];
         unsafe {
             device.host.GetCopyableFootprints(
                 &native_desc,
                 0,
-                1,
+                count as u32,
                 0,
-                Some(&mut footprint),
-                Some(&mut rows),
-                None,
+                Some(footprints.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                Some(row_bytes.as_mut_ptr()),
                 Some(&mut upload_bytes),
             )
         };
         let bytes = usize::try_from(upload_bytes).map_err(|_| E_INVALIDARG)?;
-        if upload_bytes == u64::MAX || bytes == 0 || footprint.Offset != 0 || rows == 0 {
+        if upload_bytes == u64::MAX || bytes == 0 {
             return Err(E_INVALIDARG);
         }
-        let slice_pitch = footprint
-            .Footprint
-            .RowPitch
-            .checked_mul(rows)
-            .ok_or(E_INVALIDARG)?;
+        let mut slice_pitches = [0; CUBE_FACES as usize];
+        for index in 0..count {
+            let footprint = footprints[index];
+            let pitch = footprint.Footprint.RowPitch;
+            let slice_pitch = pitch.checked_mul(rows[index]).ok_or(E_INVALIDARG)?;
+            let last_slice = footprint
+                .Footprint
+                .Depth
+                .checked_sub(1)
+                .ok_or(E_INVALIDARG)?;
+            let last_row = rows[index].checked_sub(1).ok_or(E_INVALIDARG)?;
+            let end = footprint
+                .Offset
+                .checked_add(u64::from(slice_pitch) * u64::from(last_slice))
+                .and_then(|offset| offset.checked_add(u64::from(pitch) * u64::from(last_row)))
+                .and_then(|offset| offset.checked_add(row_bytes[index]))
+                .ok_or(E_INVALIDARG)?;
+            if row_bytes[index] == 0 || row_bytes[index] > u64::from(pitch) || end > upload_bytes {
+                return Err(E_INVALIDARG);
+            }
+            slice_pitches[index] = slice_pitch;
+        }
         let mut scratch = Vec::new();
         scratch
             .try_reserve_exact(range.len())
@@ -250,8 +305,8 @@ impl View {
         scratch.resize(range.len(), 0);
         let native = resource::committed_on(&device.host, &heap, &native_desc, state, None)?;
         let upload = upload::upload_buffer(&device.host, upload_bytes)?;
-        let (dimension, data) = if self.volume_depth == 0 {
-            (
+        let (dimension, data) = match self.shape {
+            Shape::Plane => (
                 D3D12_SRV_DIMENSION_TEXTURE2D,
                 D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D12_TEX2D_SRV {
@@ -259,9 +314,8 @@ impl View {
                         ..Default::default()
                     },
                 },
-            )
-        } else {
-            (
+            ),
+            Shape::Volume => (
                 D3D12_SRV_DIMENSION_TEXTURE3D,
                 D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture3D: D3D12_TEX3D_SRV {
@@ -269,7 +323,16 @@ impl View {
                         ..Default::default()
                     },
                 },
-            )
+            ),
+            Shape::Cube => (
+                D3D12_SRV_DIMENSION_TEXTURECUBE,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCube: D3D12_TEXCUBE_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
         };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: self.format,
@@ -286,8 +349,9 @@ impl View {
             range,
             scratch: Mutex::new(scratch),
             layout,
-            footprint,
-            slice_pitch,
+            footprints,
+            slice_pitches,
+            count,
             bytes,
             upload,
             native,
@@ -300,8 +364,9 @@ pub(super) struct Read {
     range: Range<usize>,
     scratch: Mutex<Vec<u8>>,
     layout: Layout,
-    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    slice_pitch: u32,
+    footprints: [D3D12_PLACED_SUBRESOURCE_FOOTPRINT; CUBE_FACES as usize],
+    slice_pitches: [u32; CUBE_FACES as usize],
+    count: usize,
     bytes: usize,
     upload: ID3D12Resource,
     native: ID3D12Resource,
@@ -320,24 +385,29 @@ impl Read {
         let mut target: *mut c_void = ptr::null_mut();
         unsafe { self.upload.Map(0, Some(&empty), Some(&mut target)) }
             .map_err(|err| err.code().0)?;
-        let status = if target.is_null() {
-            E_FAIL
-        } else {
-            unsafe {
-                self.layout.untile(
-                    &scratch,
-                    target.cast(),
-                    self.footprint.Footprint.RowPitch,
-                    self.slice_pitch,
-                )
+        let status = NonNull::new(target).ok_or(E_FAIL).and_then(|target| {
+            for (index, footprint) in self.footprints[..self.count].iter().enumerate() {
+                let status = unsafe {
+                    self.layout.untile(
+                        &scratch,
+                        target.cast::<u8>().as_ptr().add(footprint.Offset as usize),
+                        index as u32,
+                        footprint.Footprint.RowPitch,
+                        self.slice_pitches[index],
+                    )
+                };
+                if status != S_OK {
+                    return Err(status);
+                }
             }
-        };
+            Ok(())
+        });
         let written = D3D12_RANGE {
             Begin: 0,
-            End: if status == S_OK { self.bytes } else { 0 },
+            End: if target.is_null() { 0 } else { self.bytes },
         };
         unsafe { self.upload.Unmap(0, Some(&written)) };
-        if status == S_OK { Ok(()) } else { Err(status) }
+        status
     }
 
     pub(super) fn record_copy(&self, list: &ID3D12GraphicsCommandList) {
@@ -346,7 +416,7 @@ impl Read {
             &self.native,
             self.state,
             &self.upload,
-            self.footprint,
+            &self.footprints[..self.count],
         );
     }
 }

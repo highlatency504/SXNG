@@ -1135,14 +1135,16 @@ pub(super) fn upload_texture(
     texture: &ID3D12Resource,
     state: D3D12_RESOURCE_STATES,
     upload: &ID3D12Resource,
-    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
 ) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+    };
 
     let transition = |before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
         let desc = GuestTransition {
             object: ptr::null(),
-            subresource: 0,
+            subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             before: before.0,
             after: after.0,
         };
@@ -1151,10 +1153,13 @@ pub(super) fn upload_texture(
         let resource = unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) }.pResource;
         drop(ManuallyDrop::into_inner(resource));
     };
-    let source = CopyEnd::buffer(upload, footprint.Offset, footprint);
-    let destination = CopyEnd::texture(texture, 0, source.extent, source.format, false);
     transition(state, D3D12_RESOURCE_STATE_COPY_DEST);
-    unsafe { list.CopyTextureRegion(&destination.location, 0, 0, 0, &source.location, None) };
+    for (index, &footprint) in footprints.iter().enumerate() {
+        let source = CopyEnd::buffer(upload, footprint.Offset, footprint);
+        let destination =
+            CopyEnd::texture(texture, index as u32, source.extent, source.format, false);
+        unsafe { list.CopyTextureRegion(&destination.location, 0, 0, 0, &source.location, None) };
+    }
     transition(D3D12_RESOURCE_STATE_COPY_DEST, state);
 }
 

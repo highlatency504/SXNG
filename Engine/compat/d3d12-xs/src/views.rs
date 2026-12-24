@@ -504,7 +504,7 @@ impl Table {
                 return None;
             }
             self.texture_reads.try_reserve(1).ok()?;
-            let read = placed_texture::View::from_record(record)
+            let read = placed_texture::View::from_record(record)?
                 .prepare(device, at, texture_state)
                 .ok()?;
             self.texture_reads.push(read);
