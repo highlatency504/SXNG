@@ -127,10 +127,16 @@ unsafe fn create_graphics(
         Ok(factory) => factory,
         Err(error) => return *error,
     };
+    let kind = if stages
+        .iter()
+        .any(|stage| stage.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32)
+    {
+        PipelineKind::Mesh
+    } else {
+        PipelineKind::Graphics
+    };
     match factory.create_graphics_with_root(&root.serialized, &root.host, &stages, state) {
-        Ok(program) => unsafe {
-            compute::publish_pipeline(parent, program.state, root, PipelineKind::Graphics, out)
-        },
+        Ok(program) => unsafe { compute::publish_pipeline(parent, program.state, root, kind, out) },
         Err(failure) => failure.code.0,
     }
 }

@@ -8,9 +8,10 @@ use windows::{
         D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
         D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ID3D12Device, ID3D12Resource,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Resource,
     },
     Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
@@ -104,9 +105,14 @@ pub(super) unsafe fn transition_target<'a>(
     };
     if resource.heap.Type != D3D12_HEAP_TYPE_DEFAULT
         || !(subresource == u32::MAX || subresource < count)
-        || !states
-            .iter()
-            .all(|state| texture::state_allowed(resource.desc.Flags, *state))
+        || !states.iter().all(|&state| {
+            texture::state_allowed(resource.desc.Flags, state)
+                || resource.is_buffer()
+                    && matches!(
+                        D3D12_RESOURCE_STATES(state),
+                        D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                    )
+        })
     {
         return None;
     }
@@ -576,6 +582,17 @@ unsafe fn buffer_for_copy<'a>(
     let buffer = unsafe { acquire(object, parent) }?;
     let end = offset.checked_add(bytes)?;
     (buffer.is_buffer() && end <= buffer.desc.Width).then_some(buffer)
+}
+
+pub(super) unsafe fn buffer_input(
+    object: *const c_void,
+    parent: *mut Device,
+    offset: u64,
+    bytes: u64,
+) -> Option<(Backing, D3D12_RESOURCE_FLAGS)> {
+    let buffer = unsafe { buffer_for_copy(object, parent, offset, bytes) }?;
+    (buffer.heap.Type != D3D12_HEAP_TYPE_READBACK)
+        .then(|| (buffer.backing.clone(), buffer.desc.Flags))
 }
 
 pub(super) unsafe fn copy_destination<'a>(
