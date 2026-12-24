@@ -2,14 +2,19 @@ use std::{ffi::c_void, ptr, sync::Arc};
 
 use windows::{
     Win32::Graphics::Direct3D12::{
-        D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_CLEAR_VALUE,
-        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-        D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNDEFINED,
+        D3D12_CLEAR_VALUE, D3D12_HEAP_FLAG_ALLOW_DISPLAY, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         ID3D12Device, ID3D12Resource,
+    },
+    Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
+        DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE,
     },
     core::PCWSTR,
 };
@@ -28,6 +33,7 @@ use super::{
 };
 
 const RESOURCE_IID: GUID = GUID::from_u128(0x696442be_a72e_4059_bc79_5b5c98040fad);
+const XBOX_TEXTURE_PLACEMENT_HINTS: i32 = 0x0030_0000;
 const XBOX_BUFFER_FLAGS: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 | 0x0002_0000;
 
 #[link(name = "xmem", kind = "raw-dylib")]
@@ -48,6 +54,7 @@ struct Resource {
     backing: Backing,
     desc: D3D12_RESOURCE_DESC,
     heap: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
     parent: DeviceRef,
 }
 
@@ -227,53 +234,171 @@ pub(super) unsafe extern "system" fn create_committed(
     if result != S_OK {
         return result;
     }
-    if heap.is_null() || !heap.is_aligned() || desc.is_null() || !desc.is_aligned() {
+    let clear = clear.cast::<D3D12_CLEAR_VALUE>();
+    if heap.is_null()
+        || !heap.is_aligned()
+        || desc.is_null()
+        || !desc.is_aligned()
+        || !clear.is_aligned()
+    {
         return E_INVALIDARG;
     }
-    let (heap, desc) = unsafe { (&*heap, &*desc) };
-    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && heap_flags == D3D12_HEAP_FLAG_NONE.0
-    {
-        let clear = clear.cast::<D3D12_CLEAR_VALUE>();
-        if !clear.is_aligned() {
-            return E_INVALIDARG;
-        }
-        let clear = unsafe { clear.as_ref() };
-        let device = unsafe { &*parent };
-        if let Err(error) = texture::validate(device, heap.Type, desc, state, clear) {
-            return error;
-        }
-        let state = D3D12_RESOURCE_STATES(state);
-        let host = match committed_native(device, heap, desc, state, clear) {
-            Ok(host) => host,
-            Err(error) => return error,
-        };
-        let mut desc = *desc;
-        desc.MipLevels = unsafe { host.GetDesc() }.MipLevels;
-        return unsafe { publish(parent, desc, *heap, Backing::Committed(host), out) };
-    }
-    if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
-        || (desc.Flags != D3D12_RESOURCE_FLAG_NONE
-            && !(heap.Type == D3D12_HEAP_TYPE_DEFAULT
-                && desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-        || heap_flags != D3D12_HEAP_FLAG_NONE.0
-        || !clear.is_null()
+    if heap_flags != D3D12_HEAP_FLAG_NONE.0
+        || unsafe { (*desc).Flags.0 } & XBOX_TEXTURE_PLACEMENT_HINTS != 0
     {
         return E_NOTIMPL;
     }
-    let required_state = match heap.Type {
-        D3D12_HEAP_TYPE_DEFAULT => D3D12_RESOURCE_STATES(0),
-        D3D12_HEAP_TYPE_UPLOAD => D3D12_RESOURCE_STATE_GENERIC_READ,
-        D3D12_HEAP_TYPE_READBACK => D3D12_RESOURCE_STATE_COPY_DEST,
-        _ => return E_NOTIMPL,
-    };
-    if state != required_state.0 || desc.Width == 0 {
+    unsafe {
+        create_committed_resource(
+            parent,
+            &*heap,
+            *desc,
+            D3D12_RESOURCE_STATES(state),
+            clear.as_ref(),
+            D3D12_HEAP_FLAG_NONE,
+            out,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe extern "system" fn create_committed3(
+    parent: *mut Device,
+    heap: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    desc: *const D3D12_RESOURCE_DESC1,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    protected_session: *const c_void,
+    castable_count: u32,
+    castable_formats: *const u32,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let result = unsafe { validate_request(iid, out) };
+    if result != S_OK {
+        return result;
+    }
+    if heap.is_null()
+        || !heap.is_aligned()
+        || desc.is_null()
+        || !clear.is_aligned()
+        || (castable_count != 0 && castable_formats.is_null())
+    {
         return E_INVALIDARG;
     }
-    let host = match committed_native(unsafe { &*parent }, heap, desc, required_state, None) {
+    if !protected_session.is_null() || castable_count != 0 {
+        return E_NOTIMPL;
+    }
+    let heap = unsafe { &*heap };
+    let desc = unsafe { desc.read_unaligned() };
+    if desc.SamplerFeedbackMipRegion.Width != 0
+        || desc.SamplerFeedbackMipRegion.Height != 0
+        || desc.SamplerFeedbackMipRegion.Depth != 0
+        || matches!(
+            desc.Format,
+            DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE
+                | DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE
+        )
+    {
+        return E_NOTIMPL;
+    }
+    if heap_flags != D3D12_HEAP_FLAG_NONE && heap_flags != D3D12_HEAP_FLAG_ALLOW_DISPLAY {
+        return E_NOTIMPL;
+    }
+    if heap_flags == D3D12_HEAP_FLAG_ALLOW_DISPLAY
+        && (heap.Type != D3D12_HEAP_TYPE_DEFAULT
+            || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.Alignment != 0
+            || !matches!(desc.DepthOrArraySize, 1 | 2)
+            || desc.MipLevels != 1)
+    {
+        return E_INVALIDARG;
+    }
+    let state = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if layout != D3D12_BARRIER_LAYOUT_UNDEFINED && layout != D3D12_BARRIER_LAYOUT_COMMON {
+            return E_INVALIDARG;
+        }
+        let Some(state) = committed_buffer_state(heap.Type) else {
+            return E_NOTIMPL;
+        };
+        state
+    } else {
+        let Some(state) = texture::state_for_layout(layout) else {
+            return E_NOTIMPL;
+        };
+        state
+    };
+    unsafe {
+        create_committed_resource(
+            parent,
+            heap,
+            base_descriptor(&desc),
+            state,
+            clear.as_ref(),
+            heap_flags,
+            out,
+        )
+    }
+}
+
+unsafe fn create_committed_resource(
+    parent: *mut Device,
+    heap: &D3D12_HEAP_PROPERTIES,
+    desc: D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    heap_flags: D3D12_HEAP_FLAGS,
+    out: *mut *mut c_void,
+) -> i32 {
+    let device = unsafe { &*parent };
+    let mut guest_desc = desc;
+    let mut host_desc = desc;
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        host_desc.Flags.0 &= !XBOX_TEXTURE_PLACEMENT_HINTS;
+        if let Err(error) = texture::validate(device, heap.Type, &host_desc, state.0, clear) {
+            return error;
+        }
+    } else {
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            || (desc.Flags != D3D12_RESOURCE_FLAG_NONE
+                && !(heap.Type == D3D12_HEAP_TYPE_DEFAULT
+                    && desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            || clear.is_some()
+        {
+            return E_NOTIMPL;
+        }
+        let Some(required_state) = committed_buffer_state(heap.Type) else {
+            return E_NOTIMPL;
+        };
+        if state != required_state || desc.Width == 0 {
+            return E_INVALIDARG;
+        }
+    }
+    let host = match committed_native(device, heap, &host_desc, state, clear) {
         Ok(host) => host,
         Err(error) => return error,
     };
-    unsafe { publish(parent, *desc, *heap, Backing::Committed(host), out) }
+    guest_desc.MipLevels = unsafe { host.GetDesc() }.MipLevels;
+    unsafe {
+        publish(
+            parent,
+            guest_desc,
+            *heap,
+            heap_flags,
+            Backing::Committed(host),
+            out,
+        )
+    }
+}
+
+fn committed_buffer_state(heap: D3D12_HEAP_TYPE) -> Option<D3D12_RESOURCE_STATES> {
+    match heap {
+        D3D12_HEAP_TYPE_DEFAULT => Some(D3D12_RESOURCE_STATE_COMMON),
+        D3D12_HEAP_TYPE_UPLOAD => Some(D3D12_RESOURCE_STATE_GENERIC_READ),
+        D3D12_HEAP_TYPE_READBACK => Some(D3D12_RESOURCE_STATE_COPY_DEST),
+        _ => None,
+    }
 }
 
 pub(super) fn committed_native(
@@ -364,7 +489,22 @@ pub(super) unsafe extern "system" fn create_at_address(
     if result != S_OK {
         return result;
     }
-    let desc = D3D12_RESOURCE_DESC {
+    let heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+    let backing = Backing::Address(Arc::new(AddressBuffer::new(address, desc.Width)));
+    unsafe {
+        publish(
+            parent,
+            base_descriptor(desc),
+            heap,
+            D3D12_HEAP_FLAG_NONE,
+            backing,
+            out,
+        )
+    }
+}
+
+fn base_descriptor(desc: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
         Dimension: desc.Dimension,
         Alignment: desc.Alignment,
         Width: desc.Width,
@@ -375,16 +515,14 @@ pub(super) unsafe extern "system" fn create_at_address(
         SampleDesc: desc.SampleDesc,
         Layout: desc.Layout,
         Flags: desc.Flags,
-    };
-    let heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
-    let backing = Backing::Address(Arc::new(AddressBuffer::new(address, desc.Width)));
-    unsafe { publish(parent, desc, heap, backing, out) }
+    }
 }
 
 unsafe fn publish(
     parent: *mut Device,
     desc: D3D12_RESOURCE_DESC,
     heap: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
     backing: Backing,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -400,6 +538,7 @@ unsafe fn publish(
         backing,
         desc,
         heap,
+        heap_flags,
         parent: unsafe { DeviceRef::retain(parent) },
     });
     unsafe { out.write(Box::into_raw(buffer).cast()) };
@@ -616,7 +755,7 @@ unsafe extern "system" fn get_heap_properties(
         unsafe { heap.write((*this).heap) };
     }
     if !flags.is_null() {
-        unsafe { flags.write(D3D12_HEAP_FLAG_NONE.0) };
+        unsafe { flags.write((*this).heap_flags.0) };
     }
     S_OK
 }
