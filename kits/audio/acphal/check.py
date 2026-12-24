@@ -1,11 +1,14 @@
 import argparse
 import ctypes as c
+import runpy
 import threading
+import time
 import unittest
 from pathlib import Path
 
 
 DLL = None
+REQUIRE_CODEC = False
 U32 = c.c_uint32
 U64 = c.c_uint64
 HR = c.c_int32
@@ -197,7 +200,7 @@ class AcpHalCheck(unittest.TestCase):
         self.assertEqual(hal.command(3, (0x92,), notification=device + 1), INVALID)
         self.assertEqual(notification.value, 0)
         self.assertEqual(hal.command(3, (0x92,), notification=device + 8), INVALID)
-        self.assertEqual(hal.command(5, (0,), identifier=9, notification=device), NOT_IMPLEMENTED)
+        self.assertEqual(hal.command(99, (0,), identifier=9, notification=device), NOT_IMPLEMENTED)
         self.assertEqual(notification.value, 0)
         self.assertEqual(hal.count(hal.handle), 0)
         identifier = 0x1234567887654321
@@ -233,6 +236,87 @@ class AcpHalCheck(unittest.TestCase):
         self.assertEqual(int.from_bytes(bytes(message.payload[4:12]), "little"), 4)
         self.assertEqual(hal.count(hal.handle), 0)
 
+    def test_xma_command_and_worker_lifecycle(self):
+        hal = Hal()
+        self.addCleanup(hal.close)
+        self.assertEqual(hal.connect(hal.handle, 8, 8), OK)
+        self.assertEqual(hal.command(2, (0x10,)), OK)
+        self.assertEqual(hal.command(7, (0,)), FAIL)
+        request = ShapeContexts()
+        request.counts[4] = 2
+        self.assertEqual(self.allocate_shape(c.byref(request)), OK)
+        self.addCleanup(self.must_release_shape)
+        self.assertEqual(hal.command(7, (2,), 1), INVALID)
+        self.assertEqual(hal.command(8, (4,), 2), INVALID)
+        self.assertEqual(hal.command(7, (), 3), POINTER)
+        self.assertEqual(hal.count(hal.handle), 0)
+        self.assertEqual(hal.command(7, (0,), 4), OK)
+        self.assertEqual(hal.next_message().kind, 0x10)
+        self.assertEqual(self.release_shape(), OK)
+        self.assertEqual(hal.command(7, (0,)), FAIL)
+        self.assertEqual(self.allocate_shape(c.byref(request)), OK)
+        self.assertEqual(hal.command(8, (3,), 5), OK)
+        self.assertEqual(hal.next_message().kind, 0x10)
+        self.assertEqual(self.release_shape(), OK)
+
+    def test_xma_runtime_decodes_real_packet_into_ring(self):
+        plugin = Path(str(DLL._name)).with_name("sxng-xma-codec.dll")
+        if not plugin.is_file():
+            if REQUIRE_CODEC:
+                self.fail("The required XMA2 codec plugin is missing")
+            self.skipTest("Optional XMA2 codec plugin is not installed")
+        fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] / "xma-codec/fixture.py"))
+        packet = fixture["silent_packet"](1)
+        samples = fixture["DRAINED_FRAMES"]
+        ring_blocks = 8
+        block_bytes = 256
+        samples_per_block = block_bytes // 2
+        total_blocks = (samples + samples_per_block - 1) // samples_per_block
+        self.assertEqual(total_blocks % ring_blocks, 0)
+        hal = Hal()
+        self.addCleanup(hal.close)
+        self.assertEqual(hal.connect(hal.handle, 16, 8), OK)
+        source, source_device = self.allocate_block(len(packet), 2048)
+        destination, destination_device = self.allocate_block(ring_blocks * block_bytes, 256)
+        c.memmove(source, packet, len(packet))
+        c.memset(destination, 0x5a, ring_blocks * block_bytes)
+        request = ShapeContexts()
+        request.counts[4] = 1
+        self.assertEqual(self.allocate_shape(c.byref(request)), OK)
+        self.addCleanup(self.must_release_shape)
+        words = (U32 * 16).from_address(request.arrays[4])
+        words[0] = 1 | (1 << 20) | (ring_blocks << 22)
+        words[1] = (3 << 27) | (1 << 31)
+        words[2] = 32
+        words[5] = source_device
+        words[7] = destination_device
+        self.assertEqual(hal.command(5, (0,)), OK)
+
+        def verify_input_status():
+            status = words[2] >> 26
+            self.assertIn(status, (0, 0x24))
+            if status == 0x24:
+                self.assertEqual((words[0] >> 20) & 3, 0)
+
+        for batch in range(total_blocks // ring_blocks):
+            deadline = time.monotonic() + 5.0
+            while words[1] & (1 << 31) and time.monotonic() < deadline:
+                verify_input_status()
+                time.sleep(0.002)
+            self.assertFalse(words[1] & (1 << 31), f"Ring never filled in batch {batch}")
+            verify_input_status()
+            self.assertEqual(words[0] >> 27, words[9] & 31)
+            self.assertEqual(c.string_at(destination, ring_blocks * block_bytes), bytes(ring_blocks * block_bytes))
+            c.memset(destination, 0x5a, ring_blocks * block_bytes)
+            self.assertEqual(hal.command(18, (0, ring_blocks)), OK)
+        time.sleep(0.1)
+        self.assertEqual((words[0] >> 20) & 3, 0)
+        self.assertEqual(words[2] >> 26, 0x24)
+        self.assertTrue(words[1] & (1 << 31))
+        self.assertEqual(c.string_at(destination, ring_blocks * block_bytes), bytes([0x5a]) * (ring_blocks * block_bytes))
+        self.assertEqual(hal.command(7, (0,)), OK)
+        self.assertEqual(self.release_shape(), OK)
+
     def test_concurrent_submission_and_released_interface(self):
         hal = Hal()
         self.addCleanup(hal.close)
@@ -267,7 +351,9 @@ class AcpHalCheck(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("dll", type=Path)
+    parser.add_argument("--require-codec", action="store_true")
     args = parser.parse_args()
+    REQUIRE_CODEC = args.require_codec
     DLL = c.WinDLL(str(args.dll.resolve(strict=True)), use_last_error=True)
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(AcpHalCheck)
     raise SystemExit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)

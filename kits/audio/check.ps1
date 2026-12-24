@@ -1,7 +1,9 @@
 param(
     [Parameter(Mandatory)]
     [string]$DllDirectory,
-    [switch]$Benchmark
+    [string]$SxngRoot = (Join-Path $PSScriptRoot '../../../SXNG'),
+    [switch]$Benchmark,
+    [switch]$RequireCodec
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,7 +17,9 @@ foreach ($dll in @($acphal, $chad, $xapu)) {
     }
 }
 
-python -B (Join-Path $PSScriptRoot 'acphal/check.py') $acphal
+$acphalArguments = @((Join-Path $PSScriptRoot 'acphal/check.py'), $acphal)
+if ($RequireCodec) { $acphalArguments += '--require-codec' }
+python -B @acphalArguments
 if ($LASTEXITCODE -ne 0) { throw 'ACP HAL verification failed' }
 
 $dspArguments = @((Join-Path $PSScriptRoot 'chad/check.py'), $chad)
@@ -25,3 +29,6 @@ if ($LASTEXITCODE -ne 0) { throw 'DSP verification failed' }
 
 & (Join-Path $PSScriptRoot 'xapu/check.ps1') -XapuDll $xapu
 if ($LASTEXITCODE -ne 0) { throw 'XApu verification failed' }
+
+& (Join-Path $PSScriptRoot 'xma/check.ps1') -SxngRoot $SxngRoot
+if ($LASTEXITCODE -ne 0) { throw 'XMA context verification failed' }
