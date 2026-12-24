@@ -8,6 +8,7 @@ pub(crate) const TEXTURE_2D: u32 = 3;
 pub(crate) const TEXTURE_3D: u32 = 4;
 const RENDER_TARGET: u32 = 1;
 pub(crate) const DEPTH_STENCIL: u32 = 2;
+pub(crate) const STORAGE_FLAGS: u32 = RENDER_TARGET | DEPTH_STENCIL;
 const SUPPORTED_RESOURCE_FLAGS: u32 = 0x1ff;
 const GUEST_R10G10B10_7E3_A2_FLOAT: DXGI_FORMAT = DXGI_FORMAT(116);
 const GUEST_R10G10B10_6E4_A2_FLOAT: DXGI_FORMAT = DXGI_FORMAT(117);
@@ -16,6 +17,7 @@ const GUEST_R16_UNORM_X8_TYPELESS: DXGI_FORMAT = DXGI_FORMAT(119);
 const GUEST_X16_TYPELESS_G8_UINT: DXGI_FORMAT = DXGI_FORMAT(120);
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct TextureDesc {
     pub dimension: u32,
     pub alignment: u64,

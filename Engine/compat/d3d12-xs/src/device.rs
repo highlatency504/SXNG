@@ -149,6 +149,7 @@ static VTABLE: Vtable<160> = {
     slots[22] = samplers::create as *const ();
     slots[23] = descriptor::copy_ranges as *const ();
     slots[24] = descriptor::copy_simple as *const ();
+    slots[25] = super::allocation::resource_info as *const ();
     slots[26] = custom_heap_properties as *const ();
     slots[27] = resource::create_committed as *const ();
     slots[36] = fence::create as *const ();
