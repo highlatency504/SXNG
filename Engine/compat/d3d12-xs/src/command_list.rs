@@ -41,7 +41,7 @@ use super::{
     },
     resource, submission, texture,
     upload::AddressRead,
-    views,
+    views, writeback,
 };
 
 const COMMAND_LIST_IID: GUID = GUID::from_u128(0x7116d91c_e7e4_47ce_b8c6_ec8168f437e5);
@@ -110,6 +110,23 @@ impl SubmissionList {
     pub(super) fn refresh(&self) -> bool {
         self.reads.iter().all(|read| read.refresh().is_ok())
             && self.dispatches.iter().all(|dispatch| dispatch.refresh())
+    }
+
+    pub(super) fn shadow_uses(&self) -> impl Iterator<Item = &writeback::ShadowUse> {
+        self.dispatches
+            .iter()
+            .flat_map(|dispatch| dispatch.shadow_uses())
+    }
+
+    pub(super) fn staged_reads(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.reads
+            .iter()
+            .chain(
+                self.dispatches
+                    .iter()
+                    .flat_map(|dispatch| dispatch.address_reads()),
+            )
+            .map(AddressRead::range)
     }
 }
 
@@ -509,10 +526,24 @@ impl List {
         let dispatch = Arc::new(
             recording
                 .bindings
-                .prepare(unsafe { &*self.parent.as_ptr() })?,
+                .prepare(unsafe { &*self.parent.as_ptr() }, [x, y, z])?,
         );
         recording.dispatches.try_reserve(1).ok()?;
         recording.allocator.hold_dispatch(dispatch.clone()).ok()?;
+        if !dispatch.shadow_uses().is_empty() {
+            let id = self.id?;
+            let barriers = self.barriers.as_ref()?;
+            let device = unsafe { &*self.parent.as_ptr() };
+            let mut runtime = device.commands.lock().ok()?;
+            writeback::record_dispatch(
+                &mut runtime.tracker,
+                id,
+                barriers,
+                [x, y, z],
+                dispatch.shadow_uses(),
+            )
+            .ok()?;
+        }
         dispatch.record(&self.host, x, y, z);
         recording.dispatches.push(dispatch);
         recording.pending_cache_sync = false;
