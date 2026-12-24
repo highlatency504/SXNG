@@ -510,6 +510,22 @@ class XgTextureCheck(unittest.TestCase):
         self.assertEqual(self.suggest(c.byref(desc), 0, c.byref(mode)), 0)
         self.assertEqual(mode.value, XBOX_4KB_S)
 
+    def test_guest_two_dimensional_placement_hints_preserve_layout(self):
+        desc = descriptor(TEXTURE_2D, 256, 128, 1, 1, R8_UNORM, 0)
+        expected = bytes(self.get_layout(self.create_object(desc)))
+        for flags in (0x00100000, 0x00200000, 0x00300000):
+            with self.subTest(flags=hex(flags)):
+                desc.flags = flags
+                mode = U32()
+                self.assertEqual(self.suggest(c.byref(desc), 0, c.byref(mode)), 0)
+                self.assertEqual(mode.value, XBOX_4KB_S)
+                self.assertEqual(bytes(self.get_layout(self.create_object(desc))), expected)
+
+        desc.flags |= 0x00400000
+        out = PTR(1)
+        self.assertEqual(self.create(c.byref(desc), c.byref(out)), NOT_IMPLEMENTED)
+        self.assertFalse(out.value)
+
     def test_descriptor_errors(self):
         obj = PTR(1)
         self.assertEqual(self.create(None, c.byref(obj)), INVALID_ARGUMENT)
