@@ -1,10 +1,10 @@
 # SXNG architecture
 
-SXNG provides an x64 compatibility environment for Xbox Series software on Windows. The engine is written in Rust, the launcher in C# and WinUI, and native adapters expose the guest ABI. The runner owns session execution, capability discovery and lifecycle.
+SXNG provides an x64 compatibility environment for Xbox Series software on Windows. The engine is written in Rust and the Tauri launcher uses Svelte and TypeScript with Rust application services. Native adapters expose the guest ABI. The runner owns session execution, capability discovery and lifecycle.
 
 ```mermaid
 flowchart TD
-  UI[WinUI launcher] --> RUN[Session runner]
+  UI[Tauri / Svelte launcher] --> RUN[Session runner]
   RUN --> PE[PE validation]
   RUN --> S[Session management]
   S --> HLE[Compatibility adapters]
@@ -19,13 +19,15 @@ flowchart TD
 
 | Component | Responsibility |
 | --- | --- |
-| `UI/SXNG.Library` | Installation metadata, catalog identity and persistence, independent of WinUI. |
-| `UI/SXNG.Launcher` | Library and session presentation, user preferences and navigation. |
+| `UI/SXNG.Tauri/src` | Library and session presentation, user preferences and navigation. |
+| `UI/SXNG.Tauri/core` | Local catalog, preferences and runner supervision. |
+| `UI/SXNG.Tauri/src-tauri` | Local native window and typed IPC. |
+| `UI/SXNG.Library` and `UI/SXNG.Launcher` | Existing WinUI client and catalog backend during integration. |
 | `Engine/src` | Read-only PE parsing and reusable engine contracts. |
 | `sxng-runner` | Native guest loading, protocol negotiation, diagnostics and resource teardown. |
 | `Engine/compat` | Guest ABI validation, translation and ownership of host resources. |
 
-The PE parser is independent of graphics, storage and UI. The UI starts the runner through an explicit process boundary and consumes its versioned JSON output. Compatibility adapters expose Windows x64 entry points; guest-specific ABI structures are translated before host APIs are invoked. Keep native pointers and unsafe operations close to the boundary and document their lifetime, alignment, ownership and threading assumptions.
+The PE parser is independent of graphics, storage and UI. The UI starts the runner through an explicit process boundary and consumes its versioned JSON output. Runtime F10 controls are an engine-side native overlay, with D3D12 rendering planned for integration with the runtime. Compatibility adapters expose Windows x64 entry points; guest-specific ABI structures are translated before host APIs are invoked. Keep native pointers and unsafe operations close to the boundary and document their lifetime, alignment, ownership and threading assumptions.
 
 ## Sessions and configuration
 

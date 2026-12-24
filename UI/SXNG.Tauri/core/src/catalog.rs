@@ -1,0 +1,216 @@
+use crate::discovery::{discover, upgrade_artwork};
+use crate::storage::{LauncherError, Result, lock, read, write};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+const DOCUMENT: &str = "game-library.json";
+const LOCK: &str = "game-library.lock";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Artwork {
+    pub tile_path: Option<PathBuf>,
+    pub landscape_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct GameInstallation {
+    pub id: Uuid,
+    pub title: String,
+    pub executable_path: PathBuf,
+    pub title_id: Option<String>,
+    pub version: Option<String>,
+    pub artwork_path: Option<PathBuf>,
+    pub imported_at: String,
+    #[serde(default)]
+    pub is_favorite: bool,
+    pub artwork: Option<Artwork>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ImportResult {
+    pub games: Vec<GameInstallation>,
+    pub imported: Vec<GameInstallation>,
+    pub added: usize,
+    pub skipped_folders: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Catalog {
+    version: u32,
+    games: Vec<GameInstallation>,
+}
+
+pub struct Library {
+    root: PathBuf,
+}
+
+impl Library {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn list(&self) -> Result<Vec<GameInstallation>> {
+        let Some(catalog) = read::<Catalog>(&self.root.join(DOCUMENT))? else {
+            return Ok(Vec::new());
+        };
+        if catalog.version != 1 {
+            return Err(LauncherError("Unsupported game library format.".into()));
+        }
+        for (index, game) in catalog.games.iter().enumerate() {
+            if game.id.is_nil()
+                || game.title.trim().is_empty()
+                || !game.executable_path.is_absolute()
+                || chrono::DateTime::parse_from_rfc3339(&game.imported_at).is_err()
+                || catalog.games[..index].iter().any(|other| {
+                    other.id == game.id
+                        || paths_equal(&other.executable_path, &game.executable_path)
+                })
+            {
+                return Err(LauncherError("Invalid game library entry.".into()));
+            }
+        }
+        Ok(catalog.games.into_iter().map(upgrade_artwork).collect())
+    }
+
+    pub fn get(&self, id: Uuid) -> Result<GameInstallation> {
+        self.list()?
+            .into_iter()
+            .find(|game| game.id == id)
+            .ok_or_else(|| LauncherError("The installation is no longer in the library.".into()))
+    }
+
+    pub fn import(&self, path: &Path) -> Result<ImportResult> {
+        let (detected, skipped_folders) = discover(path)?;
+        if detected.is_empty() {
+            return Ok(ImportResult {
+                games: self.list()?,
+                imported: Vec::new(),
+                added: 0,
+                skipped_folders,
+            });
+        }
+        let _gate = lock(&self.root, LOCK)?;
+        let mut games = self.list()?;
+        let mut imported = Vec::new();
+        let mut added = 0;
+        for mut candidate in detected {
+            if imported.iter().any(|game: &GameInstallation| {
+                paths_equal(&game.executable_path, &candidate.executable_path)
+            }) {
+                continue;
+            }
+            if let Some(current) = games
+                .iter_mut()
+                .find(|game| paths_equal(&game.executable_path, &candidate.executable_path))
+            {
+                candidate.id = current.id;
+                candidate.imported_at = current.imported_at.clone();
+                candidate.is_favorite = current.is_favorite;
+                *current = candidate.clone();
+            } else {
+                games.push(candidate.clone());
+                added += 1;
+            }
+            imported.push(candidate);
+        }
+        self.save(&games)?;
+        Ok(ImportResult {
+            games,
+            imported,
+            added,
+            skipped_folders,
+        })
+    }
+
+    pub fn set_favorite(&self, id: Uuid, favorite: bool) -> Result<Vec<GameInstallation>> {
+        let _gate = lock(&self.root, LOCK)?;
+        let mut games = self.list()?;
+        let game = games
+            .iter_mut()
+            .find(|game| game.id == id)
+            .ok_or_else(|| LauncherError("The installation is no longer in the library.".into()))?;
+        game.is_favorite = favorite;
+        self.save(&games)?;
+        Ok(games)
+    }
+
+    pub fn artwork(&self, id: Uuid, landscape: bool) -> Result<Option<String>> {
+        let game = self.get(id)?;
+        let Some(artwork) = crate::discovery::verified_artwork(&game.executable_path) else {
+            return Ok(None);
+        };
+        let path = if landscape {
+            artwork.landscape_path.or(artwork.tile_path)
+        } else {
+            artwork.tile_path.or(artwork.landscape_path)
+        };
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            "image/jpeg"
+        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp"
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "data:{mime};base64,{}",
+            STANDARD.encode(bytes)
+        )))
+    }
+
+    fn save(&self, games: &[GameInstallation]) -> Result<()> {
+        write(
+            &self.root,
+            DOCUMENT,
+            &Catalog {
+                version: 1,
+                games: games.to_vec(),
+            },
+        )
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn paths_equal(first: &Path, second: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    let first: Vec<_> = first.as_os_str().encode_wide().collect();
+    let second: Vec<_> = second.as_os_str().encode_wide().collect();
+    let Ok(first_len) = i32::try_from(first.len()) else {
+        return false;
+    };
+    let Ok(second_len) = i32::try_from(second.len()) else {
+        return false;
+    };
+    unsafe {
+        CompareStringOrdinal(first.as_ptr(), first_len, second.as_ptr(), second_len, 1)
+            == CSTR_EQUAL
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn paths_equal(first: &Path, second: &Path) -> bool {
+    first == second
+}
