@@ -22,7 +22,7 @@ The kit reuses the device, resource, descriptor and command helpers of [`kits/co
 | F01 | A compute shader writes a 64x40 R8G8B8A8 pattern through a typed texture UAV on a guest direct list. | The texture copied to a readback buffer matches the pattern for every texel. |
 | F02 | A guest render target view clears the same kind of texture, then clears a rectangle with a second color. | Every texel matches the expected color. |
 | F03 | The presentation module creates a hidden window in the same process as the adapter. | Creation, the window handle and destruction succeed. |
-| F04 | The guest frame clock issues an origin token and the guest direct queue presents the frame texture with one 72-byte plane description. | The present succeeds and frame statistics report at least one frame. |
+| F04 | The guest direct queue clears both halves of a texture, submits the list with an origin token and presents one full-surface 72-byte plane. | Every captured window RGB pixel matches the expected two-color result after the guest releases the source. Missing plane pointers and unsupported plane counts return explicit errors. |
 | F05 | The guest device creates a graphics pipeline from an empty description. | The call is implemented and rejects the description without creating an object. |
 
-F04 and F05 are the integration probes for presentation and drawing. Presenting needs a queue entry point connected to the presentation module, and drawing needs graphics pipelines, translated shaders and render target binding.
+F04 drives the queue entry point connected to the presentation module. F05 probes the separate requirement for graphics pipelines, translated shaders and render target binding.

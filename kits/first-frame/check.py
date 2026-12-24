@@ -5,6 +5,7 @@ import ctypes as c
 from pathlib import Path
 import struct
 import sys
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat-abi"))
@@ -12,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat-abi"))
 import check_views as views  # noqa: E402
 from check_abi import HR, PTR, U32, U64, bind  # noqa: E402
 from check_device import UNSUPPORTED_SLOT, method  # noqa: E402
+from desktop import capture_client, presentation_window  # noqa: E402
 
 WIDTH, HEIGHT = 64, 40
 R8G8B8A8_UNORM = 28
@@ -128,24 +130,53 @@ class FirstFrame(views.DescriptorCompute):
 
     def frame_f04_guest_queue_presents_the_frame(self):
         device = self.device
-        target = self.guest_frame_texture()
+        width, height = 320, 180
+        target = self.texture(width, height, 1, R8G8B8A8_UNORM, RENDER_TARGET, flags=COMPUTE_AND_TARGET)
         self.recorder()
-        self.transition(target, UNORDERED, COMMON)
-        self.submit(1)
-        self.finish(1)
+        heap = self.heap(1, False, 2)
+        start = method(heap, 9, views.ADDRESS)(heap)
+        method(device, 20, None, PTR, PTR, views.ADDRESS)(device, target, None, start)
+        clear = method(self.commands, 52, None, views.ADDRESS, PTR, U32, PTR)
+        clear(self.commands, start, (c.c_float * 4)(0, 0, 1, 1), 0, None)
+        clear(self.commands, start, (c.c_float * 4)(1, 1, 0, 1), 1,
+              c.byref(views.Rect(width // 2, 0, width, height)))
+        self.transition(target, RENDER_TARGET, COMMON)
         token = U64()
         self.assertEqual(method(device, 80, HR, U32, U32, PTR, U32, c.POINTER(U64))(
             device, 0, 100, None, 0, c.byref(token)), 0)
+        self.assertNotEqual(token.value, 0)
+        self.assertEqual(method(self.commands, 9, HR)(self.commands), 0)
+        method(self.queue, 35, None, U32, PTR, U64, U32)(
+            self.queue, 1, (PTR * 1)(self.commands), token.value, 0,
+        )
+        self.assertEqual(method(self.queue, 16, HR, PTR, U64)(self.queue, self.fence, 1), 0)
         resources = (PTR * 1)(target)
         plane = Plane(token.value, 1, c.addressof(resources))
         self.assertEqual(c.sizeof(Plane), 72)
         present = method(self.queue, QUEUE_PRESENT_SLOT, HR, U32, PTR, PTR)
         status = self.probe(f"queue slot {QUEUE_PRESENT_SLOT} PresentX", present, self.queue, 1, c.byref(plane), None)
         self.assertEqual(status, 0)
-        count = U32(1)
-        self.assertEqual(method(device, 81, HR, U64, U32, c.POINTER(U32), PTR)(
-            device, token.value, 1, c.byref(count), None), 0)
-        self.assertGreaterEqual(count.value, 1, "frame statistics after a guest present")
+        self.drop(target)
+        self.finish(1)
+        window = presentation_window()
+        self.assertTrue(window, "guest presentation window")
+        expected = b"\xFF\x00\x00" * (width // 2) + b"\x00\xFF\xFF" * (width // 2)
+        for _ in range(40):
+            captured = capture_client(window)
+            if captured is not None:
+                w, h, pixels = captured
+                if (w, h) == (width, height):
+                    colors = bytearray(width * height * 3)
+                    for channel in range(3):
+                        colors[channel::3] = pixels[channel::4]
+                    if colors == expected * height:
+                        break
+            time.sleep(0.05)
+        else:
+            self.fail("the present window never showed the expected client pixels")
+
+        self.assertEqual(present(self.queue, 1, None, None) & 0xFFFFFFFF, 0x80004003)
+        self.assertEqual(present(self.queue, 2, c.byref(plane), None) & 0xFFFFFFFF, 0x80004001)
 
     def frame_f05_guest_graphics_pipeline_is_created(self):
         desc = c.create_string_buffer(GRAPHICS_PIPELINE_DESC_BYTES)
