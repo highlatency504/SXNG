@@ -46,6 +46,17 @@ TEXTURE2D = 3
 TEXTURE2D_VIEW = 4
 R8G8B8A8_TYPELESS, R8G8B8A8_UNORM = 27, 28
 BC1_UNORM = 71
+R16_TYPELESS, D16_UNORM, D32_FLOAT = 53, 55, 40
+RENDER_TARGET, DEPTH_WRITE, COPY_SOURCE = 0x4, 0x10, 0x800
+TARGET_STRIDE = 128
+
+
+class ClearValue(c.Structure):
+    _fields_ = [("format", U32), ("values", c.c_float * 4)]
+
+
+class Rect(c.Structure):
+    _fields_ = [(name, c.c_int32) for name in ("left", "top", "right", "bottom")]
 GREEN_AS_RED = 0x1000 | 1 | 1 << 3 | 2 << 6 | 3 << 9
 SAMPLER_STRIDE = 16
 TEXTURE_SHADER = b"""
@@ -478,7 +489,7 @@ class DescriptorCompute(unittest.TestCase):
 
         create = method(self.device, 27, HR, PTR, U32, PTR, U32, PTR, PTR, OUT)
         for desc, heap, state, expected in (
-            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, 40, 1, 0, 0, 2), 1, 0, NOT_IMPLEMENTED),
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, 45, 1, 0, 0, 2), 1, 0x10, NOT_IMPLEMENTED),
             (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 2, 0xAC3, NOT_IMPLEMENTED),
             (BufferDesc(TEXTURE2D, 0, 0, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 1, 0, INVALID_ARGUMENT),
             (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 1, 8, INVALID_ARGUMENT),
@@ -637,6 +648,126 @@ class DescriptorCompute(unittest.TestCase):
                 start = level.offset - 2048 + row * 256
                 end = start + level.width * 2
                 self.assertEqual(actual[start + 2048:end + 2048], payload[start:end], f"mip {index}, row {row}")
+
+    def test_render_and_depth_views_clear_the_selected_texture_regions(self):
+        device = self.device
+        self.recorder()
+        readback = self.buffer(8192, 3, 0x400)
+        create = method(device, 27, HR, PTR, U32, PTR, U32, PTR, PTR, OUT)
+
+        def committed(desc, state, clear=None, expected=0):
+            texture = PTR(1)
+            status = create(device, c.byref(HeapProperties(1, 0, 0, 1, 1)), 0, c.byref(desc), state,
+                            None if clear is None else c.byref(clear), guid(RESOURCE), c.byref(texture))
+            self.assertEqual(status, expected)
+            if expected:
+                self.assertIsNone(texture.value)
+                return None
+            return self.own(texture)
+
+        color = committed(BufferDesc(TEXTURE2D, 0, 8, 4, 2, 2, R8G8B8A8_UNORM, 1, 0, 0, 1), RENDER_TARGET,
+                          ClearValue(R8G8B8A8_UNORM, (c.c_float * 4)(0, 0, 0, 1)))
+        depth = committed(BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, D32_FLOAT, 1, 0, 0, 2), DEPTH_WRITE,
+                          ClearValue(D32_FLOAT, (c.c_float * 4)(1)))
+        short = committed(BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R16_TYPELESS, 1, 0, 0, 10), DEPTH_WRITE)
+        stale = committed(BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 1), RENDER_TARGET)
+        plain = self.texture(8, 4, 1, R8G8B8A8_UNORM, 0x400)
+        for desc, state, clear, expected in (
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, D32_FLOAT, 1, 0, 0, 6), DEPTH_WRITE, None, NOT_IMPLEMENTED),
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 1), DEPTH_WRITE, None, INVALID_ARGUMENT),
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 1), RENDER_TARGET,
+             ClearValue(R32_UINT), INVALID_ARGUMENT),
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, D32_FLOAT, 1, 0, 0, 2), DEPTH_WRITE,
+             ClearValue(D32_FLOAT, (c.c_float * 4)(2)), INVALID_ARGUMENT),
+            (BufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0), 0,
+             ClearValue(R8G8B8A8_UNORM), INVALID_ARGUMENT),
+        ):
+            with self.subTest(flags=desc.flags, state=state):
+                committed(desc, state, clear, expected)
+
+        targets, depths = self.heap(4, False, 2), self.heap(4, False, 3)
+        target_start = method(targets, 9, ADDRESS)(targets)
+        depth_start = method(depths, 9, ADDRESS)(depths)
+        create_rtv = method(device, 20, None, PTR, PTR, ADDRESS)
+        create_dsv = method(device, 21, None, PTR, PTR, ADDRESS)
+        create_rtv(device, color, None, target_start)
+        create_rtv(device, color, c.byref((U32 * 6)(R8G8B8A8_UNORM, 5, 1, 1, 1, 0)), target_start + TARGET_STRIDE)
+        create_rtv(device, stale, None, target_start + 2 * TARGET_STRIDE)
+        create_dsv(device, depth, c.byref((U32 * 6)(0, 3, 0, 0)), depth_start)
+        create_dsv(device, depth, c.byref((U32 * 6)(D32_FLOAT, 3, 1, 0)), depth_start + TARGET_STRIDE)
+        create_dsv(device, short, c.byref((U32 * 6)(D16_UNORM, 3, 0, 0)), depth_start + 2 * TARGET_STRIDE)
+        for call, args in (
+            (create_rtv, (device, plain, None, target_start + 3 * TARGET_STRIDE)),
+            (create_rtv, (device, color, c.byref((U32 * 6)(R8G8B8A8_UNORM, 4, 2, 0)), target_start)),
+            (create_rtv, (device, color, c.byref((U32 * 6)(R8G8B8A8_UNORM, 5, 0, 1, 2, 0)), target_start)),
+            (create_rtv, (device, color, c.byref((U32 * 6)(R32_UINT, 4, 0, 0)), target_start)),
+            (create_rtv, (device, color, None, depth_start + 3 * TARGET_STRIDE)),
+            (create_rtv, (device, color, None, target_start + 1)),
+            (create_dsv, (device, color, None, depth_start + 3 * TARGET_STRIDE)),
+            (create_dsv, (device, short, None, depth_start + 3 * TARGET_STRIDE)),
+            (create_dsv, (device, depth, None, target_start + 3 * TARGET_STRIDE)),
+        ):
+            with self.subTest(slot=call is create_dsv, handle=args[-1]):
+                self.assert_diagnostic(call, *args)
+
+        clear_rtv = method(self.commands, 52, None, ADDRESS, PTR, U32, PTR)
+        clear_dsv = method(self.commands, 51, None, ADDRESS, U32, c.c_float, c.c_uint8, U32, PTR)
+        red, green, blue = ((c.c_float * 4)(*rgba) for rgba in ((1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1)))
+        clear_rtv(self.commands, target_start, red, 0, None)
+        clear_rtv(self.commands, target_start + TARGET_STRIDE, green, 0, None)
+        clear_rtv(self.commands, target_start + TARGET_STRIDE, blue, 1, c.byref(Rect(1, 0, 3, 1)))
+        clear_dsv(self.commands, depth_start, 1, 0.25, 0, 0, None)
+        clear_dsv(self.commands, depth_start, 1, 0.75, 0, 1, c.byref(Rect(2, 1, 5, 3)))
+        clear_dsv(self.commands, depth_start + 2 * TARGET_STRIDE, 1, 1.0, 0, 0, None)
+        clear_dsv(self.commands, depth_start + 2 * TARGET_STRIDE, 1, 0.0, 0, 1, c.byref(Rect(0, 0, 8, 1)))
+        self.drop(stale)
+        for call, args in (
+            (clear_rtv, (self.commands, target_start + 2 * TARGET_STRIDE, red, 0, None)),
+            (clear_rtv, (self.commands, target_start + TARGET_STRIDE, red, 1, c.byref(Rect(0, 0, 5, 1)))),
+            (clear_rtv, (self.commands, target_start + TARGET_STRIDE, red, 1, c.byref(Rect(2, 0, 2, 1)))),
+            (clear_rtv, (self.commands, target_start, red, 1, None)),
+            (clear_rtv, (self.commands, depth_start, red, 0, None)),
+            (clear_dsv, (self.commands, depth_start + TARGET_STRIDE, 1, 0.5, 0, 0, None)),
+            (clear_dsv, (self.commands, depth_start, 2, 0.5, 0, 0, None)),
+            (clear_dsv, (self.commands, depth_start, 1, 1.5, 0, 0, None)),
+            (clear_dsv, (self.commands, target_start, 1, 0.5, 0, 0, None)),
+        ):
+            with self.subTest(slot=call is clear_dsv, handle=args[1]):
+                self.assert_diagnostic(call, *args)
+
+        self.transition(color, RENDER_TARGET, COPY_SOURCE)
+        self.transition(depth, DEPTH_WRITE, COPY_SOURCE)
+        self.transition(short, DEPTH_WRITE, COPY_SOURCE)
+        self.assert_diagnostic(self.copy_texture, placed(readback, 0, 8, 4, D32_FLOAT), subresource(depth, 0),
+                               Box(0, 0, 0, 4, 4, 1))
+        layouts = (
+            (placed(readback, 0, 8, 4), subresource(color, 0)),
+            (placed(readback, 1024, 8, 4), subresource(color, 2)),
+            (placed(readback, 2048, 4, 2), subresource(color, 3)),
+            (placed(readback, 3072, 8, 4, D32_FLOAT), subresource(depth, 0)),
+            (CopyLocation(readback, 1, 0, 4096, R16_TYPELESS, 8, 4, 1, 256), subresource(short, 0)),
+        )
+        for target, source in layouts:
+            self.copy_texture(target, source)
+        self.submit(1)
+        self.drop(color)
+        self.drop(depth)
+        self.finish(1)
+        actual = self.read(readback, 8192)
+
+        def rows(offset, width, height, pixel):
+            return [actual[offset + row * 256:offset + row * 256 + width * len(pixel)] for row in range(height)]
+
+        self.assertEqual(rows(0, 8, 4, b"\xff\0\0\xff"), [b"\xff\0\0\xff" * 8] * 4)
+        self.assertEqual(rows(1024, 8, 4, b"\xff\0\0\xff"), [b"\xff\0\0\xff" * 8] * 4)
+        green_pixel, blue_pixel = b"\0\xff\0\xff", b"\0\0\xff\xff"
+        self.assertEqual(rows(2048, 4, 2, green_pixel),
+                         [green_pixel + blue_pixel * 2 + green_pixel, green_pixel * 4])
+        depths = [struct.unpack("<8f", row) for row in rows(3072, 8, 4, b"\0" * 4)]
+        expected = [[0.75 if 2 <= x < 5 and 1 <= y < 3 else 0.25 for x in range(8)] for y in range(4)]
+        self.assertEqual([list(row) for row in depths], expected)
+        shorts = [struct.unpack("<8H", row) for row in rows(4096, 8, 4, b"\0" * 2)]
+        self.assertEqual(shorts, [(0,) * 8] + [(65535,) * 8] * 3)
 
 
 if __name__ == "__main__":
