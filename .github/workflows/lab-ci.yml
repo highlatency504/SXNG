@@ -65,3 +65,6 @@ jobs:
       - name: Verify ray tracing structures on WARP
         if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
         run: ./sxng-lab/kits/raytracing/check.ps1 -SxngRoot ./sxng -Warp
+      - name: Verify shader compilation on WARP
+        if: ${{ hashFiles('sxng/Engine/compat/shader-translator/Cargo.toml') != '' }}
+        run: ./sxng-lab/kits/shader-compiler/check.ps1 -SxngRoot ./sxng -Warp
