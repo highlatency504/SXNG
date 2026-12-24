@@ -29,7 +29,7 @@ use windows_sys::{
 use super::{
     allocator, command_list, compute, descriptor, fence, frame,
     object::{DEVICE, Header, IUNKNOWN, Vtable, same_interface, unsupported_slots},
-    queue, resource, samplers, submission, views,
+    page_pool, queue, resource, samplers, submission, views,
 };
 
 const XBOX_DEVICE11: GUID = GUID::from_u128(0x5405c344_d457_444e_b4dd_2366e45aee39);
@@ -60,6 +60,7 @@ pub(super) struct Device {
     pub(super) pipeline_factory: OnceLock<Result<sxng_pipeline::Factory, i32>>,
     pub(super) frame_clock: frame::FrameClock,
     pub(super) display_budget: super::display_budget::Pool,
+    pub(super) page_pools: page_pool::Pools,
     pub(super) presentation: super::presentation::Presentation,
     pub(super) descriptors: descriptor::DescriptorHeaps,
     pub(super) views: views::ViewBook,
@@ -174,6 +175,8 @@ static VTABLE: Vtable<160> = {
     slots[48] = queue::create_x as *const ();
     slots[61] = samplers::create_x as *const ();
     slots[73] = command_list::create_x as *const ();
+    slots[74] = page_pool::register as *const ();
+    slots[75] = page_pool::unregister as *const ();
     slots[78] = frame::set_interval as *const ();
     slots[79] = frame::schedule as *const ();
     slots[80] = frame::wait as *const ();
@@ -271,6 +274,7 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
         pipeline_factory: OnceLock::new(),
         frame_clock: frame::FrameClock::default(),
         display_budget: super::display_budget::Pool::default(),
+        page_pools: page_pool::Pools::default(),
         presentation: super::presentation::Presentation::default(),
         descriptors: descriptor::DescriptorHeaps::default(),
         views: views::ViewBook::default(),
