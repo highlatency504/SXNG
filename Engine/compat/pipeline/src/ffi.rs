@@ -19,6 +19,7 @@ use super::{
 const FACTORY_TAG: u64 = u64::from_le_bytes(*b"SXNGPLF1");
 const PIPELINE_TAG: u64 = u64::from_le_bytes(*b"SXNGPLO1");
 const VERSION: u32 = 1;
+const CONSOLE_NUMBERING: u32 = 1;
 const MAX_PATH_UNITS: usize = 1024;
 const MAX_CODE: usize = 64 << 20;
 const MAX_BINDINGS: u32 = 64;
@@ -228,7 +229,7 @@ unsafe fn graphics<'a>(request: *const GraphicsRequest) -> Result<Graphics<'a>, 
     let request = unsafe { request.as_ref() }
         .filter(|_| request.is_aligned())
         .ok_or(invalid)?;
-    if request.version != VERSION || request.flags != 0 {
+    if request.version != VERSION || request.flags & !CONSOLE_NUMBERING != 0 {
         return Err(invalid);
     }
     let root = unsafe { bytes(request.root_signature, MAX_CODE) }?;
@@ -254,7 +255,7 @@ unsafe fn graphics<'a>(request: *const GraphicsRequest) -> Result<Graphics<'a>, 
     if !stream.as_ptr().cast::<u64>().is_aligned() {
         return Err(Failure::invalid(Phase::Stream));
     }
-    let state = unsafe { GraphicsState::parse(stream) }?;
+    let state = unsafe { GraphicsState::parse(stream, request.flags & CONSOLE_NUMBERING != 0) }?;
     Factory::graphics_stages(&stages)?;
     Ok(Graphics {
         root,

@@ -34,7 +34,7 @@ All functions use the `system` calling convention, return an HRESULT and never u
 
 ## Structures
 
-All structures use C layout, natural alignment and little-endian fields. Versions are 1 and flags are 0; other values return `E_INVALIDARG` with phase `Config`.
+All structures use C layout, natural alignment and little-endian fields. Versions are 1 and flags are 0, except `GraphicsRequest.flags`, where bit 1 selects console subobject numbering; other values return `E_INVALIDARG` with phase `Config`.
 
 | Structure | Size | Fields |
 | --- | ---: | --- |
@@ -63,6 +63,8 @@ The stream uses the D3D12 pipeline state stream layout: an 8-byte aligned buffer
 | 18 node mask 0 or 1, 20 flags 0, 7 stream output without entries, 22 view instancing without views | Accepted. Other values return `E_NOTIMPL`. |
 | 26–28 | `E_NOTIMPL`. |
 | 23 and other values | `E_INVALIDARG`. |
+
+With console numbering, types 23 and 24 are amplification and mesh shaders and are skipped like their desktop counterparts 24 and 25, types from 25 return `E_NOTIMPL` with the type as given, and type numbers below 23 keep their desktop meaning. Equivalent streams in either numbering share an identity.
 
 A repeated type returns `E_INVALIDARG`; depth-stencil and depth-stencil 1 count as the same subobject. A truncated subobject returns `E_INVALIDARG` with its type and offset. Input layouts are copied during the call: at most 32 elements, input slots below 32 and semantic names of 1 to 255 bytes.
 

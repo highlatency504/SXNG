@@ -37,6 +37,9 @@ const DEPTH_STENCIL1: u32 = 21;
 const VIEW_INSTANCING: u32 = 22;
 const AMPLIFICATION: u32 = 24;
 const MESH: u32 = 25;
+const CONSOLE_AMPLIFICATION: u32 = 23;
+const CONSOLE_MESH: u32 = 24;
+const CONSOLE_FIRST_EXTENSION: u32 = 25;
 
 pub struct Element {
     name: CString,
@@ -190,7 +193,7 @@ unsafe fn elements(layout: D3D12_INPUT_LAYOUT_DESC) -> Result<Vec<Element>, Fail
 }
 
 impl GraphicsState {
-    pub unsafe fn parse(stream: &[u8]) -> Result<Self, Failure> {
+    pub unsafe fn parse(stream: &[u8], console: bool) -> Result<Self, Failure> {
         let mut state = Self::default();
         let mut seen = 0u64;
         let mut at = 0;
@@ -199,18 +202,26 @@ impl GraphicsState {
             if stream.len() - at < 4 {
                 return Err(fail(Failure::invalid(Phase::Stream), u32::MAX));
             }
-            let kind = unsafe { read::<u32>(stream, at) };
+            let raw = unsafe { read::<u32>(stream, at) };
+            let kind = match (console, raw) {
+                (true, CONSOLE_AMPLIFICATION) => AMPLIFICATION,
+                (true, CONSOLE_MESH) => MESH,
+                (true, CONSOLE_FIRST_EXTENSION..) => {
+                    return Err(fail(Failure::new(Phase::Stream, E_NOTIMPL), raw));
+                }
+                _ => raw,
+            };
             let Some((data, size)) = layout(kind) else {
                 let code = if (26..=28).contains(&kind) {
                     E_NOTIMPL
                 } else {
                     E_INVALIDARG
                 };
-                return Err(fail(Failure::new(Phase::Stream, code), kind));
+                return Err(fail(Failure::new(Phase::Stream, code), raw));
             };
             let end = at + data + size;
             if end > stream.len() {
-                return Err(fail(Failure::invalid(Phase::Stream), kind));
+                return Err(fail(Failure::invalid(Phase::Stream), raw));
             }
             let group = if kind == DEPTH_STENCIL1 {
                 DEPTH_STENCIL
@@ -218,7 +229,7 @@ impl GraphicsState {
                 kind
             };
             if seen & (1 << group) != 0 {
-                return Err(fail(Failure::invalid(Phase::Stream), kind));
+                return Err(fail(Failure::invalid(Phase::Stream), raw));
             }
             seen |= 1 << group;
             let data = at + data;
