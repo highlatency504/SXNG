@@ -1,0 +1,22 @@
+# Shader compiler laboratory
+
+Run from the lab checkout with the corresponding product checkout, the pinned Rust toolchain and the Windows SDK installed.
+
+```powershell
+./kits/shader-compiler/check.ps1 -SxngRoot <path-to-product-checkout>
+```
+
+The kit checks formatting, treats Clippy warnings as errors, builds the product compiler with synthetic shaders and runs every case on the hardware adapter. Pass `-Warp` for the software adapter, `-ValidateOnly` to skip execution, `-Case <name>` for one group and `-ToolsPath` to select another directory with `dxcompiler.dll` and `dxil.dll`. All shaders pass the SDK validator before they execute.
+
+| Case | Evidence |
+| --- | --- |
+| `integer`, `float` | One readback column per operation, compared with a CPU result over edge-value combinations. 16-bit, 64-bit and denormal modes run when the adapter supports them. |
+| `memory` | Raw, structured, typed and constant buffers, thread identifiers, shared memory, atomics and compare-exchange loops. |
+| `control` | Loops, nested exits, simultaneous phi assignment and unreachable blocks. |
+| `texture` | Loads, sampling modes, gathers, comparisons, descriptor indexing, storage textures and size queries. |
+| `wave` | Reductions, scans, ballots, lane and quad exchange, compared per observed wave, and required wave sizes. |
+| `graphics` | Vertex and pixel pairs with interpolation, derivatives, discard, depth output, two targets, sampling and pixel-shader buffer writes. |
+| `coverage` | Validator-only signatures and resource shapes for each supported stage. |
+| `contract` | Typed errors with locations, structural mutations, validator rejection of altered containers, determinism and cache fields. |
+
+The integer-to-double conversion case executes only on hardware because the software adapter returns a wrong sign for the equivalent reference compiler output. The validator still checks that shader on every adapter.
