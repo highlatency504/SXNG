@@ -5,6 +5,7 @@ mod event;
 mod factory;
 mod failure;
 mod fence;
+mod memory;
 mod metrics;
 mod object;
 mod queue;

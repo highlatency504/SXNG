@@ -1,13 +1,10 @@
-use std::{fs::File, io, os::windows::io::AsRawHandle, ptr, slice, thread, time::Duration};
+use std::{fs::File, io, mem, os::windows::io::AsRawHandle, ptr, thread, time::Duration};
 
 use miniz_oxide::inflate::{
     TINFLStatus,
     core::{
         DecompressorOxide, decompress,
-        inflate_flags::{
-            TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_PARSE_ZLIB_HEADER,
-            TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
-        },
+        inflate_flags::{TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_PARSE_ZLIB_HEADER},
     },
 };
 use windows_sys::Win32::{
@@ -22,7 +19,8 @@ use windows_sys::Win32::{
 
 use super::{
     event::Event,
-    metrics::{METRICS, count},
+    memory,
+    metrics::{Held, METRICS, count},
     object::from_win32,
     request::{ReadRequest, Source},
     staging::{LeaseError, MAX_BLOCK_BYTES, STAGING},
@@ -30,11 +28,16 @@ use super::{
 };
 
 const MEMORY_BLOCK_BYTES: usize = 1 << 20;
+const WINDOW_BYTES: usize = 256 << 10;
+const INPUT_BYTES: usize = 64 << 10;
 const RETRY_LIMIT: u32 = 8;
 
 pub(super) struct Worker {
     completed: Event,
     inflater: Box<DecompressorOxide>,
+    window: Box<[u8]>,
+    input: Box<[u8]>,
+    _accounted: Held,
 }
 
 enum Stop {
@@ -43,7 +46,7 @@ enum Stop {
 }
 
 enum Inflate {
-    Pending(usize),
+    Pending { published: usize, buffered: usize },
     Done,
 }
 
@@ -52,6 +55,9 @@ impl Worker {
         Ok(Self {
             completed: Event::manual_reset()?,
             inflater: Box::default(),
+            window: vec![0; WINDOW_BYTES].into_boxed_slice(),
+            input: vec![0; INPUT_BYTES].into_boxed_slice(),
+            _accounted: METRICS.memory.hold((WINDOW_BYTES + INPUT_BYTES) as u32),
         })
     }
 
@@ -104,30 +110,54 @@ impl Worker {
     fn read_memory(&mut self, request: &ReadRequest, source: usize) -> Result<(), Stop> {
         let source = source as *const u8;
         let total = request.source_size as usize;
+        if !request.options.zlib() {
+            for start in (0..total).step_by(MEMORY_BLOCK_BYTES) {
+                if request.is_canceled() {
+                    return Err(Stop::Canceled);
+                }
+                let length = MEMORY_BLOCK_BYTES.min(total - start);
+                let target = request.destination as *mut u8;
+                unsafe { memory::copy(source.add(start), target.add(start), length) }
+                    .map_err(inaccessible)?;
+            }
+            return Ok(());
+        }
+        let mut input = mem::take(&mut self.input);
+        let result = self.inflate_memory(request, source, &mut input);
+        self.input = input;
+        result
+    }
+
+    fn inflate_memory(
+        &mut self,
+        request: &ReadRequest,
+        source: *const u8,
+        input: &mut [u8],
+    ) -> Result<(), Stop> {
+        let total = request.source_size as usize;
         let mut progress = self.begin_inflate();
-        for start in (0..total).step_by(MEMORY_BLOCK_BYTES) {
+        for start in (0..total).step_by(INPUT_BYTES) {
             if request.is_canceled() {
                 return Err(Stop::Canceled);
             }
-            let length = MEMORY_BLOCK_BYTES.min(total - start);
-            let block = unsafe { slice::from_raw_parts(source.add(start), length) };
-            if request.options.zlib() {
-                progress = self.inflate(request, progress, block, start + length == total)?;
-            } else {
-                let target = unsafe { (request.destination as *mut u8).add(start) };
-                unsafe { ptr::copy_nonoverlapping(block.as_ptr(), target, length) };
+            let block = &mut input[..INPUT_BYTES.min(total - start)];
+            unsafe { memory::copy(source.add(start), block.as_mut_ptr(), block.len()) }
+                .map_err(inaccessible)?;
+            let last = start + block.len() == total;
+            progress = self.inflate(request, progress, block, last)?;
+            if matches!(progress, Inflate::Done) {
+                break;
             }
         }
-        if request.options.zlib() {
-            finish_inflate(progress)
-        } else {
-            Ok(())
-        }
+        finish_inflate(progress)
     }
 
     fn begin_inflate(&mut self) -> Inflate {
         self.inflater.init();
-        Inflate::Pending(0)
+        Inflate::Pending {
+            published: 0,
+            buffered: 0,
+        }
     }
 
     fn inflate(
@@ -137,28 +167,39 @@ impl Worker {
         mut input: &[u8],
         last: bool,
     ) -> Result<Inflate, Stop> {
-        let Inflate::Pending(mut written) = progress else {
+        let Inflate::Pending {
+            mut published,
+            mut buffered,
+        } = progress
+        else {
             return Ok(progress);
         };
-        let output = unsafe {
-            slice::from_raw_parts_mut(
-                request.destination as *mut u8,
-                request.destination_size as usize,
-            )
-        };
         let more = if last { 0 } else { TINFL_FLAG_HAS_MORE_INPUT };
-        let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | more;
+        let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | more;
         loop {
             let (status, consumed, produced) =
-                decompress(&mut self.inflater, input, output, written, flags);
-            written += produced;
+                decompress(&mut self.inflater, input, &mut self.window, buffered, flags);
+            buffered += produced;
             input = &input[consumed..];
             match status {
-                TINFLStatus::Done if written == output.len() => return Ok(Inflate::Done),
-                TINFLStatus::NeedsMoreInput if !last && input.is_empty() => {
-                    return Ok(Inflate::Pending(written));
+                TINFLStatus::HasMoreOutput => {
+                    published = publish(request, published, &self.window[..buffered])?;
+                    buffered = 0;
                 }
-                TINFLStatus::NeedsMoreInput if !last && consumed != 0 => {}
+                TINFLStatus::Done => {
+                    published = publish(request, published, &self.window[..buffered])?;
+                    return if published == request.destination_size as usize {
+                        Ok(Inflate::Done)
+                    } else {
+                        Err(corrupt_stream())
+                    };
+                }
+                TINFLStatus::NeedsMoreInput if !last => {
+                    return Ok(Inflate::Pending {
+                        published,
+                        buffered,
+                    });
+                }
                 _ => return Err(corrupt_stream()),
             }
         }
@@ -231,8 +272,24 @@ impl Worker {
 fn finish_inflate(progress: Inflate) -> Result<(), Stop> {
     match progress {
         Inflate::Done => Ok(()),
-        Inflate::Pending(_) => Err(corrupt_stream()),
+        Inflate::Pending { .. } => Err(corrupt_stream()),
     }
+}
+
+fn publish(request: &ReadRequest, published: usize, block: &[u8]) -> Result<usize, Stop> {
+    let end = published + block.len();
+    if end > request.destination_size as usize {
+        return Err(corrupt_stream());
+    }
+    if !block.is_empty() {
+        let target = unsafe { (request.destination as *mut u8).add(published) };
+        unsafe { memory::copy(block.as_ptr(), target, block.len()) }.map_err(inaccessible)?;
+    }
+    Ok(end)
+}
+
+fn inaccessible(error: u32) -> Stop {
+    Stop::Failed(from_win32(error))
 }
 
 fn corrupt_stream() -> Stop {

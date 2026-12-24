@@ -7,7 +7,7 @@
 | Source | Transformation | Result |
 | --- | --- | --- |
 | File | None | Overlapped reads directly into the destination in blocks of up to 4 MiB. |
-| File | Zlib | Reads through the staging budget and inflates into the destination. |
+| File | Zlib | Reads through the staging budget, inflates in a private window and copies to the destination. |
 | Memory | None or zlib | Copied or inflated on the CPU. Requires a realtime memory queue. |
 | Any | BCPack, swizzle or physical pages | Fails with `E_NOTIMPL`. |
 
@@ -25,7 +25,7 @@ Enqueue methods return no result, so an invalid request occupies its queue posit
 - Every failure increments the error record, stores the first failure in full and sets the manual-reset error event. `RetrieveErrorRecord` clears both. A failed `EnqueueSetEvent` is reported as a signal command with a null fence.
 - `Close` submits remaining entries and blocks until they retire; later enqueues are discarded. The final `Release` closes the queue. File `Close` blocks until submitted reads finish, and requests submitted afterwards fail with `ERROR_INVALID_HANDLE`.
 
-The guest keeps source and destination ranges, and any request name, valid until the request completes. Fences are retained and event handles are duplicated while they are queued.
+The guest keeps source and destination ranges, and any request name, valid until the request completes. The kernel checks every access to these ranges, so an inaccessible page fails the request with `ERROR_NOACCESS`. Part of the destination may already be written. Fences are retained and event handles are duplicated while they are queued.
 
 ## Scheduling
 
@@ -35,9 +35,9 @@ Transient read errors, such as a lock conflict or resource exhaustion, are retri
 
 ## Budgets and observation
 
-`SetStagingBufferSize` accepts 0, 16, 20, 24, 28 or 32 MiB while no queue or file exists. The budget covers leased and retained blocks. A worker leases at most one block of up to 4 MiB and waits when the budget is exhausted. Idle blocks are released with the last queue or file. A zero budget rejects compressed file reads with `E_UNEXPECTED`; other requests do not use staging.
+`SetStagingBufferSize` accepts 0, 16, 20, 24, 28 or 32 MiB while no queue or file exists. The budget covers leased and retained blocks. A worker leases at most one block of up to 4 MiB and waits when the budget is exhausted. Idle blocks are released with the last queue or file. Each worker also keeps 320 KiB for its inflation window and memory input, outside the staging budget. A zero budget rejects compressed file reads with `E_UNEXPECTED`; other requests do not use staging.
 
-`GetStats` reports queues, submitted and running requests, bytes, storage requests, retries, decompression, staging stalls, open files, current and peak staging memory, and errors. Counters cover the process lifetime. Virtual disks are reported as zero.
+`GetStats` reports queues, submitted and running requests, bytes, storage requests, retries, decompression, staging stalls, open files, current and peak memory for staging and workers, and errors. Counters cover the process lifetime. Virtual disks are reported as zero.
 
 ## Interface identity
 
@@ -49,7 +49,7 @@ Method order for queues and status arrays, the 128 and 8192 capacity limits and 
 
 This contract is the input for GPU and physical-page destinations.
 
-1. A destination is currently a CPU-writable range. Inflation reads earlier output as history, so a write-combined or read-protected mapping needs an intermediate block charged to the staging budget.
+1. A destination is a CPU-writable virtual range. The adapter only writes to it: inflation keeps its history in the worker window, so write-combined mappings need no extra staging.
 2. Physical pages arrive as 64 KiB page numbers with an offset into the first page. The memory module resolves them and keeps their backing alive from submission to retirement.
 3. Transformations apply in the order inflate, BCPack, swizzle. `IntermediateSize` is the BCPack stream size when both decompressors are used.
 4. The owner of GPU residency must receive the written address range after the last byte is stored and before the queue retires the request. A later fence signal then makes the range usable by GPU work that waits on it.
