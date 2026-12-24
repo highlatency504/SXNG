@@ -988,6 +988,10 @@ fn native_completion_does_not_publish_guest_memory() {
         Ok(SignalVisibility::Pending)
     );
     assert_eq!(
+        device.signal_requires_publication(&producer_signal),
+        Ok(true)
+    );
+    assert_eq!(
         device.finish_publication(receipt.point, PublicationOutcome::Published),
         Err(Error::InvalidCompletion)
     );
@@ -997,6 +1001,10 @@ fn native_completion_does_not_publish_guest_memory() {
     let consumer_point = submit(&mut device, consumer, list, "consumer");
     let consumer_signal = device.signal_point(consumer).unwrap();
     assert_eq!(consumer_signal.points().count(), 2);
+    assert_eq!(
+        device.signal_requires_publication(&consumer_signal),
+        Ok(true)
+    );
     assert_eq!(
         device
             .observe_completion(consumer, consumer_point.serial())
@@ -1051,6 +1059,14 @@ fn native_completion_does_not_publish_guest_memory() {
     assert_eq!(
         device.signal_visibility(&consumer_signal),
         Ok(SignalVisibility::Ready)
+    );
+    assert_eq!(
+        device.signal_requires_publication(&producer_signal),
+        Ok(false)
+    );
+    assert_eq!(
+        device.signal_requires_publication(&consumer_signal),
+        Ok(false)
     );
     assert_eq!(
         device.finish_publication(receipt.point, PublicationOutcome::Published),
@@ -1139,6 +1155,12 @@ fn publication_failures_are_ordered_and_scoped_to_the_signal_frontier() {
         device.signal_visibility(&second_signal),
         Ok(SignalVisibility::PublicationFailed(second))
     );
+    assert_eq!(
+        device.signal_requires_publication(&ordinary_signal),
+        Ok(false)
+    );
+    assert_eq!(device.signal_requires_publication(&first_signal), Ok(false));
+    assert_eq!(device.signal_requires_publication(&second_signal), Ok(true));
 
     let own_signal = device.signal_point(independent).unwrap();
     assert_eq!(
