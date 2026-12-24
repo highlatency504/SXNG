@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 use super::{
     XBOX_PHYSICAL_PAGE_BYTES,
     mapping::{CapturedRange, Mappings, Section, SectionPage, SectionUsage, Usage as MappingUsage},
+    virtual_allocations,
 };
 
 const FRAMES_PER_PAGE: usize = XBOX_PHYSICAL_PAGE_BYTES >> 12;
@@ -192,16 +193,38 @@ extern "system" fn validate_graphics_range(address: usize, bytes: usize, mapped_
     S_OK
 }
 
+#[unsafe(export_name = "SxngValidateGraphicsReadRange")]
+extern "system" fn validate_graphics_read_range(address: usize, bytes: usize) -> i32 {
+    if validate_graphics_range(address, bytes, 0) == S_OK
+        || virtual_allocations::contains_graphics(address, bytes)
+    {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
+}
+
 #[unsafe(export_name = "SxngReadGraphicsRange")]
 unsafe extern "system" fn read_graphics_range(
     address: usize,
     bytes: usize,
     out: *mut c_void,
 ) -> i32 {
-    let mut registry = registry();
-    if out.is_null() || !registry.mappings.validate(address, bytes, true) {
+    if out.is_null() {
         return E_INVALIDARG;
     }
+    let mut registry = registry();
+    if registry.mappings.validate(address, bytes, true) {
+        return unsafe { read_process_range(address, bytes, out) };
+    }
+    drop(registry);
+    if !virtual_allocations::contains_graphics(address, bytes) {
+        return E_INVALIDARG;
+    }
+    unsafe { read_process_range(address, bytes, out) }
+}
+
+unsafe fn read_process_range(address: usize, bytes: usize, out: *mut c_void) -> i32 {
     let mut read = 0;
     let status = unsafe {
         ReadProcessMemory(

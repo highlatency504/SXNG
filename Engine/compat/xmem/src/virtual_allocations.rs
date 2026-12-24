@@ -10,6 +10,7 @@ use super::host::{self, Region, RegionSignature};
 struct Allocation {
     end: usize,
     signature: RegionSignature,
+    graphics_end: Option<usize>,
 }
 
 static ALLOCATIONS: LazyLock<Mutex<HashMap<usize, Allocation>>> =
@@ -21,13 +22,10 @@ pub(super) struct Usage {
     pub committed_bytes: usize,
 }
 
-pub(super) fn register(address: usize, bytes: usize) -> Result<(), u32> {
+pub(super) fn register(address: usize, bytes: usize, graphics: bool) -> Result<(), u32> {
+    let end = address.checked_add(bytes).ok_or(ERROR_INVALID_ADDRESS)?;
     let region = Region::query(address)?;
-    if region.base != address
-        || address
-            .checked_add(bytes)
-            .is_none_or(|end| end > region.end)
-    {
+    if region.base != address || end > region.end {
         return Err(ERROR_INVALID_ADDRESS);
     }
     let signature = region.private_signature().ok_or(ERROR_INVALID_ADDRESS)?;
@@ -43,9 +41,27 @@ pub(super) fn register(address: usize, bytes: usize) -> Result<(), u32> {
         Allocation {
             end: region.end,
             signature,
+            graphics_end: graphics.then_some(end),
         },
     );
     Ok(())
+}
+
+pub(super) fn contains_graphics(address: usize, bytes: usize) -> bool {
+    let Some(end) = address.checked_add(bytes).filter(|&end| end > address) else {
+        return false;
+    };
+    let Ok(region) = Region::query(address) else {
+        return false;
+    };
+    let allocations = ALLOCATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    allocations.get(&region.base).is_some_and(|allocation| {
+        region.end == allocation.end
+            && region.private_signature() == Some(allocation.signature)
+            && allocation.graphics_end.is_some_and(|limit| end <= limit)
+    })
 }
 
 pub(super) fn usage() -> Result<Usage, u32> {
