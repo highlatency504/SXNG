@@ -10,6 +10,7 @@ import unittest
 import uuid
 
 from check_abi import HR, INVALID_ARGUMENT, NO_INTERFACE, NOT_IMPLEMENTED, OK, OUT, PTR, TextureDesc, U32, U64, bind
+from check_xmem import MEM_PLACEHOLDER, PAGE_BYTES, PAGE_NOACCESS, release_placeholder
 from check_xg import LayoutOut
 
 
@@ -87,6 +88,56 @@ class XboxDeviceCheck(unittest.TestCase):
     def own(self, obj):
         self.addCleanup(method(obj, 2, U32), obj)
         return obj
+
+    def test_graphics_page_pool_requires_contiguous_mapped_backing(self):
+        xmem = self.modules[0]
+        count_ptr = c.POINTER(c.c_size_t)
+        configure = bind(xmem, "SxngConfigureGraphicsAddressSpace", HR, c.POINTER(U64), c.POINTER(U64))
+        reserve = bind(xmem, "XMemVirtualAlloc", PTR, PTR, c.c_size_t, U32, U64, U32)
+        allocate = bind(xmem, "XMemAllocatePhysicalPages", c.c_int32, U64, count_ptr, count_ptr)
+        free = bind(xmem, "XMemFreePhysicalPages", c.c_int32, c.c_size_t, count_ptr)
+        map_pages = bind(xmem, "XMemMapPhysicalPages", PTR, PTR, c.c_size_t, count_ptr)
+        self.assertEqual(configure(c.byref(U64()), c.byref(U64())), OK)
+        address = reserve(None, 3 * PAGE_BYTES, MEM_PLACEHOLDER, 7, PAGE_NOACCESS)
+        self.assertTrue(address)
+        self.addCleanup(release_placeholder, address, 3)
+        frames = (c.c_size_t * 3)()
+        self.assertTrue(allocate(0, c.byref(c.c_size_t(3)), frames))
+        self.addCleanup(free, 3, frames)
+        self.addCleanup(map_pages, address, 3, None)
+
+        device = self.own(make_device(self.create))
+        other = self.own(make_device(self.create))
+        register = method(device, 74, HR, U64, U32, c.POINTER(U64))
+        unregister = method(device, 75, None, U64)
+        untouched = 0xA7A7A7A7A7A7A7A7
+        token = U64(untouched)
+        self.assertEqual(register(device, address, 1, None), E_POINTER)
+        self.assertEqual(register(device, address, 3, c.byref(token)), INVALID_ARGUMENT)
+        self.assertEqual(token.value, untouched)
+        self.assertEqual(map_pages(address, 3, frames), address)
+
+        for invalid_address, invalid_count in (
+                (address + 1, 1), (address, 0), (address, 4), (0xFFFFFFFFFFFF0000, 1)):
+            self.assertEqual(register(device, invalid_address, invalid_count, c.byref(token)), INVALID_ARGUMENT)
+            self.assertEqual(token.value, untouched)
+        self.assertEqual(register(device, address, 3, c.byref(token)), OK)
+        self.assertGreater(token.value, 0)
+        self.assertLess(token.value, 1 << 32)
+        self.addCleanup(unregister, device, token.value)
+        other_token = U64()
+        self.assertEqual(register(other, address, 3, c.byref(other_token)), OK)
+        self.assertNotEqual(other_token.value, token.value)
+        self.addCleanup(unregister, other, other_token.value)
+        unregister(other, token.value)
+        unregister(device, token.value)
+        unregister(device, token.value)
+
+        self.assertEqual(map_pages(address + PAGE_BYTES, 1, None), address + PAGE_BYTES)
+        self.assertEqual(register(device, address, 3, c.byref(token)), INVALID_ARGUMENT)
+        self.assertEqual(register(device, address + 2 * PAGE_BYTES, 1, c.byref(token)), OK)
+        self.assertNotEqual(token.value, other_token.value)
+        self.addCleanup(unregister, device, token.value)
 
     def fence(self, device, initial, flags=0):
         obj = PTR()
