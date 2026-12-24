@@ -24,6 +24,14 @@ The initial command subset covers global synchronization and supported cache ope
 
 `ResourceBarrier` receives a 32-byte discriminated record. Transition and UAV descriptors read only the fields of the selected union member. Resource-specific UAV barriers require an unordered-access-capable native resource, while a null resource denotes a global UAV barrier. Both forms are restricted to direct and compute lists. Unsupported flags and aliasing or split barrier requests are diagnosed before recording.
 
+## Occlusion and timing queries
+
+Device slot 39 takes a readable 12-byte, four-byte-aligned heap description and returns a pageable guest query heap for occlusion or timestamps. The description includes the heap type, element count and node mask. The output is cleared on failure. The heap retains its parent, and the guest keeps the pointer valid until its last release.
+
+List slots 28–30 record native begin, end and resolve commands. Direct lists support sample-count and binary occlusion. Direct and compute lists support timestamps through EndQuery. The adapter checks device ownership, heap type, index range and paired state. A list cannot close with active queries. Reset clears the tracked query state.
+
+Resolve accepts queries completed on the same list, writing eight bytes per element to a committed buffer in COPY_DEST at an eight-byte-aligned offset. Heap and destination references survive execution and retirement. Resolves of results completed on other lists, guest-address-backed destinations, copy-list timestamps and pipeline statistics require further integration. The [D3D12 query contract](https://learn.microsoft.com/en-us/windows/win32/direct3d12/queries) defines the native result values.
+
 ## Descriptors and resources
 
 Descriptor heap creation validates the base 16-byte descriptor and any supported placement extension. A placed heap requires writable backing memory retained by the guest. Internal storage is released with the last heap reference. A transfer validates device ownership, source and destination ranges, descriptor class and total count before modifying data.

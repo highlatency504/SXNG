@@ -12,6 +12,7 @@ mod frame;
 mod graphics;
 mod object;
 mod presentation;
+mod query_heap;
 mod queue;
 mod resource;
 mod samplers;
