@@ -4,6 +4,8 @@ import ctypes
 from ctypes import wintypes
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import unittest
 
 
@@ -31,6 +33,7 @@ MEM_PRESERVE_PLACEHOLDER = 2
 MEM_COALESCE_PLACEHOLDERS = 1
 MEM_PLACEHOLDER = 0x42000
 INVALID_ARGUMENT = ctypes.c_int32(0x80070057).value
+FAIL = ctypes.c_int32(0x80004005).value
 BATCH_PAGES = 8192
 SIZE_T = ctypes.c_size_t
 PAGE_POINTER = ctypes.POINTER(SIZE_T)
@@ -67,6 +70,9 @@ class Statistics(ctypes.Structure):
 
 class MappedViewAddress(ctypes.Structure):
     _fields_ = [("value", ctypes.c_void_p)]
+
+class GraphicsWriteSpan(ctypes.Structure):
+    _fields_ = [("offset", SIZE_T), ("bytes", SIZE_T), ("data", ctypes.c_void_p)]
 
 
 HOST = ctypes.WinDLL("kernelbase", use_last_error=True)
@@ -123,6 +129,15 @@ def release_placeholder(address, count):
     if count > 1:
         WIN32.VirtualFree(address, count * PAGE_BYTES, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
     return WIN32.VirtualFree(address, 0, MEM_RELEASE)
+
+
+def writeback_functions():
+    capture = bind("SxngCaptureGraphicsWriteRange", ctypes.c_int32, SIZE_T, SIZE_T,
+                   ctypes.POINTER(ctypes.c_uint64))
+    publish = bind("SxngPublishGraphicsWriteRange", ctypes.c_int32, ctypes.c_uint64,
+                   ctypes.POINTER(GraphicsWriteSpan), SIZE_T)
+    cancel = bind("SxngCancelGraphicsWriteRange", ctypes.c_int32, ctypes.c_uint64)
+    return capture, publish, cancel
 
 
 class XmemCheck(unittest.TestCase):
@@ -460,6 +475,161 @@ class XmemCheck(unittest.TestCase):
         finally:
             free(address, 0)
         self.assertEqual(memory_statistics().cpu_allocations, initial.cpu_allocations)
+
+    def test_configured_budget_in_separate_process(self):
+        test = Path(__file__).resolve().parents[1] / "xmem-residency" / "check_budget.py"
+        result = subprocess.run([sys.executable, "-B", str(test), XMEM._name],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_graphics_writeback_preserves_disjoint_bytes(self):
+        capture, publish, cancel = writeback_functions()
+        base = reserve_graphics(3)
+        pages = physical_frames(5)
+        mapped = (SIZE_T * 3)(pages[0], pages[2], pages[4])
+        token = ctypes.c_uint64(42)
+        address = base + PAGE_BYTES - 8
+        payload = ctypes.create_string_buffer(b"abcdefghij")
+        pointer = ctypes.addressof(payload)
+        writes = (GraphicsWriteSpan * 2)(
+            (2, 4, pointer), (12, 6, pointer + 4))
+        try:
+            self.assertEqual(capture(address, 32, ctypes.byref(token)), INVALID_ARGUMENT)
+            self.assertEqual(token.value, 42)
+            self.assertEqual(map_frames(base, 3, mapped), base)
+            ctypes.memset(address - 4, 0x33, 40)
+            self.assertEqual(capture(address, 32, ctypes.byref(token)), 0)
+            self.assertEqual(map_frames(base, 3, mapped), base)
+            self.assertTrue(release_frames((SIZE_T * 1)(pages[1])))
+            self.assertEqual(map_frames(base + 2 * PAGE_BYTES, 1, (SIZE_T * 1)(pages[3])),
+                             base + 2 * PAGE_BYTES)
+            ctypes.memset(address + 8, 0x44, 1)
+            before = bytearray(ctypes.string_at(address - 4, 40))
+            before[6:10] = b"abcd"
+            before[16:22] = b"efghij"
+            self.assertEqual(publish(token.value, writes, 2), 0)
+            self.assertEqual(ctypes.string_at(address - 4, 40), before)
+            self.assertEqual(publish(token.value, writes, 2), INVALID_ARGUMENT)
+            self.assertEqual(cancel(token.value), INVALID_ARGUMENT)
+        finally:
+            cancel(token.value)
+            map_frames(base, 3)
+            release_frames(pages)
+            self.assertTrue(release_placeholder(base, 3))
+
+    def test_graphics_writeback_rejects_replaced_or_retired_pages(self):
+        capture, publish, cancel = writeback_functions()
+        base = reserve_graphics(2)
+        pages = physical_frames(3)
+        original = (SIZE_T * 2)(pages[0], pages[1])
+        changed = (SIZE_T * 2)(pages[0], pages[2])
+        token = ctypes.c_uint64()
+        data = ctypes.create_string_buffer(b"overwrite")
+        writes = (GraphicsWriteSpan * 2)(
+            (0, 9, ctypes.addressof(data)), (PAGE_BYTES, 9, ctypes.addressof(data)))
+        try:
+            self.assertEqual(map_frames(base, 2, original), base)
+            ctypes.memset(base, 0x21, 2 * PAGE_BYTES)
+            self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            self.assertEqual(map_frames(base, 2, changed), base)
+            self.assertEqual(map_frames(base, 2, original), base)
+            self.assertEqual(publish(token.value, writes, 2), INVALID_ARGUMENT)
+            self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"!" * (2 * PAGE_BYTES))
+
+            self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            self.assertEqual(map_frames(base, 2), base)
+            self.assertEqual(map_frames(base, 2, original), base)
+            self.assertEqual(publish(token.value, writes, 2), INVALID_ARGUMENT)
+            self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"!" * (2 * PAGE_BYTES))
+
+            self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            self.assertTrue(HOST.UnmapViewOfFile2(ctypes.c_void_p(-1), MappedViewAddress(base),
+                                                 MEM_PRESERVE_PLACEHOLDER))
+            self.assertEqual(map_frames(base, 2, original), base)
+            self.assertEqual(publish(token.value, writes, 2), INVALID_ARGUMENT)
+            self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"!" * (2 * PAGE_BYTES))
+
+            self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            self.assertTrue(release_frames((SIZE_T * 1)(pages[1])))
+            self.assertEqual(publish(token.value, writes, 2), INVALID_ARGUMENT)
+            self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"!" * (2 * PAGE_BYTES))
+            self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), INVALID_ARGUMENT)
+        finally:
+            cancel(token.value)
+            map_frames(base, 2)
+            release_frames(pages)
+            self.assertTrue(release_placeholder(base, 2))
+
+    def test_graphics_writeback_rejects_invalid_spans_and_inaccessible_destinations(self):
+        capture, publish, cancel = writeback_functions()
+        base = reserve_graphics(2)
+        pages = physical_frames(2)
+        token = ctypes.c_uint64()
+        old = wintypes.DWORD()
+        data = ctypes.create_string_buffer(b"updated")
+        pointer = ctypes.addressof(data)
+        valid = (GraphicsWriteSpan * 2)((0, 7, pointer), (PAGE_BYTES, 7, pointer))
+        invalid = (
+            ((0, 7, pointer), (3, 5, pointer)),
+            ((0, 7, pointer), (2 * PAGE_BYTES - 2, 7, pointer)),
+            ((0, 7, pointer), (PAGE_BYTES, 0, pointer)),
+            ((0, 7, pointer), (PAGE_BYTES, 7, None)),
+            ((0, 7, pointer), (PAGE_BYTES, 7, 1)),
+        )
+        try:
+            self.assertEqual(map_frames(base, 2, pages), base)
+            ctypes.memset(base, 0x55, 2 * PAGE_BYTES)
+            for index, spans in enumerate(invalid):
+                with self.subTest(case=index):
+                    self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+                    self.assertEqual(publish(token.value, (GraphicsWriteSpan * 2)(*spans), 2),
+                                     FAIL if index == len(invalid) - 1 else INVALID_ARGUMENT)
+                    self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"U" * (2 * PAGE_BYTES))
+                    self.assertEqual(publish(token.value, valid, 2), INVALID_ARGUMENT)
+
+            self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            descriptor = ctypes.cast(8, ctypes.POINTER(GraphicsWriteSpan))
+            self.assertEqual(publish(token.value, descriptor, 1), FAIL)
+            self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"U" * (2 * PAGE_BYTES))
+            self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            self.assertTrue(WIN32.VirtualProtect(base + PAGE_BYTES, PAGE_BYTES, PAGE_NOACCESS,
+                                                 ctypes.byref(old)))
+            self.assertEqual(publish(token.value, valid, 2), INVALID_ARGUMENT)
+            self.assertEqual(ctypes.string_at(base, PAGE_BYTES), b"U" * PAGE_BYTES)
+            self.assertTrue(WIN32.VirtualProtect(base + PAGE_BYTES, PAGE_BYTES, PAGE_READWRITE,
+                                                 ctypes.byref(old)))
+            self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"U" * (2 * PAGE_BYTES))
+            self.assertEqual(capture(base, 2 * PAGE_BYTES, ctypes.byref(token)), 0)
+            self.assertEqual(cancel(token.value), 0)
+            self.assertEqual(publish(token.value, valid, 2), INVALID_ARGUMENT)
+            self.assertEqual(ctypes.string_at(base, 2 * PAGE_BYTES), b"U" * (2 * PAGE_BYTES))
+        finally:
+            cancel(token.value)
+            WIN32.VirtualProtect(base + PAGE_BYTES, PAGE_BYTES, PAGE_READWRITE, ctypes.byref(old))
+            map_frames(base, 2)
+            release_frames(pages)
+            self.assertTrue(release_placeholder(base, 2))
+
+    def test_graphics_writeback_token_is_single_use_across_threads(self):
+        capture, publish, cancel = writeback_functions()
+        base = reserve_graphics(1)
+        pages = physical_frames(1)
+        token = ctypes.c_uint64()
+        data = ctypes.create_string_buffer(b"complete")
+        spans = (GraphicsWriteSpan * 1)((4, 8, ctypes.addressof(data)))
+        try:
+            self.assertEqual(map_frames(base, 1, pages), base)
+            self.assertEqual(capture(base, 32, ctypes.byref(token)), 0)
+            with ThreadPoolExecutor(max_workers=8) as workers:
+                results = list(workers.map(lambda _: publish(token.value, spans, 1), range(32)))
+            self.assertEqual(results.count(0), 1)
+            self.assertEqual(results.count(INVALID_ARGUMENT), 31)
+            self.assertEqual(ctypes.string_at(base + 4, 8), b"complete")
+        finally:
+            cancel(token.value)
+            map_frames(base, 1)
+            release_frames(pages)
+            self.assertTrue(release_placeholder(base, 1))
 
 
 if __name__ == "__main__":

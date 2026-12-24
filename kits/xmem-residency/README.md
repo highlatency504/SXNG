@@ -7,7 +7,9 @@ python -B kits/compat-abi/check_xmem.py <xmem.dll>
 python -B kits/xmem-residency/check_budget.py <xmem.dll>
 ```
 
-The budget check runs in a separate process to verify the unconfigured and configured states independently. It covers CPU and private virtual allocation accounting, physical aliases, retirement, externally released ranges and concurrent title budget transfers.
+The ABI driver also starts the budget check in a separate process to verify the unconfigured and configured states independently. It covers CPU and private virtual allocation accounting, physical aliases, retirement, externally released ranges and concurrent title budget transfers.
+
+The same ABI driver exercises deferred writeback publication across page boundaries. It verifies disjoint writes, generation replacement, identifier retirement, inaccessible destinations, invalid descriptors and source buffers, cancellation and concurrent single-use tokens.
 
 ## Mapping latency
 
