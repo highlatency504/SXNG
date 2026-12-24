@@ -507,6 +507,8 @@ class DescriptorCompute(unittest.TestCase):
         texture = self.texture(8, 4, 1, R8G8B8A8_UNORM, 0x400)
         valid = placed(upload, 0, 8, 4)
         invalid = (
+            (subresource(texture, 0), subresource(texture, 0), None, 0),
+            (subresource(texture, 0), CopyLocation(texture, 3), None, 0),
             (subresource(texture, 1), valid, None, 0),
             (subresource(texture, 0), placed(upload, 256, 8, 4), None, 0),
             (subresource(texture, 0), placed(upload, 3584, 8, 4), None, 0),
@@ -735,6 +737,7 @@ class DescriptorCompute(unittest.TestCase):
         create_dsv(device, short, c.byref((U32 * 6)(D16_UNORM, 3, 0, 0)), depth_start + 2 * TARGET_STRIDE)
         for call, args in (
             (create_rtv, (device, plain, None, target_start + 3 * TARGET_STRIDE)),
+            (create_rtv, (device, color, c.byref((U32 * 4)(R8G8B8A8_UNORM, 4, 0, 0)), target_start)),
             (create_rtv, (device, color, c.byref((U32 * 6)(R8G8B8A8_UNORM, 4, 2, 0)), target_start)),
             (create_rtv, (device, color, c.byref((U32 * 6)(R8G8B8A8_UNORM, 5, 0, 1, 2, 0)), target_start)),
             (create_rtv, (device, color, c.byref((U32 * 6)(R32_UINT, 4, 0, 0)), target_start)),
@@ -871,6 +874,42 @@ class DescriptorCompute(unittest.TestCase):
         self.submit(1)
         self.finish(1)
         self.assertEqual(struct.unpack("<4I", self.read(readback, 16)), (20, 200, 40, 220))
+
+    def test_sampler_only_root_and_discriminated_uav_barriers(self):
+        device = self.device
+        root = self.root_signature((((3, 1, 0),),))
+        shader = compile_shader(b"[numthreads(1,1,1)] void main() {}")
+        desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
+        samplers = self.heap(1, True, 1)
+        start = method(samplers, 10, ADDRESS)(samplers)
+        create_sampler = method(device, 22, None, PTR, ADDRESS)
+        create_sampler(device, c.byref(SamplerDesc(0, 3, 3, 3, 0, 1, 0, (c.c_float * 4)(), 0, 100)), start)
+        initial = c.string_at(start, SAMPLER_STRIDE)
+        for invalid in (
+            SamplerDesc(0, 3, 3, 3, 0, 1, 0, (c.c_float * 4)(), 2, 1),
+            SamplerDesc(0, 4, 3, 3, 0, 1, 0, (c.c_float * 4)(1.5, 0, 0, 1), 0, 100),
+        ):
+            self.assert_diagnostic(create_sampler, device, c.byref(invalid), start)
+            self.assertEqual(c.string_at(start, SAMPLER_STRIDE), initial)
+
+        output = self.buffer(256, 1, 0, flags=4)
+        upload = self.buffer(256, 2, 0xAC3)
+        self.recorder()
+        commands = self.commands
+        self.transition(output, 0, 8)
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(samplers))
+        method(commands, 35, None, U32, ADDRESS)(commands, 0, start)
+        method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
+        barrier = method(commands, 26, U32, U32, PTR)
+        self.assert_diagnostic(barrier, commands, 1, c.byref(Transition(2, 0, upload, 0, 0, 0)))
+        self.assert_diagnostic(barrier, commands, 1, c.byref(Transition(2, 1, output, 0, 0, 0)))
+        self.assertEqual(barrier(commands, 1, c.byref(Transition(2, 0, output, 0xFEEEFEEE, 0xABC, 0xDEF))), 0)
+        self.assertEqual(barrier(commands, 1, c.byref(Transition(2, 0, None, 0xFEEEFEEE, 0xABC, 0xDEF))), 0)
+        self.submit(1)
+        self.finish(1)
 
     def test_stencil_planes_clear_and_copy_through_reported_footprints(self):
         device = self.device
