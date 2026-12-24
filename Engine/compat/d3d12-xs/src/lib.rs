@@ -1,5 +1,6 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+mod allocation;
 mod allocator;
 mod command_list;
 mod compute;

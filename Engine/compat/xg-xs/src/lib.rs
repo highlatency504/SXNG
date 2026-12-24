@@ -8,7 +8,7 @@ mod tiling;
 
 use std::{ffi::c_void, ptr};
 
-use descriptor::{LINEAR_LAYOUT, TextureDesc, TextureShape, requested_mode};
+use descriptor::{LINEAR_LAYOUT, STORAGE_FLAGS, TextureDesc, TextureShape, requested_mode};
 use layout::TexturePlan;
 use native::NativeSurfaceDesc;
 use windows_sys::Win32::Foundation::{E_INVALIDARG, E_POINTER, S_OK};
@@ -47,14 +47,37 @@ unsafe extern "system" fn create_computer(desc: *const TextureDesc, out: *mut *m
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let shape = match TextureShape::from_desc(desc) {
-        Ok(shape) => shape,
-        Err(error) => return error,
-    };
-    let plan = match requested_mode(desc).and_then(|mode| TexturePlan::build(&shape, mode)) {
+    let plan = match texture_plan(desc) {
         Ok(plan) => plan,
         Err(error) => return error,
     };
     unsafe { out.write(computer::create(plan)) };
     S_OK
+}
+
+#[unsafe(export_name = "SxngTextureStorage")]
+unsafe extern "system" fn texture_storage(
+    desc: *const TextureDesc,
+    allocation: *mut [u64; 2],
+) -> i32 {
+    if allocation.is_null() || !allocation.is_aligned() {
+        return E_POINTER;
+    }
+    unsafe { allocation.write([0, 0]) };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut desc = unsafe { desc.read_unaligned() };
+    desc.flags &= STORAGE_FLAGS;
+    let plan = match texture_plan(&desc) {
+        Ok(plan) => plan,
+        Err(error) => return error,
+    };
+    unsafe { allocation.write([plan.layout.size, plan.layout.alignment]) };
+    S_OK
+}
+
+fn texture_plan(desc: &TextureDesc) -> Result<TexturePlan, i32> {
+    let shape = TextureShape::from_desc(desc)?;
+    TexturePlan::build(&shape, requested_mode(desc)?)
 }

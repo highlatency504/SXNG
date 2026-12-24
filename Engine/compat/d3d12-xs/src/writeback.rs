@@ -96,6 +96,10 @@ impl AddressBuffer {
         self.base
     }
 
+    pub(super) fn existing_shadow(&self) -> Result<Option<Arc<Shadow>>, i32> {
+        Ok(self.shadow.lock().map_err(|_| E_FAIL)?.clone())
+    }
+
     pub(super) fn shadow(&self, device: &Device) -> Result<Arc<Shadow>, i32> {
         if !device.supports_enhanced_barriers() {
             return Err(E_NOTIMPL);
