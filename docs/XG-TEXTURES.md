@@ -13,7 +13,7 @@
 
 Zero requested mips selects the full chain. Dimensions, formats, flags, alignment and sample counts are validated. Linear row pitch aligns to 256 bytes. Copies preserve padding, inactive planes and unrelated subresources. The CPU backend uses GFX10.3 Navi21 with one pipe and 256-byte interleave. Supported non-XOR modes are 1, 2, 5, 6, 9 and 10; supported thick modes are 5 and 9. Modes 24 and 27 currently provide geometry queries only, with single sampling and non-BC formats.
 
-The 2D layout APIs accept guest placement hints in bits `0x00300000`. These bits leave the swizzle and the byte footprint unchanged. The native layout still uses the render-target and depth-stencil flags when selecting a mode. Other unknown resource flags return `E_NOTIMPL`.
+The layout APIs accept guest placement hints in bits `0x00300000` on 1D, 2D and 3D textures. These bits leave the swizzle and the byte footprint unchanged. The native layout still uses the render-target and depth-stencil flags when selecting a mode. Other unknown resource flags return `E_NOTIMPL`.
 
 ## Format metadata
 
