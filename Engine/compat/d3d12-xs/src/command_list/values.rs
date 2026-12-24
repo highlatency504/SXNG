@@ -3,16 +3,118 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12QueryHeap,
 };
 
-use super::{COMMAND_LIST, List, unsupported_slot, writeback::ValueWrite};
+use super::{
+    COMMAND_LIST, List, unsupported_slot,
+    writeback::{Capture, ValueWrite},
+};
 
 pub(super) const WRITE32: usize = 71;
 pub(super) const WRITE64: usize = 72;
+pub(super) const WAIT32: usize = 73;
+pub(super) const WAIT64: usize = 74;
 const GPU_TIMESTAMP: u32 = 1;
 const QUERIES_PER_HEAP: u32 = 64;
 
 pub(super) struct TimestampQueries {
     heap: ID3D12QueryHeap,
     next: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::command_list) struct WaitCondition {
+    address: usize,
+    comparison: u32,
+    reference: u64,
+    mask: Option<u32>,
+}
+
+pub(crate) struct CapturedWait {
+    condition: WaitCondition,
+    capture: Capture,
+}
+
+impl WaitCondition {
+    fn bytes(self) -> usize {
+        if self.mask.is_some() { 4 } else { 8 }
+    }
+
+    pub(in crate::command_list) fn capture(self) -> Result<CapturedWait, i32> {
+        Ok(CapturedWait {
+            condition: self,
+            capture: Capture::value(self.address, self.bytes())?,
+        })
+    }
+}
+
+impl CapturedWait {
+    pub(crate) fn ready(&self) -> Result<bool, i32> {
+        let value = self.capture.read_value()?;
+        let value = self
+            .condition
+            .mask
+            .map_or(value, |mask| value & u64::from(mask));
+        let reference = self.condition.reference;
+        Ok(match self.condition.comparison {
+            1 => false,
+            2 => value < reference,
+            3 => value == reference,
+            4 => value <= reference,
+            5 => value > reference,
+            6 => value != reference,
+            7 => value >= reference,
+            _ => true,
+        })
+    }
+}
+
+fn wait<const SLOT: usize>(list: &List, condition: WaitCondition, flags: u32) {
+    if !matches!(flags, 0 | 1)
+        || !(1..=8).contains(&condition.comparison)
+        || condition.address == 0
+        || !condition.address.is_multiple_of(condition.bytes())
+        || list.split_at_wait(condition).is_err()
+    {
+        unsupported_slot::<COMMAND_LIST, SLOT>();
+    }
+}
+
+pub(super) unsafe extern "system" fn wait32(
+    this: *const List,
+    address: usize,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+    flags: u32,
+) {
+    wait::<WAIT32>(
+        unsafe { &*this },
+        WaitCondition {
+            address,
+            comparison,
+            reference: reference.into(),
+            mask: Some(mask),
+        },
+        flags,
+    );
+}
+
+pub(super) unsafe extern "system" fn wait64(
+    this: *const List,
+    address: usize,
+    comparison: u32,
+    reference: u64,
+    flags: u32,
+) {
+    wait::<WAIT64>(
+        unsafe { &*this },
+        WaitCondition {
+            address,
+            comparison,
+            reference,
+            mask: None,
+        },
+        flags,
+    );
 }
 
 pub(super) unsafe extern "system" fn write32(

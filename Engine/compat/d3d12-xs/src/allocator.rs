@@ -269,6 +269,9 @@ unsafe extern "system" fn reset(this: *const Allocator) -> i32 {
             Ok(commands) => commands,
             Err(error) => return error,
         };
+        if commands.allocator_queued(id) {
+            return E_INVALIDARG;
+        }
         if let Err(error) = commands.tracker.can_reset_allocator(id) {
             return submission::hresult(error);
         }

@@ -3,6 +3,8 @@ pub(super) mod indirect;
 mod queries;
 mod values;
 
+pub(super) use values::CapturedWait;
+
 use std::{
     cell::UnsafeCell,
     ffi::c_void,
@@ -12,7 +14,7 @@ use std::{
 };
 
 use shader_translator::environment::RootKind;
-use sxng_command_state::ListId;
+use sxng_command_state::{AllocatorId, ListId};
 use windows::{
     Win32::Foundation::RECT,
     Win32::Graphics::Direct3D12::{
@@ -25,7 +27,7 @@ use windows::{
         D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER,
         D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
         D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, ID3D12GraphicsCommandList,
+        D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
         ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList7, ID3D12PipelineState,
         ID3D12Resource,
     },
@@ -34,7 +36,9 @@ use windows::{
     core::{Interface, PCWSTR},
 };
 use windows_sys::{
-    Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK},
+    Win32::Foundation::{
+        E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_OK,
+    },
     core::GUID,
 };
 
@@ -87,12 +91,16 @@ struct List {
     guest: GuestList,
     recording: Mutex<Recording>,
     parent: DeviceRef,
+    nodes: u32,
 }
 
 struct NativeRecording {
     list: ID3D12GraphicsCommandList,
     barriers: Option<ID3D12GraphicsCommandList7>,
     id: Option<ListId>,
+    generation: u64,
+    split_allocator: Option<ID3D12CommandAllocator>,
+    wait_before: Option<values::WaitCondition>,
     address_reads: Vec<AddressRead>,
     value_writes: Vec<writeback::ValueWrite>,
     timestamp_queries: Option<values::TimestampQueries>,
@@ -100,6 +108,22 @@ struct NativeRecording {
 }
 
 impl NativeRecording {
+    fn new(list: ID3D12GraphicsCommandList, enhanced_barriers: bool, id: Option<ListId>) -> Self {
+        let barriers = enhanced_barriers.then(|| list.cast().ok()).flatten();
+        Self {
+            list,
+            barriers,
+            id,
+            generation: 1,
+            split_allocator: None,
+            wait_before: None,
+            address_reads: Vec::new(),
+            value_writes: Vec::new(),
+            timestamp_queries: None,
+            shader_work: Vec::new(),
+        }
+    }
+
     fn clear(&mut self) {
         self.address_reads.clear();
         self.value_writes.clear();
@@ -110,6 +134,7 @@ impl NativeRecording {
 
 struct Recording {
     native: NativeRecording,
+    earlier: Vec<NativeRecording>,
     allocator: AllocatorRef,
     bindings: Bindings,
     graphics_bindings: Bindings,
@@ -120,22 +145,34 @@ struct Recording {
     queries: queries::Queries,
     pending_cache_sync: bool,
     closed: bool,
-    generation: u64,
 }
 
 pub(super) struct SubmissionList {
     pub id: ListId,
     pub generation: u64,
     pub native: ID3D12GraphicsCommandList,
+    pub allocator: AllocatorId,
+    wait_before: Option<values::WaitCondition>,
     reads: Vec<AddressRead>,
     shader_work: Vec<Arc<ShaderWork>>,
     pub(super) value_writes: Vec<writeback::ValueWrite>,
     _allocator: RetainedAllocator,
+    _split_allocator: Option<ID3D12CommandAllocator>,
     _targets: Vec<ID3D12DescriptorHeap>,
     _queries: queries::RetainedQueries,
 }
 
 impl SubmissionList {
+    pub(super) fn has_wait(&self) -> bool {
+        self.wait_before.is_some()
+    }
+
+    pub(super) fn capture_wait(&self) -> Result<Option<CapturedWait>, i32> {
+        self.wait_before
+            .map(values::WaitCondition::capture)
+            .transpose()
+    }
+
     pub(super) fn refresh(&self) -> bool {
         self.reads.iter().all(|read| read.refresh().is_ok())
             && self.shader_work.iter().all(|dispatch| dispatch.refresh())
@@ -170,8 +207,10 @@ impl Drop for List {
             .recording
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(id) = recording.native.id {
-            unsafe { &*self.parent.as_ptr() }.commands.retired_list(id);
+        if recording.native.id.is_some() {
+            unsafe { &*self.parent.as_ptr() }
+                .commands
+                .retired_lists(recording.segments().filter_map(|recorded| recorded.id));
         }
     }
 }
@@ -243,6 +282,8 @@ static VTABLE: Vtable<160> = {
     slots[indirect::EXECUTE_SLOT] = indirect::execute as *const ();
     slots[values::WRITE32] = values::write32 as *const ();
     slots[values::WRITE64] = values::write64 as *const ();
+    slots[values::WAIT32] = values::wait32 as *const ();
+    slots[values::WAIT64] = values::wait64 as *const ();
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
@@ -340,15 +381,10 @@ pub(super) unsafe extern "system" fn create_x(
         }
     };
     drop(commands);
-    let barriers = if matches!(
+    let enhanced_barriers = matches!(
         desc.kind,
         D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
-    ) && device.supports_enhanced_barriers()
-    {
-        host.cast().ok()
-    } else {
-        None
-    };
+    ) && device.supports_enhanced_barriers();
     let list = Box::new(List {
         guest: GuestList {
             object: Header::new(&VTABLE),
@@ -358,15 +394,8 @@ pub(super) unsafe extern "system" fn create_x(
             inline_state: UnsafeCell::new([0; 0x920]),
         },
         recording: Mutex::new(Recording {
-            native: NativeRecording {
-                list: host,
-                barriers,
-                id,
-                address_reads: Vec::new(),
-                value_writes: Vec::new(),
-                timestamp_queries: None,
-                shader_work: Vec::new(),
-            },
+            native: NativeRecording::new(host, enhanced_barriers, id),
+            earlier: Vec::new(),
             allocator,
             bindings: Bindings::default(),
             graphics_bindings: Bindings::default(),
@@ -377,9 +406,9 @@ pub(super) unsafe extern "system" fn create_x(
             queries: queries::Queries::default(),
             pending_cache_sync: false,
             closed: false,
-            generation: 1,
         }),
         parent: unsafe { DeviceRef::retain(parent) },
+        nodes: desc.nodes,
     });
     unsafe { out.write(Box::into_raw(list).cast()) };
     S_OK
@@ -483,15 +512,22 @@ unsafe extern "system" fn reset(
     let Ok(mut recording) = list.recording.lock() else {
         return E_FAIL;
     };
-    let Some(generation) = recording.generation.checked_add(1) else {
+    let Some(generation) = recording.native.generation.checked_add(1) else {
         return E_FAIL;
     };
-    let mut commands = if let (Some(id), Some(next)) = (recording.native.id, next.id()) {
+    let mut commands = if let (Some(id), Some(next_id)) = (recording.native.id, next.id()) {
         let commands = match unsafe { &*list.parent.as_ptr() }.commands.lock() {
             Ok(commands) => commands,
             Err(error) => return error,
         };
-        if let Err(error) = commands.tracker.can_reset_list(id, next) {
+        if recording
+            .segments()
+            .filter_map(|segment| segment.id)
+            .any(|id| commands.list_queued(id))
+        {
+            return E_INVALIDARG;
+        }
+        if let Err(error) = commands.tracker.can_reset_list(id, next_id) {
             return submission::hresult(error);
         }
         Some(commands)
@@ -511,9 +547,17 @@ unsafe extern "system" fn reset(
     {
         return submission::hresult(error);
     }
+    if let Some(commands) = &mut commands {
+        for id in recording.earlier.iter().filter_map(|segment| segment.id) {
+            let _ = commands.tracker.release_list(id);
+        }
+    }
     drop(commands);
     recording.allocator = next;
     recording.native.clear();
+    recording.native.split_allocator = None;
+    recording.native.wait_before = None;
+    recording.earlier.clear();
     recording.bindings = Bindings::default();
     recording.graphics_bindings = Bindings::default();
     recording.raster = draw::Raster::default();
@@ -523,7 +567,7 @@ unsafe extern "system" fn reset(
     recording.queries = queries::Queries::default();
     recording.pending_cache_sync = false;
     recording.closed = false;
-    recording.generation = generation;
+    recording.native.generation = generation;
     S_OK
 }
 
@@ -608,11 +652,12 @@ pub(super) unsafe fn record_dxr(
     })
 }
 
-pub(super) unsafe fn native_for_execution(
+pub(super) unsafe fn append_for_execution(
     object: *const c_void,
     parent: *mut Device,
     kind: D3D12_COMMAND_LIST_TYPE,
-) -> Option<SubmissionList> {
+    output: &mut Vec<SubmissionList>,
+) -> Option<()> {
     let table = object.cast::<*const Vtable<160>>();
     if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
         return None;
@@ -625,20 +670,32 @@ pub(super) unsafe fn native_for_execution(
     if !recording.closed {
         return None;
     }
-    Some(SubmissionList {
-        id: recording.native.id?,
-        generation: recording.generation,
-        native: recording.native.list.clone(),
-        reads: recording.native.address_reads.clone(),
-        shader_work: recording.native.shader_work.clone(),
-        value_writes: recording.native.value_writes.clone(),
-        _allocator: recording.allocator.snapshot(),
-        _targets: recording.targets.clone(),
-        _queries: recording.queries.snapshot(),
-    })
+    let allocator = recording.allocator.id()?;
+    output.try_reserve(recording.earlier.len() + 1).ok()?;
+    for segment in recording.segments() {
+        output.push(SubmissionList {
+            id: segment.id?,
+            generation: segment.generation,
+            native: segment.list.clone(),
+            allocator,
+            wait_before: segment.wait_before,
+            reads: segment.address_reads.clone(),
+            shader_work: segment.shader_work.clone(),
+            value_writes: segment.value_writes.clone(),
+            _allocator: recording.allocator.snapshot(),
+            _split_allocator: segment.split_allocator.clone(),
+            _targets: recording.targets.clone(),
+            _queries: recording.queries.snapshot(),
+        });
+    }
+    Some(())
 }
 
 impl Recording {
+    fn segments(&self) -> impl Iterator<Item = &NativeRecording> {
+        self.earlier.iter().chain(std::iter::once(&self.native))
+    }
+
     fn copy_source(
         &mut self,
         device: &Device,
@@ -662,6 +719,53 @@ impl Recording {
 }
 
 impl List {
+    fn split_at_wait(&self, condition: values::WaitCondition) -> Result<(), i32> {
+        let kind = self.guest.kind;
+        if !matches!(
+            kind,
+            D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+        ) {
+            return Err(E_INVALIDARG);
+        }
+        let device = unsafe { &*self.parent.as_ptr() };
+        let mut recording = self.recording.lock().map_err(|_| E_FAIL)?;
+        if recording.closed || !recording.queries.balanced() {
+            return Err(E_INVALIDARG);
+        }
+        recording
+            .earlier
+            .try_reserve(1)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        let id = recording.native.id.ok_or(E_INVALIDARG)?;
+        let mut commands = device.commands.lock()?;
+        let split = commands
+            .tracker
+            .prepare_list_split(id)
+            .map_err(submission::hresult)?;
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.host.CreateCommandAllocator(kind) }.map_err(|error| error.code().0)?;
+        let host = unsafe {
+            device.host.CreateCommandList(
+                self.nodes,
+                kind,
+                &allocator,
+                None::<&ID3D12PipelineState>,
+            )
+        }
+        .map_err(|error| error.code().0)?;
+        unsafe { recording.native.list.Close() }.map_err(|error| error.code().0)?;
+        let id = split.commit();
+        let mut next = NativeRecording::new(host, recording.native.barriers.is_some(), Some(id));
+        next.split_allocator = Some(allocator);
+        next.wait_before = Some(condition);
+        if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
+            recording.raster.restore(&next.list);
+        }
+        let prefix = std::mem::replace(&mut recording.native, next);
+        recording.earlier.push(prefix);
+        Ok(())
+    }
+
     fn record_shader_state(&self, set: impl FnOnce(&mut Recording) -> Option<()>) -> bool {
         if !matches!(
             self.guest.kind,

@@ -37,6 +37,7 @@ struct GraphicsWriteSpan {
 unsafe extern "system" {
     fn SxngCaptureGraphicsWriteRange(address: usize, bytes: usize, out: *mut u64) -> i32;
     fn SxngCaptureGraphicsValue(address: usize, bytes: usize, out: *mut u64) -> i32;
+    fn SxngReadCapturedGraphicsValue(token: u64, out: *mut u64) -> i32;
     fn SxngCancelGraphicsWriteRange(token: u64) -> i32;
     fn SxngValidateGraphicsWriteCapture(token: u64) -> i32;
     fn SxngPublishGraphicsValue(token: u64, value: u64) -> i32;
@@ -47,15 +48,26 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-struct Capture(Option<u64>);
+pub(super) struct Capture(Option<u64>);
 
 impl Capture {
     fn new(address: usize, bytes: usize) -> Result<Self, i32> {
         Self::with(address, bytes, SxngCaptureGraphicsWriteRange)
     }
 
-    fn value(address: usize, bytes: usize) -> Result<Self, i32> {
+    pub(super) fn value(address: usize, bytes: usize) -> Result<Self, i32> {
         Self::with(address, bytes, SxngCaptureGraphicsValue)
+    }
+
+    pub(super) fn read_value(&self) -> Result<u64, i32> {
+        let token = self.0.ok_or(E_INVALIDARG)?;
+        let mut value = 0;
+        let status = unsafe { SxngReadCapturedGraphicsValue(token, &mut value) };
+        if status == S_OK {
+            Ok(value)
+        } else {
+            Err(status)
+        }
     }
 
     fn with(

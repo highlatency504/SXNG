@@ -10,7 +10,7 @@ use windows::{
     core::PCWSTR,
 };
 use windows_sys::{
-    Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK},
+    Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK},
     core::GUID,
 };
 
@@ -237,9 +237,28 @@ unsafe extern "system" fn present_x(
         return E_INVALIDARG;
     };
     let device = unsafe { &*parent };
-    device
+    if let Err(error) = device.commands.start_worker() {
+        return error;
+    }
+    let turn = match device
+        .commands
+        .lock()
+        .and_then(|mut runtime| runtime.begin_present(queue.id))
+    {
+        Ok(turn) => turn,
+        Err(error) => return error,
+    };
+    if let Some(turn) = turn {
+        device.commands.wake();
+        if let Err(error) = turn.recv().unwrap_or(Err(E_FAIL)) {
+            return error;
+        }
+    }
+    let result = device
         .presentation
-        .present(&device.host, &queue.host, queue.id, source)
+        .present(&device.host, &queue.host, queue.id, source);
+    device.commands.finished_present(queue.id);
+    result
 }
 
 unsafe extern "system" fn execute_x(
@@ -269,13 +288,19 @@ unsafe fn submit<const SLOT: usize>(this: *const Queue, count: u32, lists: *cons
         unsupported_slot::<QUEUE, SLOT>();
     }
     for guest in guests {
-        let Some(list) = (unsafe {
-            command_list::native_for_execution(*guest, queue.parent.as_ptr(), queue.desc.Type)
-        }) else {
+        if (unsafe {
+            command_list::append_for_execution(
+                *guest,
+                queue.parent.as_ptr(),
+                queue.desc.Type,
+                &mut native,
+            )
+        })
+        .is_none()
+        {
             drop(native);
             unsupported_slot::<QUEUE, SLOT>();
-        };
-        native.push(list);
+        }
     }
     let commands = &unsafe { &*queue.parent.as_ptr() }.commands;
     if commands.start_worker().is_err() {
@@ -283,7 +308,7 @@ unsafe fn submit<const SLOT: usize>(this: *const Queue, count: u32, lists: *cons
         unsupported_slot::<QUEUE, SLOT>();
     }
     let result = match commands.lock() {
-        Ok(mut runtime) => runtime.execute(queue.id, &queue.host, native, commands.signal_event()),
+        Ok(mut runtime) => runtime.execute(queue.id, native, commands.signal_event()),
         Err(error) => {
             drop(native);
             Err(error)
@@ -305,9 +330,7 @@ unsafe extern "system" fn signal(this: *const Queue, fence: *const c_void, value
         return error;
     }
     let result = match commands.lock() {
-        Ok(mut runtime) => {
-            runtime.signal(queue.id, &queue.host, fence, value, commands.signal_event())
-        }
+        Ok(mut runtime) => runtime.signal(queue.id, fence, value, commands.signal_event()),
         Err(error) => Err(error),
     };
     commands.wake();
@@ -319,14 +342,12 @@ unsafe extern "system" fn wait(this: *const Queue, fence: *const c_void, value: 
     let Some(fence) = (unsafe { fence::values_for(fence, &queue.parent) }) else {
         return E_INVALIDARG;
     };
-    let mut commands = match unsafe { &*queue.parent.as_ptr() }.commands.lock() {
-        Ok(commands) => commands,
-        Err(error) => return error,
-    };
-    commands
-        .wait(queue.id, &queue.host, fence, value)
-        .err()
-        .unwrap_or(S_OK)
+    let commands = &unsafe { &*queue.parent.as_ptr() }.commands;
+    let result = commands
+        .lock()
+        .and_then(|mut runtime| runtime.wait(queue.id, fence, value));
+    commands.wake();
+    result.err().unwrap_or(S_OK)
 }
 
 unsafe extern "system" fn timestamp_frequency(this: *const Queue, out: *mut u64) -> i32 {
