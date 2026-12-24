@@ -325,6 +325,10 @@ main {
   width: 100%;
   height: 100%;
 }
+.hero > .artwork .art-placeholder {
+  place-self: start end;
+  margin: 24px;
+}
 .hero::before {
   content: "";
   position: absolute;
