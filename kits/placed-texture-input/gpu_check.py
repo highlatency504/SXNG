@@ -36,8 +36,112 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 """
 
+CUBE_SHADER = b"""
+TextureCube<float4> source : register(t0);
+SamplerState point_sampler : register(s0);
+RWTexture2D<uint> target : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height, levels;
+    source.GetDimensions(0, width, height, levels);
+    float u = 2.0 * (id.x % width + 0.5) / width - 1.0;
+    float v = 2.0 * (id.y + 0.5) / height - 1.0;
+    float3 direction[6] = {
+        float3(1, -v, -u), float3(-1, -v, u),
+        float3(u, 1, v), float3(u, -1, -v),
+        float3(u, -v, 1), float3(-u, -v, -1)
+    };
+    target[id.xy] = uint(round(source.SampleLevel(point_sampler, direction[id.x / width], 0).r * 255));
+}
+"""
+
 
 class PlacedTextureCheck(graphics.DescriptorCompute):
+    def test_shader_samples_a_single_texel_on_each_cube_face(self):
+        self.check_cube(1)
+
+    def test_shader_samples_every_texel_on_each_cube_face(self):
+        self.check_cube(9)
+
+    def check_cube(self, side):
+        desc = texture.resource()
+        desc.width, desc.height, desc.array = side, side, 6
+        desc.format = graphics.R8G8B8A8_UNORM
+        xg = c.WinDLL(str(graphics.DIRECTORY / "xg_xs.dll"))
+        make = graphics.bind(xg, "XGCreateTextureComputer", HR, PTR, graphics.OUT)
+        plan = PTR()
+        self.assertEqual(make(c.byref(desc), c.byref(plan)), 0)
+        self.addCleanup(method(plan, 1, U32), plan)
+        layout = LayoutOut()
+        self.assertEqual(method(plan, 2, HR, PTR)(plan, c.byref(layout)), 0)
+
+        memory.XMEM = self.modules[0]
+        pages = (layout.size + memory.PAGE_BYTES - 1) // memory.PAGE_BYTES
+        base = memory.reserve_graphics(pages)
+        frames = memory.physical_frames(pages)
+        self.addCleanup(memory.release_placeholder, base, pages)
+        self.addCleanup(memory.release_frames, frames)
+        self.addCleanup(memory.map_frames, base, pages)
+        self.assertEqual(memory.map_frames(base, pages, frames), base)
+        tile = method(plan, 8, HR, PTR, U32, U32, PTR, U32, U32)
+
+        def red(face, x, y):
+            return (face * 43 + x * 17 + y * 31 + 7) & 255
+
+        for face in range(6):
+            linear = bytes(channel for y in range(side) for x in range(side)
+                           for channel in (red(face, x, y), 0, 0, 255))
+            self.assertEqual(tile(plan, base, 0, face, c.create_string_buffer(linear),
+                                  side * 4, side * side * 4), 0)
+
+        device = self.device
+        views, samplers = self.heap(2, True), self.heap(1, True, 1)
+        view_start = method(views, 9, graphics.ADDRESS)(views)
+        sampler_start = method(samplers, 9, graphics.ADDRESS)(samplers)
+        srv = c.create_string_buffer(struct.pack(
+            "<10IQ", desc.format, 9, texture.DEFAULT_COMPONENT_MAPPING, 0,
+            0, 1, 0, 0xCDCDCDCD, 0xCDCDCDCD, 0, base))
+        create = method(device, 70, None, PTR, PTR, graphics.ADDRESS)
+        create(device, c.byref(desc), srv, view_start)
+        desc.array = 5
+        self.assert_diagnostic(create, device, c.byref(desc), srv, view_start)
+        sampler = graphics.SamplerDesc(0, 3, 3, 3, 0, 1, 0, (c.c_float * 4)(), 0, 100)
+        method(device, 22, None, PTR, graphics.ADDRESS)(device, c.byref(sampler), sampler_start)
+
+        width = side * 6
+        target = self.texture(width, side, 1, graphics.R32_UINT, 8, flags=4)
+        readback = self.buffer(256 * side, 3, 0x400)
+        uav = (U32 * 10)(graphics.R32_UINT, graphics.TEXTURE2D_VIEW)
+        method(device, 19, None, PTR, PTR, PTR, graphics.ADDRESS)(
+            device, target, None, c.byref(uav), view_start + graphics.STRIDE)
+        root = self.root_signature((((0, 1, 0), (1, 1, 0)), ((3, 1, 0),)))
+        shader = graphics.compile_shader(CUBE_SHADER)
+        compute = graphics.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, graphics.PIPELINE, (PTR,), c.byref(compute))
+        self.recorder()
+        commands = self.commands
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 2, (PTR * 2)(views, samplers))
+        table = method(commands, 35, None, U32, graphics.ADDRESS)
+        table(commands, 0, method(views, 10, graphics.ADDRESS)(views))
+        table(commands, 1, method(samplers, 10, graphics.ADDRESS)(samplers))
+        method(commands, 14, None, U32, U32, U32)(commands, width, side, 1)
+        self.transition(target, 8, 0x800)
+        self.copy_texture(
+            graphics.placed(readback, 0, width, side, graphics.R32_UINT),
+            graphics.subresource(target, 0),
+        )
+        self.submit(1)
+        self.finish(1)
+        data = self.read(readback, 256 * side)
+        actual = tuple(struct.unpack_from(f"<{width}I", data, y * 256) for y in range(side))
+        expected = tuple(tuple(red(face, x, y) for face in range(6) for x in range(side))
+                         for y in range(side))
+        self.assertEqual(actual, expected)
+
     def test_shader_reads_placed_volume_with_multiple_slices(self):
         self.check_volume(9, 7, 5)
 
@@ -188,5 +292,7 @@ if __name__ == "__main__":
         "test_shader_reads_current_mapping_through_a_copied_view",
         "test_shader_reads_placed_volume_with_multiple_slices",
         "test_single_voxel_retains_its_three_dimensional_view",
+        "test_shader_samples_a_single_texel_on_each_cube_face",
+        "test_shader_samples_every_texel_on_each_cube_face",
     ))
     raise SystemExit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)
