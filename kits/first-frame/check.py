@@ -1,0 +1,188 @@
+"""Drive a synthetic first frame through the guest graphics ABI and report the first missing integration step."""
+
+import argparse
+import ctypes as c
+from pathlib import Path
+import struct
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat-abi"))
+
+import check_views as views  # noqa: E402
+from check_abi import HR, PTR, U32, U64, bind  # noqa: E402
+from check_device import UNSUPPORTED_SLOT, method  # noqa: E402
+
+WIDTH, HEIGHT = 64, 40
+R8G8B8A8_UNORM = 28
+COMPUTE_AND_TARGET = 4 | 1
+RENDER_TARGET, UNORDERED, COPY_SOURCE, COMMON = 0x4, 0x8, 0x800, 0
+QUEUE_PRESENT_SLOT = 32
+DEVICE_GRAPHICS_PIPELINE_SLOT = 10
+GRAPHICS_PIPELINE_DESC_BYTES = 656
+REQUIRE_FRAME = False
+PATTERN_SHADER = b"""
+RWTexture2D<unorm float4> target : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    target[id.xy] = float4((id.x * 4) / 255.0, (id.y * 6) / 255.0, ((id.x ^ id.y) & 63) / 255.0, 1);
+}
+"""
+
+
+class Plane(c.Structure):
+    _fields_ = [
+        ("token", U64), ("count", U32), ("resources", PTR), ("source", PTR),
+        ("placement", PTR), ("color_space", U32), ("rest", U32 * 7),
+    ]
+
+
+def pattern(x, y):
+    return bytes((x * 4 & 0xFF, y * 6 & 0xFF, (x ^ y) & 63, 255))
+
+
+class Pending(Exception):
+    pass
+
+
+class FirstFrame(views.DescriptorCompute):
+    def guest_frame_texture(self):
+        return self.texture(WIDTH, HEIGHT, 1, R8G8B8A8_UNORM, UNORDERED, flags=COMPUTE_AND_TARGET)
+
+    def rows(self, readback, pitch=256):
+        data = self.read(readback, pitch * HEIGHT)
+        return [data[y * pitch:y * pitch + WIDTH * 4] for y in range(HEIGHT)]
+
+    def probe(self, step, call, *args):
+        try:
+            return call(*args)
+        except OSError as error:
+            if error.winerror is not None and error.winerror & 0xFFFFFFFF == UNSUPPORTED_SLOT:
+                message = f"{step}: diagnostic 0x{UNSUPPORTED_SLOT:08X}"
+                if REQUIRE_FRAME:
+                    self.fail(message)
+                raise Pending(message) from None
+            raise
+
+    def frame_f01_compute_writes_the_frame_texture(self):
+        device = self.device
+        root = self.root_signature((((1, 1, 0),),))
+        shader = views.compile_shader(PATTERN_SHADER)
+        desc = views.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, views.PIPELINE, (PTR,), c.byref(desc))
+        target = self.guest_frame_texture()
+        readback = self.buffer(256 * HEIGHT, 3, 0x400)
+        heap = self.heap(1, True)
+        start = method(heap, 10, views.ADDRESS)(heap)
+        method(device, 19, None, PTR, PTR, PTR, views.ADDRESS)(
+            device, target, None, c.byref((U32 * 10)(R8G8B8A8_UNORM, views.TEXTURE2D_VIEW)), start)
+        self.recorder()
+        commands = self.commands
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
+        method(commands, 35, None, U32, views.ADDRESS)(commands, 0, start)
+        method(commands, 14, None, U32, U32, U32)(commands, WIDTH // 8, HEIGHT // 8, 1)
+        self.transition(target, UNORDERED, COPY_SOURCE)
+        self.copy_texture(views.placed(readback, 0, WIDTH, HEIGHT), views.subresource(target, 0))
+        self.submit(1)
+        self.finish(1)
+        expected = [b"".join(pattern(x, y) for x in range(WIDTH)) for y in range(HEIGHT)]
+        self.assertEqual(self.rows(readback), expected)
+
+    def frame_f02_render_target_view_clears_the_frame(self):
+        device = self.device
+        target = self.texture(WIDTH, HEIGHT, 1, R8G8B8A8_UNORM, RENDER_TARGET, flags=COMPUTE_AND_TARGET)
+        readback = self.buffer(256 * HEIGHT, 3, 0x400)
+        heap = self.heap(1, False, 2)
+        start = method(heap, 9, views.ADDRESS)(heap)
+        method(device, 20, None, PTR, PTR, views.ADDRESS)(device, target, None, start)
+        self.recorder()
+        clear = method(self.commands, 52, None, views.ADDRESS, PTR, U32, PTR)
+        clear(self.commands, start, (c.c_float * 4)(0, 0, 1, 1), 0, None)
+        clear(self.commands, start, (c.c_float * 4)(1, 1, 0, 1), 1, c.byref(views.Rect(8, 4, 40, 20)))
+        self.transition(target, RENDER_TARGET, COPY_SOURCE)
+        self.copy_texture(views.placed(readback, 0, WIDTH, HEIGHT), views.subresource(target, 0))
+        self.submit(1)
+        self.finish(1)
+        blue, yellow = b"\x00\x00\xff\xff", b"\xff\xff\x00\xff"
+        expected = [b"".join(yellow if 8 <= x < 40 and 4 <= y < 20 else blue for x in range(WIDTH))
+                    for y in range(HEIGHT)]
+        self.assertEqual(self.rows(readback), expected)
+
+    def frame_f03_presentation_module_owns_a_window(self):
+        module = c.WinDLL(str(views.DIRECTORY / "sxng_presentation.dll"), winmode=0x8)
+        create = bind(module, "SxngWindowCreate", HR, PTR, c.POINTER(PTR), PTR)
+        handle = bind(module, "SxngWindowHandle", HR, PTR, c.POINTER(PTR))
+        destroy = bind(module, "SxngWindowDestroy", HR, PTR)
+        desc = (U32 * 6)(1, WIDTH, HEIGHT, 1, 0, 0)
+        window, hwnd = PTR(), PTR()
+        self.assertEqual(create(c.byref(desc), c.byref(window), None), 0)
+        try:
+            self.assertEqual(handle(window, c.byref(hwnd)), 0)
+            self.assertTrue(hwnd.value)
+        finally:
+            self.assertEqual(destroy(window), 0)
+
+    def frame_f04_guest_queue_presents_the_frame(self):
+        device = self.device
+        target = self.guest_frame_texture()
+        self.recorder()
+        self.transition(target, UNORDERED, COMMON)
+        self.submit(1)
+        self.finish(1)
+        token = U64()
+        self.assertEqual(method(device, 80, HR, U32, U32, PTR, U32, c.POINTER(U64))(
+            device, 0, 100, None, 0, c.byref(token)), 0)
+        resources = (PTR * 1)(target)
+        plane = Plane(token.value, 1, c.addressof(resources))
+        self.assertEqual(c.sizeof(Plane), 72)
+        present = method(self.queue, QUEUE_PRESENT_SLOT, HR, U32, PTR, PTR)
+        status = self.probe(f"queue slot {QUEUE_PRESENT_SLOT} PresentX", present, self.queue, 1, c.byref(plane), None)
+        self.assertEqual(status, 0)
+        count = U32(1)
+        self.assertEqual(method(device, 81, HR, U64, U32, c.POINTER(U32), PTR)(
+            device, token.value, 1, c.byref(count), None), 0)
+        self.assertGreaterEqual(count.value, 1, "frame statistics after a guest present")
+
+    def frame_f05_guest_graphics_pipeline_is_created(self):
+        desc = c.create_string_buffer(GRAPHICS_PIPELINE_DESC_BYTES)
+        pipeline = PTR(1)
+        create = method(self.device, DEVICE_GRAPHICS_PIPELINE_SLOT, HR, PTR, PTR, c.POINTER(PTR))
+        status = self.probe(f"device slot {DEVICE_GRAPHICS_PIPELINE_SLOT} CreateGraphicsPipelineState",
+                            create, self.device, desc, views.guid(views.PIPELINE), c.byref(pipeline))
+        self.assertLess(status, 0, "an empty graphics description is rejected")
+        self.assertIsNone(pipeline.value)
+
+
+class Report(unittest.TextTestResult):
+    def addError(self, test, err):
+        if err[0] is Pending:
+            self.addSkip(test, f"PENDING {err[1]}")
+        else:
+            super().addError(test, err)
+
+
+def main():
+    global REQUIRE_FRAME
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--require-frame", action="store_true")
+    arguments = parser.parse_args()
+    views.DIRECTORY = arguments.directory.resolve(strict=True)
+    REQUIRE_FRAME = arguments.require_frame
+    loader = unittest.TestLoader()
+    loader.testMethodPrefix = "frame_"
+    runner = unittest.TextTestRunner(verbosity=2, resultclass=Report)
+    result = runner.run(loader.loadTestsFromTestCase(FirstFrame))
+    pending = [reason for _, reason in result.skipped if reason.startswith("PENDING")]
+    print(f"first frame: {result.testsRun - len(result.skipped)} phases available, {len(pending)} pending")
+    for reason in pending:
+        print(f"  {reason}")
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
