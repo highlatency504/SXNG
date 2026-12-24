@@ -56,3 +56,6 @@ jobs:
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State
       - name: Verify library catalogue
         run: dotnet run --project sxng-lab/kits/library-catalog/LibraryCatalogCheck.csproj -c Release "-p:SxngRoot=$env:SXNG_ROOT"
+      - name: Verify ray tracing structures on WARP
+        if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
+        run: ./sxng-lab/kits/raytracing/check.ps1 -SxngRoot ./sxng -Warp
