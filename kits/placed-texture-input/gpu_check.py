@@ -36,8 +36,295 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 """
 
+CUBE_SHADER = b"""
+#ifdef CUBE_ARRAY
+TextureCubeArray<float4> source : register(t0);
+#else
+TextureCube<float4> source : register(t0);
+#endif
+SamplerState point_sampler : register(s0);
+RWTexture2D<uint> target : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height, levels;
+    uint cubes = 0;
+#ifdef CUBE_ARRAY
+    source.GetDimensions(0, width, height, cubes, levels);
+#else
+    source.GetDimensions(0, width, height, levels);
+#endif
+    float u = 2.0 * (id.x % width + 0.5) / width - 1.0;
+    float v = 2.0 * (id.y + 0.5) / height - 1.0;
+    float3 direction[6] = {
+        float3(1, -v, -u), float3(-1, -v, u),
+        float3(u, 1, v), float3(u, -1, -v),
+        float3(u, -v, 1), float3(-u, -v, -1)
+    };
+    float3 face = direction[(id.x / width) % 6];
+#ifdef CUBE_ARRAY
+    float red = source.SampleLevel(point_sampler, float4(face, id.x / (width * 6)), 0).r;
+#else
+    float red = source.SampleLevel(point_sampler, face, 0).r;
+#endif
+    target[id.xy] = (cubes << 16) | uint(round(red * 255));
+}
+"""
+
+ARRAY_SHADER = b"""
+Texture2DArray<float4> source : register(t0);
+RWTexture2D<uint> target : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height, layers;
+    source.GetDimensions(width, height, layers);
+    uint red = uint(round(source.Load(int4(id, 0)).r * 255));
+    target[uint2(id.x, id.y + height * id.z)] = (layers << 16) | red;
+}
+"""
+
+LINE_SHADER = b"""
+#ifdef REFERENCE_2D
+Texture2D<float4> source : register(t0);
+#else
+Texture1D<float4> source : register(t0);
+#endif
+RWTexture2D<uint> target : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+#ifdef REFERENCE_2D
+    float red = source.Load(int3(id.xy, 0)).r;
+#else
+    float red = source.Load(int2(id.x, 0)).r;
+#endif
+    target[id.xy] = uint(round(red * 65535));
+}
+"""
+
+
+def layer_red(layer, x, y):
+    return (layer * 43 + x * 17 + y * 31 + 7) & 255
+
 
 class PlacedTextureCheck(graphics.DescriptorCompute):
+    def tile_layers(self, desc):
+        xg = c.WinDLL(str(graphics.DIRECTORY / "xg_xs.dll"))
+        make = graphics.bind(xg, "XGCreateTextureComputer", HR, PTR, graphics.OUT)
+        plan = PTR()
+        self.assertEqual(make(c.byref(desc), c.byref(plan)), 0)
+        self.addCleanup(method(plan, 1, U32), plan)
+        layout = LayoutOut()
+        self.assertEqual(method(plan, 2, HR, PTR)(plan, c.byref(layout)), 0)
+
+        memory.XMEM = self.modules[0]
+        pages = (layout.size + memory.PAGE_BYTES - 1) // memory.PAGE_BYTES
+        base = memory.reserve_graphics(pages)
+        frames = memory.physical_frames(pages)
+        self.addCleanup(memory.release_placeholder, base, pages)
+        self.addCleanup(memory.release_frames, frames)
+        self.addCleanup(memory.map_frames, base, pages)
+        self.assertEqual(memory.map_frames(base, pages, frames), base)
+        tile = method(plan, 8, HR, PTR, U32, U32, PTR, U32, U32)
+
+        width, height = desc.width, desc.height
+        for layer in range(desc.array):
+            linear = bytes(channel for y in range(height) for x in range(width)
+                           for channel in (layer_red(layer, x, y), 0, 0, 255))
+            self.assertEqual(tile(plan, base, 0, layer, c.create_string_buffer(linear),
+                                  width * 4, width * height * 4), 0)
+        return base
+
+    def test_shader_samples_a_single_texel_on_each_cube_face(self):
+        self.check_cube(1)
+
+    def test_shader_samples_every_texel_on_each_cube_face(self):
+        self.check_cube(9)
+
+    def test_shader_samples_two_full_cubes_from_an_array(self):
+        self.check_cube(1, layers=12, cubes=2)
+
+    def test_shader_samples_cubes_after_the_first_six_guest_faces(self):
+        self.check_cube(5, layers=18, first=6, cubes=2)
+
+    def check_cube(self, side, layers=6, first=0, cubes=None):
+        desc = texture.resource()
+        desc.width, desc.height, desc.array = side, side, layers
+        desc.format = graphics.R8G8B8A8_UNORM
+        base = self.tile_layers(desc)
+        device = self.device
+        views, samplers = self.heap(2, True), self.heap(1, True, 1)
+        view_start = method(views, 9, graphics.ADDRESS)(views)
+        sampler_start = method(samplers, 9, graphics.ADDRESS)(samplers)
+        create = method(device, 70, None, PTR, PTR, graphics.ADDRESS)
+        if cubes is None:
+            srv = c.create_string_buffer(struct.pack(
+                "<10IQ", desc.format, 9, texture.DEFAULT_COMPONENT_MAPPING, 0,
+                0, 1, 0, 0xCDCDCDCD, 0xCDCDCDCD, 0, base))
+        else:
+            srv = c.create_string_buffer(struct.pack(
+                "<10IQ", desc.format, 10, texture.DEFAULT_COMPONENT_MAPPING, 0,
+                0, 1, first, cubes, 0, 0, base))
+        create(device, c.byref(desc), srv, view_start)
+        declared = c.string_at(view_start, graphics.STRIDE)
+        for invalid_layers, invalid_height in ((first + 6 * (cubes or 1) - 1, side), (layers, side + 1)):
+            desc.array, desc.height = invalid_layers, invalid_height
+            self.assert_diagnostic(create, device, c.byref(desc), srv, view_start)
+            self.assertEqual(c.string_at(view_start, graphics.STRIDE), declared)
+        sampler = graphics.SamplerDesc(0, 3, 3, 3, 0, 1, 0, (c.c_float * 4)(), 0, 100)
+        method(device, 22, None, PTR, graphics.ADDRESS)(device, c.byref(sampler), sampler_start)
+
+        faces = 6 * (cubes or 1)
+        width = side * faces
+        target = self.texture(width, side, 1, graphics.R32_UINT, 8, flags=4)
+        readback = self.buffer(256 * side, 3, 0x400)
+        uav = (U32 * 10)(graphics.R32_UINT, graphics.TEXTURE2D_VIEW)
+        method(device, 19, None, PTR, PTR, PTR, graphics.ADDRESS)(
+            device, target, None, c.byref(uav), view_start + graphics.STRIDE)
+        root = self.root_signature((((0, 1, 0), (1, 1, 0)), ((3, 1, 0),)))
+        shader_source = CUBE_SHADER if cubes is None else b"#define CUBE_ARRAY\n" + CUBE_SHADER
+        shader = graphics.compile_shader(shader_source)
+        compute = graphics.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, graphics.PIPELINE, (PTR,), c.byref(compute))
+        self.recorder()
+        commands = self.commands
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 2, (PTR * 2)(views, samplers))
+        table = method(commands, 35, None, U32, graphics.ADDRESS)
+        table(commands, 0, method(views, 10, graphics.ADDRESS)(views))
+        table(commands, 1, method(samplers, 10, graphics.ADDRESS)(samplers))
+        method(commands, 14, None, U32, U32, U32)(commands, width, side, 1)
+        self.transition(target, 8, 0x800)
+        self.copy_texture(
+            graphics.placed(readback, 0, width, side, graphics.R32_UINT),
+            graphics.subresource(target, 0),
+        )
+        self.submit(1)
+        self.finish(1)
+        data = self.read(readback, 256 * side)
+        actual = tuple(struct.unpack_from(f"<{width}I", data, y * 256) for y in range(side))
+        expected = tuple(
+            tuple(((cubes or 0) << 16) | layer_red(face, x, y)
+                  for face in range(first, first + faces) for x in range(side))
+            for y in range(side)
+        )
+        self.assertEqual(actual, expected)
+
+    def test_shader_reads_a_six_layer_placed_array(self):
+        self.check_array(1, 1, layers=6, first=0, selected=6)
+
+    def test_shader_reads_the_selected_layers_of_a_larger_placed_array(self):
+        self.check_array(13, 9, layers=13, first=4, selected=8)
+
+    def test_a_single_selected_layer_remains_an_array_view(self):
+        self.check_array(3, 5, layers=4, first=2, selected=1)
+
+    def test_shader_reads_linear_placed_srgb_texture_1d(self):
+        desc = texture.resource()
+        desc.dimension, desc.width, desc.height = 2, 256, 1
+        desc.format, desc.layout = 29, 0x100
+        base = self.tile_layers(desc)
+        views = self.heap(2, True)
+        start = method(views, 9, graphics.ADDRESS)(views)
+        srv = c.create_string_buffer(struct.pack(
+            "<10IQ", desc.format, 2, texture.DEFAULT_COMPONENT_MAPPING, 0,
+            0, 1, 0, 0xCDCDCDCD, 0xCDCDCDCD, 0xCDCDCDCD, base))
+        create = method(self.device, 70, None, PTR, PTR, graphics.ADDRESS)
+        create(self.device, c.byref(desc), srv, start)
+        declared = c.string_at(start, graphics.STRIDE)
+        desc.height = 2
+        self.assert_diagnostic(create, self.device, c.byref(desc), srv, start)
+        self.assertEqual(c.string_at(start, graphics.STRIDE), declared)
+
+        self.recorder()
+        (actual,) = self.read_with_compute(views, LINE_SHADER, (256, 1, 1), (256, 1))
+
+        reference = self.texture(256, 1, 1, desc.format, 0x400)
+        upload = self.buffer(1024, 2, 0xAC3)
+        data = bytes(channel for x in range(256) for channel in (layer_red(0, x, 0), 0, 0, 255))
+        self.write_upload(upload, 0, data)
+        native_views = self.heap(2, True)
+        native_start = method(native_views, 9, graphics.ADDRESS)(native_views)
+        method(self.device, 18, None, PTR, PTR, graphics.ADDRESS)(
+            self.device, reference, None, native_start)
+        self.recorder()
+        self.copy_texture(graphics.subresource(reference, 0),
+                          graphics.placed(upload, 0, 256, 1, desc.format))
+        self.transition(reference, 0x400, 0x40)
+        reference_shader = b"#define REFERENCE_2D\n" + LINE_SHADER
+        (expected,) = self.read_with_compute(native_views, reference_shader, (256, 1, 1), (256, 1))
+        self.assertEqual(len(set(expected)), 256)
+        self.assertEqual(actual, expected)
+
+    def check_array(self, width, height, layers, first, selected):
+        desc = texture.resource()
+        desc.width, desc.height, desc.array = width, height, layers
+        desc.format = graphics.R8G8B8A8_UNORM
+        base = self.tile_layers(desc)
+        device = self.device
+        staging, views = self.heap(1, False), self.heap(2, True)
+        source = method(staging, 9, graphics.ADDRESS)(staging)
+        destination = method(views, 9, graphics.ADDRESS)(views)
+        create = method(device, 70, None, PTR, PTR, graphics.ADDRESS)
+
+        def srv(layer, count):
+            return c.create_string_buffer(struct.pack(
+                "<10IQ", desc.format, 5, texture.DEFAULT_COMPONENT_MAPPING, 0,
+                0, 1, layer, count, 0, 0, base))
+
+        create(device, c.byref(desc), srv(first, selected), source)
+        before = c.string_at(source, graphics.STRIDE)
+        for layer, count in ((first, 0), (layers - 1, 2), (0xFFFFFFFF, 1), (0, 0xFFFFFFFF)):
+            self.assert_diagnostic(create, device, c.byref(desc), srv(layer, count), source)
+            self.assertEqual(c.string_at(source, graphics.STRIDE), before)
+        method(device, 24, None, U32, graphics.ADDRESS, graphics.ADDRESS, U32)(
+            device, 1, destination, source, 0)
+        self.drop(staging)
+
+        self.recorder()
+        actual = self.read_with_compute(views, ARRAY_SHADER, (width, height, selected),
+                                        (width, height * selected))
+        expected = tuple(
+            tuple((selected << 16) | layer_red(layer, x, y) for x in range(width))
+            for layer in range(first, first + selected) for y in range(height)
+        )
+        self.assertEqual(actual, expected)
+
+    def read_with_compute(self, views, source, dispatch, extent):
+        width, rows = extent
+        row_pitch = (width * 4 + 255) & ~255
+        destination = method(views, 9, graphics.ADDRESS)(views)
+        target = self.texture(width, rows, 1, graphics.R32_UINT, 8, flags=4)
+        readback = self.buffer(row_pitch * rows, 3, 0x400)
+        uav = (U32 * 10)(graphics.R32_UINT, graphics.TEXTURE2D_VIEW)
+        method(self.device, 19, None, PTR, PTR, PTR, graphics.ADDRESS)(
+            self.device, target, None, c.byref(uav), destination + graphics.STRIDE)
+        root = self.root_signature((((0, 1, 0), (1, 1, 0)),))
+        shader = graphics.compile_shader(source)
+        compute = graphics.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, graphics.PIPELINE, (PTR,), c.byref(compute))
+        commands = self.commands
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(views))
+        method(commands, 35, None, U32, graphics.ADDRESS)(
+            commands, 0, method(views, 10, graphics.ADDRESS)(views))
+        method(commands, 14, None, U32, U32, U32)(commands, *dispatch)
+        self.transition(target, 8, 0x800)
+        self.copy_texture(
+            graphics.placed(readback, 0, width, rows, graphics.R32_UINT),
+            graphics.subresource(target, 0),
+        )
+        self.submit(1)
+        self.finish(1)
+        data = self.read(readback, row_pitch * rows)
+        return tuple(struct.unpack_from(f"<{width}I", data, y * row_pitch) for y in range(rows))
+
     def test_shader_reads_placed_volume_with_multiple_slices(self):
         self.check_volume(9, 7, 5)
 
@@ -188,5 +475,13 @@ if __name__ == "__main__":
         "test_shader_reads_current_mapping_through_a_copied_view",
         "test_shader_reads_placed_volume_with_multiple_slices",
         "test_single_voxel_retains_its_three_dimensional_view",
+        "test_shader_samples_a_single_texel_on_each_cube_face",
+        "test_shader_samples_every_texel_on_each_cube_face",
+        "test_shader_samples_two_full_cubes_from_an_array",
+        "test_shader_samples_cubes_after_the_first_six_guest_faces",
+        "test_shader_reads_a_six_layer_placed_array",
+        "test_shader_reads_the_selected_layers_of_a_larger_placed_array",
+        "test_a_single_selected_layer_remains_an_array_view",
+        "test_shader_reads_linear_placed_srgb_texture_1d",
     ))
     raise SystemExit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)
