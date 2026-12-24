@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 const DOCUMENT: &str = "game-library.json";
 const LOCK: &str = "game-library.lock";
+const REMOVED: &str = "launcher-removed.json";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -46,6 +47,21 @@ pub struct ImportResult {
 struct Catalog {
     version: u32,
     games: Vec<GameInstallation>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemovedInstallation {
+    id: Uuid,
+    executable_path: PathBuf,
+    imported_at: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Removed {
+    schema_version: u32,
+    installations: Vec<RemovedInstallation>,
 }
 
 pub struct Library {
@@ -99,6 +115,8 @@ impl Library {
         }
         let _gate = lock(&self.root, LOCK)?;
         let mut games = self.list()?;
+        let mut removed = self.removed()?;
+        let retained = removed.len();
         let mut imported = Vec::new();
         let mut added = 0;
         for mut candidate in detected {
@@ -116,12 +134,23 @@ impl Library {
                 candidate.is_favorite = current.is_favorite;
                 *current = candidate.clone();
             } else {
+                if let Some(index) = removed.iter().position(|entry| {
+                    paths_equal(&entry.executable_path, &candidate.executable_path)
+                        && games.iter().all(|game| game.id != entry.id)
+                }) {
+                    let entry = removed.swap_remove(index);
+                    candidate.id = entry.id;
+                    candidate.imported_at = entry.imported_at;
+                }
                 games.push(candidate.clone());
                 added += 1;
             }
             imported.push(candidate);
         }
         self.save(&games)?;
+        if removed.len() != retained {
+            self.save_removed(removed)?;
+        }
         Ok(ImportResult {
             games,
             imported,
@@ -138,6 +167,28 @@ impl Library {
             .find(|game| game.id == id)
             .ok_or_else(|| LauncherError("The installation is no longer in the library.".into()))?;
         game.is_favorite = favorite;
+        self.save(&games)?;
+        Ok(games)
+    }
+
+    pub fn remove(&self, id: Uuid) -> Result<Vec<GameInstallation>> {
+        let _gate = lock(&self.root, LOCK)?;
+        let mut games = self.list()?;
+        let index = games
+            .iter()
+            .position(|game| game.id == id)
+            .ok_or_else(|| LauncherError("The installation is no longer in the library.".into()))?;
+        let game = games.remove(index);
+        let mut removed = self.removed()?;
+        removed.retain(|entry| {
+            entry.id != id && !paths_equal(&entry.executable_path, &game.executable_path)
+        });
+        removed.push(RemovedInstallation {
+            id,
+            executable_path: game.executable_path,
+            imported_at: game.imported_at,
+        });
+        self.save_removed(removed)?;
         self.save(&games)?;
         Ok(games)
     }
@@ -178,6 +229,27 @@ impl Library {
             "data:{mime};base64,{}",
             STANDARD.encode(bytes)
         )))
+    }
+
+    fn removed(&self) -> Result<Vec<RemovedInstallation>> {
+        match read::<Removed>(&self.root.join(REMOVED))? {
+            Some(document) if document.schema_version == 1 => Ok(document.installations),
+            Some(_) => Err(LauncherError(
+                "Unsupported removed installation schema.".into(),
+            )),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn save_removed(&self, installations: Vec<RemovedInstallation>) -> Result<()> {
+        write(
+            &self.root,
+            REMOVED,
+            &Removed {
+                schema_version: 1,
+                installations,
+            },
+        )
     }
 
     fn save(&self, games: &[GameInstallation]) -> Result<()> {

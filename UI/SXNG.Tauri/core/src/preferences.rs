@@ -12,6 +12,9 @@ pub struct Preferences {
     pub animations: bool,
     pub startup_page: u32,
     pub start_maximized: bool,
+    pub library_view: String,
+    pub library_sort: String,
+    pub controller_on_connect: bool,
 }
 
 impl Default for Preferences {
@@ -22,6 +25,9 @@ impl Default for Preferences {
             animations: true,
             startup_page: 0,
             start_maximized: false,
+            library_view: "grid".into(),
+            library_sort: "recent".into(),
+            controller_on_connect: false,
         }
     }
 }
@@ -33,6 +39,12 @@ impl Preferences {
         }
         if self.startup_page != 1 {
             self.startup_page = 0;
+        }
+        if self.library_view != "list" {
+            self.library_view = "grid".into();
+        }
+        if !["title", "added", "playtime"].contains(&self.library_sort.as_str()) {
+            self.library_sort = "recent".into();
         }
         self
     }

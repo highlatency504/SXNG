@@ -16,13 +16,61 @@ The build pins the Rust toolchain, restores the frontend from its lockfile, buil
 
 For a live frontend development session, build the runner first and set `SXNG_RUNNER_PATH` to its absolute path before running `pnpm tauri dev` in the launcher directory.
 
+The [synthetic lab kit](https://github.com/highlatency504/SXNG/tree/lab/kits/launcher-tauri) also serves the interface in a browser with a simulated host, which is the quickest way to review layout, themes, languages and session states without a runner or a real library.
+
+## Interface
+
+The window has no system frame. The launcher draws its own title area, which drags the window, toggles maximize on double click and holds the minimize, maximize and close controls. Closing during an active session asks for confirmation before the session is cancelled.
+
+| Page | Content |
+| --- | --- |
+| Home | Featured title beside its landscape artwork, recent titles, the last seven days and the latest sessions |
+| Library | Grid or list, filters for favorites, not played and unavailable titles, name search and four sort orders |
+| Title | Launch, play totals and three tabs: summary, session configuration and executable inspection |
+| Activity | Weekly chart, retained totals and a session history filtered by result |
+| System | Engine runner state, graphics adapters, processor, memory, storage and a copyable report |
+| Settings | Language, startup page, maximized start, theme, animations, controller mode, data folder and interface licenses |
+
+Sizes derive from the root font size, which grows with the window so the layout keeps its proportions on large displays. Controller mode opens full screen, raises that size further, shows button hints, hides the desktop window controls and keeps the focus on a usable control after every page change. The top bar holds the wordmark, the five sections, search, controller mode and the window controls. On narrow windows only the current section keeps its label. It reports the engine only when the runner is unavailable. Titles without declared artwork use a generated placeholder with stable colors. Animations follow the launcher setting and the Windows reduced motion preference.
+
+| Input | Action |
+| --- | --- |
+| `Ctrl+K` | Search titles, pages and commands |
+| `Ctrl+1` to `Ctrl+5` | Open a page |
+| `Alt+Left`, mouse back button | Return to the previous page |
+| `F11` | Toggle full screen |
+| Arrow keys, D-pad or left stick | Move the focus spatially in controller mode |
+| A, B, Y, Menu | Select, back, favorite and play |
+| LB, RB | Previous or next page |
+
+A failed session shows the message from the runner report, with the raw text below it. Reaching the session deadline is reported as a time limit and links to the title configuration.
+
+Controller input uses the WebView Gamepad API and is ignored while the launcher window is not focused, so a running title does not move the launcher.
+
+## Visual identity
+
+| Element | Definition |
+| --- | --- |
+| Display type | Saira variable, used for the wordmark, headings and the session clock |
+| Text type | Archivo variable, used for every other text |
+| Wordmark | The text `SXNG` in Saira, weight 900 and width 125%, with `skewX(-20deg) scaleX(1.16)`, a light gradient and the X in the accent color |
+| Icons | Phosphor regular, duotone for the current section and fill for active or transport controls |
+| Accent | `#22e3dd`, reserved for the primary action, the current section and live state |
+| Slant | The 20 degree angle of the wordmark repeats in the artwork edge, the primary action and the current section |
+
+The Glass theme lights the window with a blurred copy of the title artwork. Panels, the scrolled top bar, menus, dialogs and the session dock are translucent and blur what lies behind them. Graphite uses opaque surfaces without blur. A web page can reuse the two families, the wordmark definition and the accent without image assets.
+
+`backdrop-filter` only samples content up to the nearest ancestor with opacity, a mask, a filter, a clip path or the matching `will-change`. The page container therefore animates position only, and scroll fading is applied to the backdrop rather than to the content.
+
 ## Library and launcher settings
 
 The Rust catalog consumes the existing PascalCase schema 1 `game-library.json` in `SXNG_DATA_DIRECTORY` or `%LOCALAPPDATA%/SXNG`. It retains installation GUIDs, first import dates, favorite flags and disconnected entries. The metadata contract is described in [the library documentation](LIBRARY.md). Folder scans import only declared AMD64 PE32+ executable candidates in a bounded traversal. Explicit file selection is also available. Discovery and inspection are read-only.
 
 Writers use the existing exclusive `game-library.lock` and replace the JSON document with a flushed temporary file. An unknown schema or malformed document produces an error and stays intact. The UI requests artwork by catalog identity; the backend resolves declared PNG, JPEG or WebP images within the installation and bounds each returned payload. Images load when their cards enter the viewport.
 
-The launcher reads and writes the existing `launcher-settings.json` fields for language, glass surfaces, animations, startup page and maximized startup. The UI includes a responsive side navigation, local library, favorites, read-only inspection, session history, project link and keyboard/controller focus mode. Controller input uses the WebView Gamepad API when available.
+Removing a title deletes only its catalog entry. Game files, saves, cache and profile stay in place. The removed GUID, executable path and first import date are kept in `launcher-removed.json` (schema 1); importing the same executable again restores that identity and therefore its profile, saves and play totals. The favorite flag is not restored. A title with a running session cannot be removed.
+
+The launcher reads and writes the existing `launcher-settings.json` fields for language, glass surfaces, animations, startup page and maximized startup. It adds `LibraryView` (`grid` or `list`), `LibrarySort` (`recent`, `title`, `added` or `playtime`) and `ControllerOnConnect`. Unknown values fall back to their defaults. The WinUI launcher rewrites the document without the added fields, which then return to their defaults.
 
 ## Installation profiles
 
@@ -51,8 +99,21 @@ The normal runner location is `sxng-runner.exe` next to the executable. Develope
 
 The read-only inspect operation accepts report schema 1. Inspection does not establish commercial compatibility. Launch requires explicit confirmation for trusted local synthetic executables. The runner owns execution and its guest resources. The launcher owns the runner process, captures bounded stdout/stderr, validates the report schema and waits for process exit. Cancellation terminates the runner and waits for its exit. During normal launcher shutdown an active worker is cancelled and joined.
 
-Each start creates a unique session identifier and sends ordered running, cancelling and terminal events over a Tauri IPC channel. A snapshot permits initial loading and recovery. Exit code zero is completed; a nonzero guest exit, process failure or invalid report is failed; a cancelled launch is cancelled. The history contains the installation ID, session ID, title, start/end timestamps, terminal phase, guest exit code and diagnostic if available. A launcher-level lock serializes active sessions sharing a data directory. Terminal records are written atomically to `launcher-sessions.json`, with the most recent 100 records retained. The renderer does not receive a general-purpose shell or filesystem capability.
+Each start creates a unique session identifier and sends ordered running, cancelling and terminal events over a Tauri IPC channel. A snapshot permits initial loading and recovery. Exit code zero is completed; a nonzero guest exit, process failure or invalid report is failed; a cancelled launch is cancelled. The history contains the installation ID, session ID, title, start/end timestamps, terminal phase, guest exit code and diagnostic if available. A launcher-level lock serializes active sessions sharing a data directory. Terminal records are written atomically to `launcher-sessions.json`, with the most recent 100 records retained. The renderer does not receive a general-purpose shell or filesystem capability. Its window permissions are limited to closing, minimizing, maximizing, full screen, dragging and drop events. The `open_folder` command accepts a folder kind and a catalog identifier, never a path from the renderer.
+
+Play totals live in `launcher-activity.json` (schema 1): session count, total seconds and last start per installation GUID. The document is seeded from the retained history the first time and updated when a session ends, so totals continue beyond the 100 session records. Clearing the history empties `launcher-sessions.json`, preserves the totals and is refused while a session runs. An unknown activity schema is reported and preserved.
+
+## System information
+
+The System page reads the Windows release, processor name, logical processors, memory, free space on the data volume, DXGI adapters and the runner file. The data stays on the page; the copy action writes a text report to the clipboard at the user's request.
+
+These Win32 calls hold the following invariants:
+
+- Registry reads pass a live buffer and its exact size in bytes, restrict the value type and use the text only up to its first terminator.
+- `GlobalMemoryStatusEx` receives a structure whose `dwLength` is set to its own size, and `GetDiskFreeSpaceExW` receives a terminated path and pointers to live local integers.
+- DXGI interfaces are owned by their `windows` wrappers and released when the query returns. Enumeration is bounded to 16 adapters.
+- Feature levels are probed with `D3D12CreateDevice` and a null output pointer, which validates support without creating a device.
 
 ## Integration
 
-The conversion has its own build and CI entry point while the shared product build remains on the existing launcher. Switch the shared default after the coordinated integration review. The [synthetic lab kit](https://github.com/highlatency504/SXNG/tree/lab/kits/launcher-tauri) covers discovery, legacy data, persistence, writer serialization, runner outcomes and event ordering. The native runner integration uses the same checked-out engine and synthetic guest fixture. Runtime overlay and its F10 controls are subsequent engine integration work.
+The conversion has its own build and CI entry point while the shared product build remains on the existing launcher. Switch the shared default after the coordinated integration review. The [synthetic lab kit](https://github.com/highlatency504/SXNG/tree/lab/kits/launcher-tauri) covers discovery, legacy data, persistence, writer serialization, runner outcomes and event ordering. The native runner integration uses the same checked-out engine and synthetic guest fixture. The preview harness in the same kit uses synthetic titles only. Runtime overlay and its F10 controls are subsequent engine integration work.

@@ -15,11 +15,20 @@ export interface Preferences {
   Animations: boolean;
   StartupPage: 0 | 1;
   StartMaximized: boolean;
+  LibraryView: "grid" | "list";
+  LibrarySort: LibrarySort;
+  ControllerOnConnect: boolean;
 }
-export interface Bootstrap {
+export type LibrarySort = "recent" | "title" | "added" | "playtime";
+export interface LibraryState {
   games: Game[];
+  unavailable: string[];
+}
+export interface Bootstrap extends LibraryState {
   preferences: Preferences;
   runnerAvailable: boolean;
+  version: string;
+  dataDirectory: string;
 }
 export interface ImportResult {
   Games: Game[];
@@ -67,14 +76,37 @@ export interface Session {
   detail: string | null;
   effectiveProfile: EffectiveProfile | null;
 }
+export interface Activity {
+  sessions: number;
+  totalSeconds: number;
+  lastStartedAt: string;
+}
 export interface Sessions {
   sessions: Session[];
+  activity: Record<string, Activity>;
   storageError: string | null;
 }
-export type Page =
-  | "home"
-  | "library"
-  | "titleProfile"
-  | "compatibility"
-  | "sessions"
-  | "settings";
+export interface Adapter {
+  name: string;
+  dedicatedMemoryBytes: number;
+  driverVersion: string | null;
+  featureLevel: string | null;
+  software: boolean;
+}
+export interface SystemInfo {
+  windows: string | null;
+  processor: string | null;
+  logicalProcessors: number;
+  memoryBytes: number | null;
+  memoryAvailableBytes: number | null;
+  storageFreeBytes: number | null;
+  storageTotalBytes: number | null;
+  adapters: Adapter[];
+  runner: { available: boolean; path: string; modifiedAt: string | null };
+  dataDirectory: string;
+}
+export type Folder = "installation" | "saves" | "logs" | "data";
+export type Section = "home" | "library" | "activity" | "system" | "settings";
+export type GameTab = "overview" | "profile" | "executable";
+export type Route =
+  { page: Section } | { page: "game"; id: string; tab: GameTab };
