@@ -32,8 +32,8 @@ The runner is invoked with validated `--set` arguments built from saved override
 
 | Profile group | Contract and planned controls |
 | --- | --- |
-| Session | Session deadline is available. Console profile, system language/region, launch behavior and compatibility overrides require consumer contracts. |
-| Graphics | D3D12 adapter, internal resolution, scaling, anti-aliasing, textures, anisotropic filtering, quality presets, ray tracing and pipeline policy. |
+| Session | Session deadline is available. Xbox Series S / X console profile, system language/region, launch behavior and compatibility overrides require consumer contracts. |
+| Graphics | D3D12 adapter, a PS5 Pro-class quality and performance target, internal resolution, scaling, anti-aliasing, textures, anisotropic filtering, quality presets, ray tracing and pipeline policy. |
 | Display | Monitor, window mode, aspect ratio, output resolution, FPS cap, VSync/tearing, frame pacing, HDR and color parameters. |
 | Input | Devices, keyboard/mouse and controller bindings, dead zones, sensitivities, response curves, vibration and F10 shortcuts. |
 | Audio | Output device, volume, channel configuration, buffer, latency and synchronization. |
@@ -42,6 +42,8 @@ The runner is invoked with validated `--set` arguments built from saved override
 | Diagnostics | Logging, crash diagnostics, timing, performance overlay and trace capture with controlled local retention. |
 
 Pending controls are listed for integration planning. Future settings require typed validation, detected hardware capabilities, an effective value with origin/fallback and a defined application phase (live, renderer restart or next session). Portable named profiles should carry only supported tuning values; local paths and device identity should remain local. The runtime F10 overlay uses the same effective setting definitions when the corresponding engine consumers are connected.
+
+Xbox Series S and X identify the guest console profiles. Plan three graphics presets: Series S, Series X and PS5 Pro. The PS5 Pro-class presentation target uses the Series X guest profile as its base and applies host-side quality and performance overrides. Its resolution, scaling, graphics features and frame pacing will resolve against the supported D3D12 renderer capabilities.
 
 ## Process and session boundary
 
