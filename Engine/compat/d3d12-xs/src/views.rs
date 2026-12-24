@@ -5,7 +5,7 @@ use super::{
     resource::{self, Backing},
     texture,
     upload::AddressRead,
-    writeback::ShadowUse,
+    writeback::{ShadowAccess, ShadowUse},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -385,7 +385,12 @@ impl Table {
                                     && device.supports_enhanced_barriers()
                                 {
                                     let shadow = address.shadow(device).ok()?;
-                                    let usage = ShadowUse::new(shadow, offset, len, false)?;
+                                    let usage = ShadowUse::new(
+                                        shadow,
+                                        offset,
+                                        len,
+                                        ShadowAccess::ShaderRead,
+                                    )?;
                                     self.shadow_uses.push_mut(usage).shadow.native.clone()
                                 } else {
                                     let read = AddressRead::new(
@@ -443,7 +448,12 @@ impl Table {
                             Backing::Committed(host) => host,
                             Backing::Address(address) => {
                                 let shadow = address.shadow(device).ok()?;
-                                let usage = ShadowUse::new(shadow, offset, len, true)?;
+                                let usage = ShadowUse::new(
+                                    shadow,
+                                    offset,
+                                    len,
+                                    ShadowAccess::ShaderReadWrite,
+                                )?;
                                 self.shadow_uses.push_mut(usage).shadow.native.clone()
                             }
                         })
