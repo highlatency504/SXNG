@@ -1,12 +1,12 @@
 use sxng_engine::session::InputCode;
 
 use super::{
-    HISTORY, State,
+    HISTORY, Slot, State,
     callbacks::{Delivery, Target, enqueue},
 };
 use crate::{
     abi::{FOCUS_SUPPRESSES_BACKGROUND, GamepadState, RumbleParams, STATUS_ACTIVE},
-    clock,
+    clock, hid, host,
     mapping::merge,
     reading::{ReadingData, ReadingRef},
 };
@@ -40,12 +40,21 @@ impl State {
     }
 
     pub(super) fn attach(&mut self, port: usize, sample: Option<GamepadState>) {
+        let external = port >= host::SLOTS;
+        let wired = |slot: &Slot| slot.port.is_some_and(|port| port < host::SLOTS);
+        let sample = sample.filter(|_| !external || !self.slots.iter().any(wired));
         let known = self.slots.iter().position(|slot| slot.port == Some(port));
+        if known.is_none() && sample.is_some() && !external {
+            for other in (host::SLOTS..host::SLOTS + hid::PADS).rev() {
+                self.attach(other, None);
+            }
+        }
         let slot = match known {
             Some(slot) => slot,
             None if sample.is_none() => return,
-            None if self.desk.is_some() => {
-                let Some(free) = self.slots.iter().position(|slot| slot.port.is_none()) else {
+            None if self.desk.is_some() || external => {
+                let free = |slot: &Slot| slot.port.is_none() && slot.pad.is_none();
+                let Some(free) = self.slots.iter().position(free) else {
                     return;
                 };
                 free

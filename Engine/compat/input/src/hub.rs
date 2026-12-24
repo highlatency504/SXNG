@@ -6,6 +6,7 @@ use std::{
 };
 
 use sxng_engine::session::InputCode;
+use windows_sys::Win32::Foundation::{E_OUTOFMEMORY, S_OK};
 
 use crate::{
     abi::{
@@ -16,6 +17,7 @@ use crate::{
     clock,
     desk::Desk,
     device::{DeviceCore, DeviceRef},
+    hid,
     host::{self, Poller},
     mapping::Mapping,
     raw::{self, RawMouse},
@@ -90,6 +92,7 @@ struct Workers {
     delivery: Option<JoinHandle<()>>,
     poll: Option<JoinHandle<()>>,
     listener: Option<raw::Listener>,
+    hid: Option<JoinHandle<()>>,
 }
 
 pub(crate) struct Hub {
@@ -100,6 +103,7 @@ pub(crate) struct Hub {
     idle: Condvar,
     settled: Condvar,
     workers: Mutex<Workers>,
+    hid: Arc<hid::Link>,
 }
 
 impl Hub {
@@ -111,6 +115,7 @@ impl Hub {
         let desk = mapping
             .as_ref()
             .is_some_and(|mapping| !mapping.keys().is_empty());
+        let link = Arc::new(hid::Link::new()?);
         let hub = Arc::new_cyclic(|weak| {
             let slots = (0..source.slots())
                 .map(|slot| Slot {
@@ -151,6 +156,7 @@ impl Hub {
                 idle: Condvar::new(),
                 settled: Condvar::new(),
                 workers: Mutex::new(Workers::default()),
+                hid: link,
             }
         });
         hub.lock().sync(0);
@@ -175,6 +181,7 @@ impl Hub {
             if desk {
                 workers.listener = Some(raw::Listener::start(Arc::downgrade(self))?);
             }
+            workers.hid = Some(hid::start(&self.hid, Arc::downgrade(self), true)?);
         }
         let hub = Arc::clone(self);
         workers.delivery = Some(
@@ -255,9 +262,9 @@ impl Hub {
         }
         state.advance(elapsed);
         let engaged = state.has_focus() && state.desk.as_ref().is_some_and(Desk::engaged);
-        let pause = if state.desk.is_none() {
+        let pause = if state.desk.is_none() && !state.slots.iter().any(|slot| slot.connected) {
             poller.pause()
-        } else if state.has_focus() {
+        } else if state.desk.is_some() && state.has_focus() {
             host::POLL
         } else {
             poller.pause().min(host::FOCUS_POLL)
@@ -269,6 +276,7 @@ impl Hub {
 
     fn apply_outputs(&self, state: &mut State) {
         let suppressed = state.suppressed();
+        let mut external = [RumbleParams::OFF; hid::PADS];
         for slot in &mut state.slots {
             let target = if slot.pad.is_some() && !suppressed {
                 match &state.mapping {
@@ -278,15 +286,22 @@ impl Hub {
             } else {
                 RumbleParams::OFF
             };
+            if let Some(port) = slot.port
+                && port >= host::SLOTS
+            {
+                external[port - host::SLOTS] = target;
+            }
             if target != slot.applied {
                 slot.applied = target;
                 if self.source == Source::Host
                     && let Some(port) = slot.port
+                    && port < host::SLOTS
                 {
                     host::vibrate(port, target);
                 }
             }
         }
+        self.hid.publish(external);
     }
 
     fn changed(&self, mut state: MutexGuard<'_, State>) {
@@ -296,6 +311,29 @@ impl Hub {
         if wake {
             self.wake.notify_one();
         }
+    }
+
+    pub(crate) fn attach_external(&self, pad: usize, sample: Option<GamepadState>) {
+        let mut state = self.lock();
+        if !state.shutdown {
+            state.attach(hid::port(pad), sample);
+            self.changed(state);
+        }
+    }
+
+    pub(crate) fn replay_device(self: &Arc<Self>, connection: hid::Connection) -> i32 {
+        let mut workers = self.workers();
+        if self.source != Source::Replay || self.lock().shutdown {
+            return ILLEGAL_METHOD_CALL;
+        }
+        if workers.hid.is_none() {
+            let Ok(worker) = hid::start(&self.hid, Arc::downgrade(self), false) else {
+                return E_OUTOFMEMORY;
+            };
+            workers.hid = Some(worker);
+        }
+        self.hid.connect(connection);
+        S_OK
     }
 
     pub(crate) fn set_focus(&self, focused: bool) {
@@ -504,9 +542,14 @@ impl Hub {
             delivery,
             poll,
             listener,
+            hid,
         } = std::mem::take(&mut *self.workers());
         if let Some(listener) = listener {
             listener.stop();
+        }
+        self.hid.stop();
+        if let Some(hid) = hid {
+            let _ = hid.join();
         }
         if let Some(poll) = poll {
             let _ = poll.join();

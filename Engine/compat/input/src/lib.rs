@@ -5,11 +5,13 @@ mod clock;
 mod desk;
 mod device;
 mod game_input;
+mod hid;
 mod host;
 mod hub;
 mod mapping;
 mod raw;
 mod reading;
+mod sony;
 
 use std::{
     ptr,
@@ -26,6 +28,9 @@ use abi::{GamepadState, ILLEGAL_METHOD_CALL, Out, RumbleParams, WAIT_TIMEOUT};
 use hub::{Hub, ReplayEvent, Source};
 use mapping::Mapping;
 use raw::RawMouse;
+use sony::Model;
+
+const DEVICE_PATH_LIMIT: usize = 512;
 
 struct Active {
     hub: Option<Arc<Hub>>,
@@ -223,6 +228,38 @@ unsafe extern "system" fn replay_mouse(event: *const RawMouse, elapsed: u64) -> 
             S_OK
         }
         Err(error) => error,
+    }
+}
+
+#[unsafe(export_name = "SxngInputReplayDevice")]
+unsafe extern "system" fn replay_device(
+    path: *const u16,
+    vendor: u32,
+    product: u32,
+    input_bytes: u32,
+    output_bytes: u32,
+) -> i32 {
+    let model = u16::try_from(vendor)
+        .ok()
+        .zip(u16::try_from(product).ok())
+        .and_then(|(vendor, product)| Model::find(vendor, product));
+    let Some(model) = model.filter(|_| !path.is_null()) else {
+        return E_INVALIDARG;
+    };
+    let units = (0..DEVICE_PATH_LIMIT).map(|index| unsafe { path.add(index).read_unaligned() });
+    let mut path: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
+    if path.is_empty() || path.len() == DEVICE_PATH_LIMIT {
+        return E_INVALIDARG;
+    }
+    path.push(0);
+    match live_hub() {
+        Some(hub) => hub.replay_device(hid::Connection {
+            path,
+            model,
+            input_bytes: input_bytes as usize,
+            output_bytes: output_bytes as usize,
+        }),
+        None => ILLEGAL_METHOD_CALL,
     }
 }
 
