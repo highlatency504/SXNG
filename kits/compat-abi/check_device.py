@@ -294,6 +294,27 @@ class XboxDeviceCheck(unittest.TestCase):
                 last_start = (texture_start + placed_size + (1 << 22) - 1) & -(1 << 22)
                 self.assertEqual(list(guarded), [0xA9, last_start + 65536, 1 << 22, 0xB7])
 
+    def test_resource_allocation_accounts_for_multisampled_color_and_depth(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 25, PTR, PTR, U32, U32, PTR)
+        out = AllocationInfo()
+        small = TextureDesc(3, 0, 1, 1, 1, 1, 28, 4, 0, 0, 1)
+        query(c.byref(out), device, 1, 1, c.byref(small))
+        self.assertEqual((out.size, out.alignment), (65536, 65536))
+        for texture_format, flags, bytes_per_pixel in ((28, 1, 4), (45, 2, 5)):
+            for samples in (2, 4, 8):
+                with self.subTest(format=texture_format, samples=samples):
+                    texture = TextureDesc(3, 0, 1024, 1024, 1, 1, texture_format, samples, 0, 0, flags)
+                    query(c.byref(out), device, 1, 1, c.byref(texture))
+                    self.assertEqual((out.size, out.alignment),
+                                     (1024 * 1024 * samples * bytes_per_pixel, 65536))
+        for field, value in (("samples", 3), ("mips", 2), ("quality", 1), ("dimension", 4)):
+            with self.subTest(field=field):
+                texture = TextureDesc(3, 0, 64, 64, 1, 1, 28, 4, 0, 0, 1)
+                setattr(texture, field, value)
+                query(c.byref(out), device, 1, 1, c.byref(texture))
+                self.assertEqual((out.size, out.alignment), ((1 << 64) - 1, 0))
+
     def test_resource_allocation_handles_empty_invalid_and_overflowing_inputs(self):
         device = self.own(make_device(self.create))
         query = method(device, 25, PTR, PTR, U32, U32, PTR)
