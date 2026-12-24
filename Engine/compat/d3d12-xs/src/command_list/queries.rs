@@ -99,7 +99,7 @@ pub(super) unsafe extern "system" fn begin(
     }
     slots.insert(index, Slot::Active(kind));
     recording.queries.active += 1;
-    unsafe { list.host.BeginQuery(&heap.native, kind, index) };
+    unsafe { recording.native.list.BeginQuery(&heap.native, kind, index) };
     recording.pending_cache_sync = false;
 }
 
@@ -130,7 +130,7 @@ pub(super) unsafe extern "system" fn end(
     }
     slots.insert(index, Slot::Complete(kind));
     recording.queries.active -= usize::from(paired);
-    unsafe { list.host.EndQuery(&heap.native, kind, index) };
+    unsafe { recording.native.list.EndQuery(&heap.native, kind, index) };
     recording.pending_cache_sync = false;
 }
 
@@ -169,8 +169,14 @@ pub(super) unsafe extern "system" fn resolve(
         unsupported_slot::<COMMAND_LIST, 30>();
     }
     unsafe {
-        list.host
-            .ResolveQueryData(&heap.native, kind, first, count, destination, offset);
+        recording.native.list.ResolveQueryData(
+            &heap.native,
+            kind,
+            first,
+            count,
+            destination,
+            offset,
+        );
     }
     recording.queries.destinations.push(destination.clone());
     recording.pending_cache_sync = false;

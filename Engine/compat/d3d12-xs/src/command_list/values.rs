@@ -50,8 +50,9 @@ fn record_timestamp(list: &List, address: usize) -> Option<()> {
     let mut write = ValueWrite::new(address, 8, 0)?;
     let device = unsafe { &*list.parent.as_ptr() };
     list.record_shader_state(|recording| {
-        recording.value_writes.try_reserve(1).ok()?;
+        recording.native.value_writes.try_reserve(1).ok()?;
         if recording
+            .native
             .timestamp_queries
             .as_ref()
             .is_none_or(|queries| queries.next == QUERIES_PER_HEAP)
@@ -63,20 +64,22 @@ fn record_timestamp(list: &List, address: usize) -> Option<()> {
             };
             let mut heap = None;
             unsafe { device.host.CreateQueryHeap(&desc, &mut heap) }.ok()?;
-            recording.timestamp_queries = Some(TimestampQueries {
+            recording.native.timestamp_queries = Some(TimestampQueries {
                 heap: heap?,
                 next: 0,
             });
         }
-        let queries = recording.timestamp_queries.as_mut()?;
+        let queries = recording.native.timestamp_queries.as_mut()?;
         let index = queries.next;
         queries.next += 1;
         unsafe {
-            list.host
+            recording
+                .native
+                .list
                 .EndQuery(&queries.heap, D3D12_QUERY_TYPE_TIMESTAMP, index)
         };
         write.use_timestamp(queries.heap.clone(), index);
-        recording.value_writes.push(write);
+        recording.native.value_writes.push(write);
         recording.pending_cache_sync = false;
         Some(())
     })
@@ -96,8 +99,8 @@ fn record(
     }
     let write = ValueWrite::new(address, bytes, value)?;
     list.record_shader_state(|recording| {
-        recording.value_writes.try_reserve(1).ok()?;
-        recording.value_writes.push(write);
+        recording.native.value_writes.try_reserve(1).ok()?;
+        recording.native.value_writes.push(write);
         recording.pending_cache_sync = false;
         Some(())
     })
