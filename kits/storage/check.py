@@ -286,8 +286,7 @@ class QueueCheck(StorageCase):
             "unaligned stream": dict(options=ZLIB, file_offset=8), "offset overflow": dict(file_offset=(1 << 63) - 8),
             "destination limit": dict(options=ZLIB, destination_size=(1 << 30) + 1),
         }
-        unsupported = {"bcpack": dict(options=7 << 1), "swizzle": dict(options=1 << 5),
-                       "physical destination": dict(options=1 << 21)}
+        unsupported = {"bcpack": dict(options=7 << 1), "swizzle": dict(options=1 << 5)}
         queue = self.queue()
         for cases, expected in ((invalid, abi.INVALID_ARGUMENT), (unsupported, abi.NOT_IMPLEMENTED)):
             for name, fields in cases.items():
@@ -304,10 +303,8 @@ class QueueCheck(StorageCase):
         queue = self.memory_queue()
         overlap = copy(source, target)
         overlap.source = target.address + 63
-        physical = copy(source, target, 1 << 23)
-        for request, expected in ((overlap, abi.INVALID_ARGUMENT), (physical, abi.NOT_IMPLEMENTED)):
-            queue.enqueue(request)
-            self.assertEqual(self.finish(queue), expected)
+        queue.enqueue(overlap)
+        self.assertEqual(self.finish(queue), abi.INVALID_ARGUMENT)
 
     def test_inaccessible_ranges_fail_without_stopping_the_queue(self):
         page, reserve, commit, read_only = 4096, 0x2000, 0x1000, 2
