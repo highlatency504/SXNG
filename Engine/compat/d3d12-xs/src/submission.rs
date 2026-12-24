@@ -407,9 +407,19 @@ impl Runtime {
                 return Err(E_INVALIDARG);
             }
         }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(lists.iter().map(|list| list.value_writes.len()).sum())
+            .map_err(|_| E_OUTOFMEMORY)?;
+        values.extend(
+            lists
+                .iter()
+                .flat_map(|list| list.value_writes.iter().cloned()),
+        );
         let plans = writeback::plan(
             lists.iter().flat_map(SubmissionList::shadow_uses),
             lists.iter().flat_map(SubmissionList::staged_reads),
+            &values,
             &self.pending_writes,
         )?;
         let mut transfers = Some(Transfers::prepare(
@@ -418,6 +428,7 @@ impl Runtime {
             native_kind,
             kind,
             plans,
+            values,
         )?);
         let result = self.submit_batch(id, host, lists, event, &mut transfers);
         if let Some(mut unused) = transfers {
@@ -468,8 +479,8 @@ impl Runtime {
             .tracker
             .prepare_with_readbacks(id, &ids, &copies)
             .map_err(hresult)?;
-        if !copies.is_empty() {
-            prepared.require_publication().map_err(hresult)?;
+        if staging.write_count() != 0 {
+            prepared.require_host_publication().map_err(hresult)?;
         }
         staging.record_tail(
             &self.host,

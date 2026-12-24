@@ -1,16 +1,20 @@
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY, GetLastError},
+    Foundation::{E_INVALIDARG, ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY, GetLastError},
     System::Memory::{MEM_RELEASE, VirtualFree},
 };
 
 use super::host::{self, Region, RegionSignature};
 
 struct Allocation {
+    generation: u64,
     end: usize,
     signature: RegionSignature,
     graphics_end: Option<usize>,
@@ -19,6 +23,7 @@ struct Allocation {
 
 static ALLOCATIONS: LazyLock<Mutex<HashMap<usize, Allocation>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct Usage {
     pub allocations: usize,
@@ -44,10 +49,16 @@ pub(super) fn register(
     allocations
         .try_reserve(1)
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+    let generation = NEXT_GENERATION
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
     allocations.retain(|&base, allocation| allocation.end <= address || base >= region.end);
     allocations.insert(
         address,
         Allocation {
+            generation,
             end: region.end,
             signature,
             graphics_end: graphics.then_some(end),
@@ -55,6 +66,57 @@ pub(super) fn register(
         },
     );
     Ok(())
+}
+
+pub(super) struct ValueCapture {
+    address: usize,
+    bytes: usize,
+    base: usize,
+    generation: u64,
+}
+
+impl ValueCapture {
+    pub(super) fn new(address: usize, bytes: usize) -> Result<Self, i32> {
+        let region = Region::query(address).map_err(|_| E_INVALIDARG)?;
+        let allocations = ALLOCATIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let allocation = allocations.get(&region.base).ok_or(E_INVALIDARG)?;
+        let capture = Self {
+            address,
+            bytes,
+            base: region.base,
+            generation: allocation.generation,
+        };
+        if capture.matches(allocation, &region) {
+            Ok(capture)
+        } else {
+            Err(E_INVALIDARG)
+        }
+    }
+
+    fn matches(&self, allocation: &Allocation, region: &Region) -> bool {
+        allocation.generation == self.generation
+            && region.base == self.base
+            && region.end == allocation.end
+            && region.private_signature() == Some(allocation.signature)
+            && self
+                .address
+                .checked_add(self.bytes)
+                .is_some_and(|end| allocation.graphics_end.is_some_and(|limit| end <= limit))
+    }
+
+    pub(super) fn publish(self, value: u64) -> Result<(), i32> {
+        let allocations = ALLOCATIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let allocation = allocations.get(&self.base).ok_or(E_INVALIDARG)?;
+        let region = Region::query(self.address).map_err(|_| E_INVALIDARG)?;
+        if !self.matches(allocation, &region) || (self.bytes == 4 && value > u32::MAX.into()) {
+            return Err(E_INVALIDARG);
+        }
+        host::write_private_value(self.address, self.bytes, self.base, value)
+    }
 }
 
 pub(super) fn release_default_graphics(address: usize) -> Result<(), u32> {

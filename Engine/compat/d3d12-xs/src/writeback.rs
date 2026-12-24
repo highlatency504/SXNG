@@ -3,7 +3,7 @@ use std::{
     ffi::c_void,
     mem::ManuallyDrop,
     ops::Range,
-    ptr,
+    ptr, slice,
     sync::{Arc, Mutex},
 };
 
@@ -36,8 +36,10 @@ struct GraphicsWriteSpan {
 #[link(name = "xmem", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SxngCaptureGraphicsWriteRange(address: usize, bytes: usize, out: *mut u64) -> i32;
+    fn SxngCaptureGraphicsValue(address: usize, bytes: usize, out: *mut u64) -> i32;
     fn SxngCancelGraphicsWriteRange(token: u64) -> i32;
     fn SxngValidateGraphicsWriteCapture(token: u64) -> i32;
+    fn SxngPublishGraphicsValue(token: u64, value: u64) -> i32;
     fn SxngPublishGraphicsWriteRange(
         token: u64,
         spans: *const GraphicsWriteSpan,
@@ -49,8 +51,20 @@ struct Capture(Option<u64>);
 
 impl Capture {
     fn new(address: usize, bytes: usize) -> Result<Self, i32> {
+        Self::with(address, bytes, SxngCaptureGraphicsWriteRange)
+    }
+
+    fn value(address: usize, bytes: usize) -> Result<Self, i32> {
+        Self::with(address, bytes, SxngCaptureGraphicsValue)
+    }
+
+    fn with(
+        address: usize,
+        bytes: usize,
+        capture: unsafe extern "system" fn(usize, usize, *mut u64) -> i32,
+    ) -> Result<Self, i32> {
         let mut token = 0;
-        let status = unsafe { SxngCaptureGraphicsWriteRange(address, bytes, &mut token) };
+        let status = unsafe { capture(address, bytes, &mut token) };
         if status != S_OK {
             return Err(status);
         }
@@ -65,6 +79,12 @@ impl Capture {
             data,
         };
         let status = unsafe { SxngPublishGraphicsWriteRange(token, &span, 1) };
+        if status == S_OK { Ok(()) } else { Err(status) }
+    }
+
+    fn publish_value(&mut self, value: u64) -> Result<(), i32> {
+        let token = self.0.take().ok_or(E_INVALIDARG)?;
+        let status = unsafe { SxngPublishGraphicsValue(token, value) };
         if status == S_OK { Ok(()) } else { Err(status) }
     }
 }
@@ -422,10 +442,44 @@ fn tracked_buffer(bytes: u64, memory: MemoryClass) -> ResourceDesc {
 }
 
 pub(super) struct PendingWrite {
-    pub resource: ResourceId,
+    resource: Option<ResourceId>,
     pub guest: Range<usize>,
     pub point: CompletionPoint,
     token: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct ValueWrite {
+    address: usize,
+    bytes: usize,
+    source: ValueSource,
+}
+
+#[derive(Clone)]
+enum ValueSource {
+    Literal(u64),
+    Timestamp(ID3D12QueryHeap, u32),
+}
+
+impl ValueWrite {
+    pub(super) fn new(address: usize, bytes: usize, value: u64) -> Option<Self> {
+        (matches!(bytes, 4 | 8)
+            && address.is_multiple_of(bytes)
+            && resource::graphics_readable_range(address, bytes))
+        .then_some(Self {
+            address,
+            bytes,
+            source: ValueSource::Literal(value),
+        })
+    }
+
+    pub(super) fn use_timestamp(&mut self, heap: ID3D12QueryHeap, index: u32) {
+        self.source = ValueSource::Timestamp(heap, index);
+    }
+
+    fn range(&self) -> Range<usize> {
+        self.address..self.address + self.bytes
+    }
 }
 
 pub(super) fn can_publish(point: CompletionPoint, pending: &[PendingWrite]) -> bool {
@@ -499,8 +553,16 @@ fn subtract(ranges: &mut Vec<ByteRange>, blocked: ByteRange) {
 pub(super) fn plan<'a>(
     uses: impl Iterator<Item = &'a ShadowUse>,
     staged_reads: impl Iterator<Item = Range<usize>>,
+    values: &[ValueWrite],
     pending: &[PendingWrite],
 ) -> Result<Vec<ShadowPlan>, i32> {
+    if values.iter().any(|write| {
+        pending
+            .iter()
+            .any(|active| active.resource.is_some() && overlaps(&write.range(), &active.guest))
+    }) {
+        return Err(E_INVALIDARG);
+    }
     let mut plans = BTreeMap::<ResourceId, ShadowPlan>::new();
     for usage in uses {
         let plan = plans.entry(usage.shadow.id).or_insert_with(|| ShadowPlan {
@@ -518,6 +580,12 @@ pub(super) fn plan<'a>(
     for plan in &mut plans {
         normalize(&mut plan.uploads);
         normalize(&mut plan.writes);
+        if plan.uploads.iter().any(|&range| {
+            let guest = plan.shadow.guest_range(range);
+            values.iter().any(|write| overlaps(&guest, &write.range()))
+        }) {
+            return Err(E_INVALIDARG);
+        }
     }
     for (index, plan) in plans.iter().enumerate() {
         for &written in &plan.writes {
@@ -542,6 +610,7 @@ pub(super) fn plan<'a>(
                     .iter()
                     .any(|&range| overlaps(&plan.shadow.guest_range(range), &staged))
             })
+            || values.iter().any(|write| overlaps(&write.range(), &staged))
         {
             return Err(E_INVALIDARG);
         }
@@ -556,7 +625,7 @@ pub(super) fn plan<'a>(
             {
                 continue;
             }
-            if plan.shadow.id != active.resource {
+            if Some(plan.shadow.id) != active.resource {
                 return Err(E_INVALIDARG);
             }
             let offset = active
@@ -653,13 +722,52 @@ impl NativeList {
     }
 }
 
+struct TimestampResults {
+    native: ID3D12Resource,
+    count: usize,
+}
+
+impl TimestampResults {
+    fn map(&self) -> Result<MappedTimestamps<'_>, i32> {
+        let mut data = ptr::null_mut::<c_void>();
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: self.count * size_of::<u64>(),
+        };
+        unsafe { self.native.Map(0, Some(&range), Some(&mut data)) }
+            .map_err(|error| error.code().0)?;
+        let data = data.cast::<u64>();
+        if data.is_null() || !data.is_aligned() {
+            unsafe { self.native.Unmap(0, Some(&D3D12_RANGE::default())) };
+            return Err(E_FAIL);
+        }
+        Ok(MappedTimestamps {
+            native: &self.native,
+            values: unsafe { slice::from_raw_parts(data, self.count) },
+        })
+    }
+}
+
+struct MappedTimestamps<'a> {
+    native: &'a ID3D12Resource,
+    values: &'a [u64],
+}
+
+impl Drop for MappedTimestamps<'_> {
+    fn drop(&mut self) {
+        unsafe { self.native.Unmap(0, Some(&D3D12_RANGE::default())) };
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Transfers {
     uploads: Vec<Upload>,
     downloads: Vec<Download>,
+    values: Vec<(ValueWrite, Capture)>,
     prelude: Option<NativeList>,
     prelude_ids: Option<(AllocatorId, ListId)>,
     tail: Option<NativeList>,
+    timestamps: Option<TimestampResults>,
     reused: Vec<u64>,
 }
 
@@ -670,8 +778,17 @@ impl Transfers {
         native_kind: D3D12_COMMAND_LIST_TYPE,
         kind: QueueKind,
         plans: Vec<ShadowPlan>,
+        values: Vec<ValueWrite>,
     ) -> Result<Self, i32> {
         let mut transfers = Self::default();
+        transfers
+            .values
+            .try_reserve_exact(values.len())
+            .map_err(|_| E_OUTOFMEMORY)?;
+        for value in values {
+            let capture = Capture::value(value.address, value.bytes)?;
+            transfers.values.push((value, capture));
+        }
         if let Err(error) = transfers.prepare_inner(tracker, host, native_kind, kind, plans) {
             transfers.release(tracker);
             return Err(error);
@@ -792,7 +909,7 @@ impl Transfers {
     }
 
     pub(super) fn write_count(&self) -> usize {
-        self.downloads.len()
+        self.downloads.len() + self.values.len()
     }
 
     pub(super) fn refresh(&self) -> Result<(), i32> {
@@ -818,12 +935,27 @@ impl Transfers {
         if plan.len() != self.downloads.len() || plan.len() != tickets.len() {
             return Err(E_INVALIDARG);
         }
-        if plan.is_empty() {
+        let queries = self
+            .values
+            .iter()
+            .filter_map(|(write, _)| match &write.source {
+                ValueSource::Timestamp(heap, index) => Some((heap, *index)),
+                ValueSource::Literal(_) => None,
+            });
+        let query_count = queries.clone().count();
+        if plan.is_empty() && query_count == 0 {
             return Ok(());
         }
         let tail = NativeList::new(host, kind)?;
-        let enhanced: ID3D12GraphicsCommandList7 =
-            tail.list.cast().map_err(|error| error.code().0)?;
+        let enhanced = if plan.is_empty() {
+            None
+        } else {
+            Some(
+                tail.list
+                    .cast::<ID3D12GraphicsCommandList7>()
+                    .map_err(|error| error.code().0)?,
+            )
+        };
         for ((copy, ticket), download) in plan.iter().zip(tickets).zip(&mut self.downloads) {
             if copy.copy != download.copy() || ticket.destination() != download.id {
                 return Err(E_INVALIDARG);
@@ -854,7 +986,7 @@ impl Transfers {
                     access = D3D12_BARRIER_ACCESS_COMMON;
                 }
                 buffer_barrier(
-                    &enhanced,
+                    enhanced.as_ref().ok_or(E_INVALIDARG)?,
                     &download.shadow.native,
                     sync,
                     access,
@@ -873,6 +1005,34 @@ impl Transfers {
             };
             download.ticket = Some(*ticket);
         }
+        if query_count != 0 {
+            let bytes = query_count
+                .checked_mul(size_of::<u64>())
+                .ok_or(E_OUTOFMEMORY)?;
+            let native = buffer(
+                host,
+                bytes as u64,
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            for (offset, (heap, index)) in queries.enumerate() {
+                unsafe {
+                    tail.list.ResolveQueryData(
+                        heap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        index,
+                        1,
+                        &native,
+                        (offset * size_of::<u64>()) as u64,
+                    );
+                }
+            }
+            self.timestamps = Some(TimestampResults {
+                native,
+                count: query_count,
+            });
+        }
         unsafe { tail.list.Close() }.map_err(|error| error.code().0)?;
         self.tail = Some(tail);
         Ok(())
@@ -880,10 +1040,16 @@ impl Transfers {
 
     pub(super) fn append_pending(&self, point: CompletionPoint, pending: &mut Vec<PendingWrite>) {
         pending.extend(self.downloads.iter().map(|download| PendingWrite {
-            resource: download.shadow.id,
+            resource: Some(download.shadow.id),
             guest: download.shadow.guest_range(download.range),
             point,
             token: download.capture.0.unwrap(),
+        }));
+        pending.extend(self.values.iter().map(|(value, capture)| PendingWrite {
+            resource: None,
+            guest: value.range(),
+            point,
+            token: capture.0.unwrap(),
         }));
     }
 
@@ -898,7 +1064,26 @@ impl Transfers {
                 outcome = PublicationOutcome::Failed;
             }
         }
-        let result = if self.downloads.is_empty() {
+        {
+            let timestamps = self
+                .timestamps
+                .as_ref()
+                .and_then(|results| results.map().ok());
+            let mut samples = timestamps
+                .as_ref()
+                .into_iter()
+                .flat_map(|mapped| mapped.values);
+            for (write, capture) in &mut self.values {
+                let value = match &write.source {
+                    ValueSource::Literal(value) => Some(*value),
+                    ValueSource::Timestamp(..) => samples.next().copied(),
+                };
+                if value.is_none_or(|value| capture.publish_value(value).is_err()) {
+                    outcome = PublicationOutcome::Failed;
+                }
+            }
+        }
+        let result = if self.write_count() == 0 {
             Ok(())
         } else {
             tracker

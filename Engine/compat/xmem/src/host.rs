@@ -1,11 +1,18 @@
 use std::{ptr, sync::OnceLock};
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_ADDRESS, ERROR_NOT_SUPPORTED, GetLastError, INVALID_HANDLE_VALUE},
-    System::Memory::{
-        MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-        MemoryRegionInfo, PAGE_NOACCESS, PAGE_READWRITE, QueryVirtualMemoryInformation,
-        VirtualAlloc, VirtualFree, VirtualQuery, WIN32_MEMORY_REGION_INFORMATION,
+    Foundation::{
+        E_FAIL, E_INVALIDARG, ERROR_INVALID_ADDRESS, ERROR_NOT_SUPPORTED, GetLastError,
+        INVALID_HANDLE_VALUE,
+    },
+    System::{
+        Diagnostics::Debug::WriteProcessMemory,
+        Memory::{
+            MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_BASIC_INFORMATION, MemoryRegionInfo, PAGE_NOACCESS, PAGE_READWRITE,
+            QueryVirtualMemoryInformation, VirtualAlloc, VirtualFree, VirtualQuery,
+            WIN32_MEMORY_REGION_INFORMATION,
+        },
     },
 };
 
@@ -139,6 +146,44 @@ pub(super) fn free_span(address: usize) -> Option<(usize, usize)> {
     let base = info.BaseAddress.addr();
     let end = base.checked_add(info.RegionSize)?;
     (base..end).contains(&address).then_some((base, end))
+}
+
+pub(super) fn write_private_value(
+    address: usize,
+    bytes: usize,
+    allocation_base: usize,
+    value: u64,
+) -> Result<(), i32> {
+    let info = memory_information(address).ok_or(E_INVALIDARG)?;
+    let end = info
+        .BaseAddress
+        .addr()
+        .checked_add(info.RegionSize)
+        .ok_or(E_INVALIDARG)?;
+    if info.State != MEM_COMMIT
+        || info.Type != MEM_PRIVATE
+        || info.AllocationBase.addr() != allocation_base
+        || info.Protect != PAGE_READWRITE
+        || address.checked_add(bytes).is_none_or(|stop| stop > end)
+    {
+        return Err(E_INVALIDARG);
+    }
+    let value = value.to_le_bytes();
+    let mut written = 0;
+    let status = unsafe {
+        WriteProcessMemory(
+            INVALID_HANDLE_VALUE,
+            ptr::with_exposed_provenance_mut(address),
+            value.as_ptr().cast(),
+            bytes,
+            &mut written,
+        )
+    };
+    if status != 0 && written == bytes {
+        Ok(())
+    } else {
+        Err(E_FAIL)
+    }
 }
 
 pub(super) fn is_committed_view(mut address: usize, end: usize, base: usize) -> bool {
