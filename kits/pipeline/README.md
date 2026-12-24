@@ -4,7 +4,7 @@ This kit loads `sxng_pipeline.dll` and drives its exported ABI with a synthetic 
 
 ## Reproduction
 
-From the laboratory root, on Windows x64 with rustup, the MSVC linker, the system D3D12 runtime and `D3DCompiler_47.dll`, build the product engine and pass its Release directory:
+From the laboratory root, on Windows x64 with rustup, the MSVC linker, the system D3D12 runtime and `D3DCompiler_47.dll`, build the product engine and pass its Release directory. Mesh cases use `dxc.exe` with `dxil.dll` from the newest Windows SDK under `Program Files (x86)/Windows Kits/10/bin`, or the path in `SXNG_DXC`:
 
 ```powershell
 ./kits/pipeline/check.ps1 -PipelineBin $release -Warp
@@ -24,9 +24,10 @@ From the laboratory root, on Windows x64 with rustup, the MSVC linker, the syste
 | K05 | An unknown subobject, duplicates, a truncated stream, stream output, nine render targets, an undefined topology, invalid stage combinations, a foreign shader container, a missing or corrupt root signature, an input layout that does not match the vertex shader and a root signature without the compute shader's UAV each return the documented HRESULT, phase and subobject. The factory remains usable. |
 | K06 | Binding checks reject an unbounded range starting at the heap end and a view past it with `E_BOUNDS` and the range index, and reject wrong constant counts, a misaligned root CBV, missing, duplicate and mismatched parameters, and an unknown parameter with `E_INVALIDARG`. |
 | K07 | A vertex and pixel interface with four user-data values each, a pixel static sampler, a root CBV and an SRV table produces the documented parameter order, registers, spaces, visibilities and flags; a short buffer reports the required size. Shaders that read those registers draw the expected pixels through the built root signature. A compute interface with directly indexed heaps sets both heap flags. Repeated, mixed and unknown stages, excess user data, unknown view kinds and an interface over the DWORD budget return the documented phase and parameter. |
+| K08 | When DXC and mesh shaders are available, a mesh pipeline and an amplification pipeline built from the shader interface contract fill the target with the colour from the mesh stage's user data and, for amplification, the payload. Their identities differ, their root parameters carry amplification, mesh and pixel visibility, and a stream without a topology is accepted for mesh pipelines. A mesh pipeline with an input layout and an amplification stage without a mesh stage are rejected. The case reports `skip` with its reason when either prerequisite is missing. |
 
 `COST` reports the median duration of 20 graphics pipeline creations without a cache and 20 creations that load the cached blob. Compare builds only on the same adapter and driver after measuring A/A variation in separate processes.
 
 ## Limitations
 
-FXC compiles shader model 5.1, so mesh and amplification pipelines are not exercised. Driver rejection is produced with a synthetic blob; a real driver update requires a separate run.
+Driver rejection is produced with a synthetic blob; a real driver update requires a separate run.

@@ -730,3 +730,135 @@ pub fn describe_root(blob: &[u8]) -> Result<RootLayout> {
         samplers,
     })
 }
+
+impl Gpu {
+    pub fn mesh_tier(&self) -> i32 {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let supported = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32,
+            )
+        };
+        if supported.is_ok() {
+            options.MeshShaderTier.0
+        } else {
+            0
+        }
+    }
+
+    pub fn render_mesh(
+        &mut self,
+        pipeline: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        bind: impl Fn(&ID3D12GraphicsCommandList),
+    ) -> Result<Vec<u8>> {
+        let target_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(TARGET),
+            Height: TARGET,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let target = self.committed(
+            D3D12_HEAP_TYPE_DEFAULT,
+            &target_desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            None,
+        )?;
+        let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0;
+        unsafe {
+            self.device.GetCopyableFootprints(
+                &target_desc,
+                0,
+                1,
+                0,
+                Some(&mut layout),
+                None,
+                None,
+                Some(&mut total),
+            )
+        };
+        let readback = self.committed(
+            D3D12_HEAP_TYPE_READBACK,
+            &buffer_desc(total, D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )?;
+        let targets = self.heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false)?;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&target, None, targets.cpu(0))
+        };
+        self.submit(|list| unsafe {
+            let mesh: ID3D12GraphicsCommandList6 = list.cast()?;
+            list.ClearRenderTargetView(targets.cpu(0), &[0.0; 4], None);
+            list.SetGraphicsRootSignature(root);
+            list.SetPipelineState(pipeline);
+            bind(list);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: TARGET as f32,
+                Height: TARGET as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: TARGET as i32,
+                bottom: TARGET as i32,
+            }]);
+            let handle = targets.cpu(0);
+            list.OMSetRenderTargets(1, Some(&handle), false, None);
+            mesh.DispatchMesh(1, 1, 1);
+            list.ResourceBarrier(&[transition(
+                &target,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyTextureRegion(
+                &location(&readback, Some(layout)),
+                0,
+                0,
+                0,
+                &location(&target, None),
+                None,
+            );
+            Ok(())
+        })?;
+        let mut pixels = vec![0u8; (TARGET * TARGET * 4) as usize];
+        unsafe {
+            let mut mapped = ptr::null_mut();
+            readback.Map(
+                0,
+                Some(&D3D12_RANGE {
+                    Begin: 0,
+                    End: total as usize,
+                }),
+                Some(&mut mapped),
+            )?;
+            for (row, line) in pixels
+                .as_chunks_mut::<{ (TARGET * 4) as usize }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let source = mapped
+                    .cast::<u8>()
+                    .add(layout.Offset as usize + row * layout.Footprint.RowPitch as usize);
+                ptr::copy_nonoverlapping(source, line.as_mut_ptr(), line.len());
+            }
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+        Ok(pixels)
+    }
+}

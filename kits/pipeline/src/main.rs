@@ -1225,6 +1225,213 @@ fn interface_case(api: &Api, gpu: &mut Gpu) -> Result<()> {
     Ok(())
 }
 
+fn locate_dxc() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("SXNG_DXC").map(PathBuf::from) {
+        return path.is_file().then_some(path);
+    }
+    let root = PathBuf::from(env::var_os("ProgramFiles(x86)")?).join("Windows Kits/10/bin");
+    let mut versions: Vec<PathBuf> = fs::read_dir(root)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path().join("x64/dxc.exe")))
+        .filter(|path| path.is_file())
+        .collect();
+    versions.sort();
+    versions.pop()
+}
+
+fn dxc(compiler: &Path, source: &Path, entry: &str, profile: &str) -> Result<Vec<u8>> {
+    let output = env::current_dir()?.join(format!("{entry}.dxil"));
+    let status = std::process::Command::new(compiler)
+        .args(["-nologo", "-T", profile, "-E", entry, "-Fo"])
+        .arg(&output)
+        .arg(source)
+        .output()
+        .with_context(|| format!("run {}", compiler.display()))?;
+    ensure!(
+        status.status.success(),
+        "dxc {entry}: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let code = fs::read(&output)?;
+    fs::remove_file(&output)?;
+    ensure!(
+        code.starts_with(b"DXBC"),
+        "dxc {entry}: unexpected container"
+    );
+    Ok(code)
+}
+
+fn verify_fill(pixels: &[u8], expected: [u8; 4]) -> Result<()> {
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        ensure!(
+            *pixel == expected,
+            "pixel {index} {pixel:?} expected {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+fn mesh_case(api: &Api, gpu: &mut Gpu) -> Result<()> {
+    let Some(compiler) = locate_dxc() else {
+        println!("K08 mesh=skip reason=dxc-unavailable");
+        return Ok(());
+    };
+    let tier = gpu.mesh_tier();
+    if tier == 0 {
+        println!("K08 mesh=skip reason=mesh-shaders-unsupported");
+        return Ok(());
+    }
+    let source = env::current_dir()?.join("mesh.hlsl");
+    fs::write(&source, include_str!("mesh.hlsl"))?;
+    let amplification = dxc(&compiler, &source, "amplify", "as_6_5")?;
+    let direct = dxc(&compiler, &source, "direct", "ms_6_5")?;
+    let amplified = dxc(&compiler, &source, "amplified", "ms_6_5")?;
+    let pixel = dxc(&compiler, &source, "shade", "ps_6_5")?;
+    fs::remove_file(&source)?;
+
+    let stage = |stage: u32, user_data: u32| StageInterface {
+        stage,
+        user_data,
+        sampler_count: 0,
+        reserved: 0,
+        samplers: std::ptr::null(),
+    };
+    let direct_stages = [stage(25, 4), stage(2, 0)];
+    let amplified_stages = [stage(24, 0), stage(25, 4), stage(2, 0)];
+    let (code, direct_root, _, diagnostic) =
+        api.build_root(&interface_desc(&direct_stages, &[], 0), 4096);
+    ensure!(code == S_OK, "mesh root {code:#010x} {diagnostic:?}");
+    let (code, amplified_root, _, diagnostic) =
+        api.build_root(&interface_desc(&amplified_stages, &[], 0), 4096);
+    ensure!(
+        code == S_OK,
+        "amplification root {code:#010x} {diagnostic:?}"
+    );
+    let layout = gpu::describe_root(&amplified_root)?;
+    let visibilities: Vec<i32> = layout
+        .parameters
+        .iter()
+        .map(|parameter| parameter.4)
+        .collect();
+    ensure!(
+        visibilities
+            == [
+                D3D12_SHADER_VISIBILITY_AMPLIFICATION.0,
+                D3D12_SHADER_VISIBILITY_MESH.0,
+                D3D12_SHADER_VISIBILITY_PIXEL.0
+            ],
+        "mesh visibilities {visibilities:?}"
+    );
+
+    let factory = api.factory(&gpu.device, None)?;
+    let base = Stream::default()
+        .with(stream::BLEND, stream::default_blend())
+        .with(stream::DEPTH_STENCIL1, stream::no_depth())
+        .with(stream::TARGETS, stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM));
+    let typed = Stream::default()
+        .with(stream::BLEND, stream::default_blend())
+        .with(stream::DEPTH_STENCIL1, stream::no_depth())
+        .with(stream::TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+        .with(stream::TARGETS, stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM));
+    let request = |root: &[u8], amplify: &[u8], mesh: &[u8], state: &Stream| {
+        let mut request = GraphicsRequest::new(root, &[], &pixel, &state.words);
+        request.amplification = Blob::of(amplify);
+        request.mesh = Blob::of(mesh);
+        request
+    };
+    let untyped = factory.graphics(&request(&direct_root, &[], &direct, &base));
+    let untyped_code = untyped.code;
+    drop(untyped);
+    let tint = [1.0f32, 0.2, 0.0, 1.0];
+    let mut identities = Vec::new();
+    for (name, root, amplify, mesh, mesh_parameter, count, expected) in [
+        (
+            "direct",
+            &direct_root,
+            &[][..],
+            &direct,
+            0u32,
+            2u32,
+            [255u8, 51, 0, 255],
+        ),
+        (
+            "amplified",
+            &amplified_root,
+            &amplification[..],
+            &amplified,
+            1,
+            3,
+            [255, 153, 0, 255],
+        ),
+    ] {
+        let outcome = factory.graphics(&request(root, amplify, mesh, &typed));
+        let pipeline = match outcome.pipeline {
+            Some(pipeline) if outcome.code == S_OK => pipeline,
+            _ => bail!(
+                "{name} mesh pipeline {:#010x} {:?}",
+                outcome.code,
+                outcome.diagnostic
+            ),
+        };
+        identities.push(outcome.result.identity);
+        let bindings: Vec<Binding> = (0..count)
+            .map(|parameter| {
+                let values = if parameter == mesh_parameter { 4 } else { 1 };
+                Binding::new(parameter, BIND_CONSTANTS, values, 0)
+            })
+            .collect();
+        let (code, diagnostic) = pipeline.check(&bindings, HEAP, 0);
+        ensure!(code == S_OK, "{name} bindings {code:#010x} {diagnostic:?}");
+        let pixels = gpu.render_mesh(&pipeline.state()?, &pipeline.root()?, |list| unsafe {
+            list.SetGraphicsRoot32BitConstants(mesh_parameter, 4, tint.as_ptr().cast(), 0);
+        })?;
+        verify_fill(&pixels, expected).with_context(|| name.to_string())?;
+    }
+    ensure!(identities[0] != identities[1], "mesh identities collide");
+
+    let elements = elements();
+    let with_layout = Stream::default()
+        .with(stream::INPUT_LAYOUT, gpu::input_layout(&elements))
+        .with(stream::TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+        .with(stream::TARGETS, stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM));
+    let outcome = factory.graphics(&request(&direct_root, &[], &direct, &with_layout));
+    ensure!(outcome.pipeline.is_none(), "mesh with input layout created");
+    expect(
+        outcome.code,
+        outcome.diagnostic,
+        E_INVALIDARG,
+        PHASE_STATE,
+        "mesh input layout",
+    )?;
+    ensure!(
+        outcome.diagnostic.subobject == stream::INPUT_LAYOUT,
+        "mesh input layout subobject"
+    );
+    let mut orphan = request(&amplified_root, &amplification, &[], &typed);
+    orphan.vs = Blob::of(&pixel);
+    let outcome = factory.graphics(&orphan);
+    ensure!(
+        outcome.pipeline.is_none(),
+        "amplification without mesh created"
+    );
+    expect(
+        outcome.code,
+        outcome.diagnostic,
+        E_INVALIDARG,
+        PHASE_SHADER,
+        "amplification without mesh",
+    )?;
+    ensure!(
+        outcome.diagnostic.subobject == 24,
+        "amplification subobject {}",
+        outcome.diagnostic.subobject
+    );
+    println!(
+        "K08 mesh=pass tier={tier:#x} direct=pass amplified=pass undefined-topology={untyped_code:#010x} errors=2"
+    );
+    Ok(())
+}
+
 fn run(directory: PathBuf, warp: bool) -> Result<()> {
     let api = Api::load(&directory)?;
     let mut gpu = Gpu::open(warp)?;
@@ -1239,6 +1446,7 @@ fn run(directory: PathBuf, warp: bool) -> Result<()> {
     errors_case(&api, &gpu, &programs)?;
     bindings_case(&api, &gpu, &programs)?;
     interface_case(&api, &mut gpu)?;
+    mesh_case(&api, &mut gpu)?;
     cost_case(&api, &gpu, &programs, &timing)
 }
 
