@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat-abi"))
 import check_gpu_readback as fixture
-from check_abi import PTR, U32
+from check_abi import PTR, U32, U64, bind
 from check_device import method
 
 views = fixture.views
@@ -34,14 +34,32 @@ class MappedIndices(fixture.GuestMemory):
     COVERAGE = COUNT * 2
 
 
+class CommittedIndices:
+    COVERAGE = COUNT * 2
+
+    def __init__(self, test):
+        self.test = test
+        allocate = bind(test.modules[0], "XMemVirtualAlloc", PTR, PTR, c.c_size_t, U32, U64, U32)
+        self.address = allocate(None, self.COVERAGE, 0x3000, 3, 4)
+        test.assertTrue(self.address)
+        test.addCleanup(lambda: test.assertTrue(fixture.memory.WIN32.VirtualFree(self.address, 0, 0x8000)))
+        self.expected = b""
+
+    def contents(self):
+        return c.string_at(self.address, self.COVERAGE)
+
+    def assert_unchanged(self):
+        self.test.assertEqual(self.contents(), self.expected)
+
+
 class TypedBufferCheck(fixture.GpuReadback):
     def typed_reads_each_index_from_a_copy_of_the_placed_view(self):
-        for first in (0, 1):
-            with self.subTest(first=first):
-                self.read_indices(first)
+        for memory_type in (MappedIndices, CommittedIndices):
+            for first in (0, 1):
+                with self.subTest(memory=memory_type.__name__, first=first):
+                    self.read_indices(memory_type(self), first)
 
-    def read_indices(self, first):
-        guest = MappedIndices(self)
+    def read_indices(self, guest, first):
         pattern = [((index * 23173) ^ 0xA65B) & 0xFFFF for index in range(COUNT)]
         prefix = struct.pack(f"<{COUNT}H", *pattern)
         c.memmove(guest.address, prefix, len(prefix))
