@@ -66,4 +66,4 @@ The registry is not synchronized internally. Its owner, the graphics device adap
 
 The kit covers Windows header constants and input layouts, validation and registry errors, capability results, a synthetic two-level scene traced with inline ray queries against a CPU reference, unknown and masked instances, compaction through the emitted size, clone copies and in-place updates, procedural boxes, and release during in-flight work.
 
-The console's own structure builder interface and its console-specific geometry formats are not connected yet. Ray dispatch state objects and indirect dispatch need their own cases.
+The [guest builder bridge](D3D12X-DEVICE.md#guest-acceleration-structures) covers the exported constructor, size queries, native geometry batches, clone copies and rehydration from the supplied descriptions. Console-specific geometry encodings, compact copies, ray dispatch state objects and indirect ray dispatch need their own cases.

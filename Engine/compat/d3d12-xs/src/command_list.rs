@@ -22,7 +22,8 @@ use windows::{
         D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
         D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, ID3D12GraphicsCommandList,
-        ID3D12GraphicsCommandList7, ID3D12PipelineState, ID3D12Resource,
+        ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList7, ID3D12PipelineState,
+        ID3D12Resource,
     },
     Win32::Graphics::Direct3D12::{D3D12_CLEAR_FLAGS, ID3D12DescriptorHeap},
     Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -468,6 +469,70 @@ unsafe extern "system" fn reset_x(
         return E_NOTIMPL;
     }
     unsafe { reset(this, allocator, pipeline) }
+}
+
+pub(super) struct DxrRecording<'a> {
+    pub(super) native: ID3D12GraphicsCommandList4,
+    recording: &'a mut Recording,
+}
+
+impl DxrRecording<'_> {
+    pub(super) fn hold(&self, resource: &ID3D12Resource) -> Result<(), i32> {
+        self.recording.allocator.hold_upload(resource)
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        device: &Device,
+        guest: usize,
+        length: usize,
+    ) -> Result<u64, i32> {
+        self.recording
+            .address_reads
+            .try_reserve(1)
+            .map_err(|_| windows_sys::Win32::Foundation::E_OUTOFMEMORY)?;
+        let read = AddressRead::new(device, guest, length)?;
+        let address = unsafe { read.resource.GetGPUVirtualAddress() };
+        self.hold(&read.resource)?;
+        self.recording.address_reads.push(read);
+        Ok(address)
+    }
+
+    pub(super) fn hold_inactive(
+        &self,
+        inactive: sxng_raytracing::host::Inactive,
+    ) -> Result<(), i32> {
+        self.recording.allocator.hold_inactive(inactive)
+    }
+}
+
+pub(super) unsafe fn record_dxr(
+    object: *const c_void,
+    parent: *mut Device,
+    work: impl FnOnce(&mut DxrRecording<'_>) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let table = object.cast::<*const Vtable<160>>();
+    if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
+        return Err(E_INVALIDARG);
+    }
+    let list = unsafe { &*object.cast::<List>() };
+    if list.parent.as_ptr() != parent
+        || !matches!(
+            list.guest.kind,
+            D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+        )
+    {
+        return Err(E_INVALIDARG);
+    }
+    let mut recording = list.recording.lock().map_err(|_| E_FAIL)?;
+    if recording.closed {
+        return Err(E_INVALIDARG);
+    }
+    let native = list.host.cast().map_err(|error| error.code().0)?;
+    work(&mut DxrRecording {
+        native,
+        recording: &mut recording,
+    })
 }
 
 pub(super) unsafe fn native_for_execution(

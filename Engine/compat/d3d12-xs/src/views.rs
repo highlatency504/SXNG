@@ -21,6 +21,7 @@ const TAG: u32 = u32::from_le_bytes(*b"vVIE");
 const CONSTANT: u32 = u32::from_le_bytes(*b"sCBV");
 const PLACED_BUFFER_SRV: u32 = u32::from_le_bytes(*b"pSRV");
 const BUFFER_VIEW: u32 = 1;
+const ACCELERATION_STRUCTURE_VIEW: u32 = 11;
 const TEXTURE2D_VIEW: u32 = 4;
 type Words = [u32; 10];
 type TargetWords = [u32; 6];
@@ -166,12 +167,12 @@ impl ViewBook {
         Some((source, *shapes.entries.get(index as usize)?))
     }
 
-    fn constant(&self, address: u64, size: u32) -> Option<ID3D12Resource> {
+    pub(super) fn buffer_at(&self, address: u64, size: u64) -> Option<ID3D12Resource> {
         let book = self.0.lock().ok()?;
         let (&start, id) = book.native.range(..=address).next_back()?;
         let source = &book.buffers.get(id)?.0;
         if source.heap == D3D12_HEAP_TYPE_READBACK
-            || (address - start).checked_add(u64::from(size))? > source.desc.Width
+            || (address - start).checked_add(size)? > source.desc.Width
         {
             return None;
         }
@@ -237,6 +238,7 @@ unsafe fn read_view_words(
         (BUFFER_VIEW, true) => (2, 9),
         (TEXTURE2D_VIEW, false) => (4, 8),
         (TEXTURE2D_VIEW, true) => (2, 4),
+        (ACCELERATION_STRUCTURE_VIEW, false) if null_resource => (4, 6),
         (dimension, false)
             if null_resource
                 && null_texture_fields(D3D12_SRV_DIMENSION(dimension as i32)).is_some() =>
@@ -429,7 +431,7 @@ impl Table {
             {
                 return None;
             }
-            let resource = device.views.constant(address, size)?;
+            let resource = device.views.buffer_at(address, u64::from(size))?;
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: address,
                 SizeInBytes: size,
@@ -439,6 +441,36 @@ impl Table {
             return Some(());
         }
         let (source, shape) = device.views.resolve(record)?;
+        if source.is_none()
+            && kind == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+            && let Shape::Shader(Some(words)) = shape
+            && words[1] == ACCELERATION_STRUCTURE_VIEW
+        {
+            if words[0] != 0 || !valid_mapping(words[2]) {
+                return None;
+            }
+            let guest = u64::from(words[4]) | (u64::from(words[5]) << 32);
+            let host = if guest == 0 {
+                0
+            } else {
+                let (host, holds) = super::bvh::structure_view(device, guest)?;
+                self.resources
+                    .extend(holds.iter().map(|block| block.buffer.clone()));
+                host
+            };
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(0),
+                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                Shader4ComponentMapping: words[2],
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                        Location: host,
+                    },
+                },
+            };
+            unsafe { device.host.CreateShaderResourceView(None, Some(&desc), at) };
+            return Some(());
+        }
         if source.is_none()
             && kind == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
             && let Shape::Shader(Some(words)) = shape

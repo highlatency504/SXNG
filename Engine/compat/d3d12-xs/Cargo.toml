@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 sxng-command-state = { path = "../command-state" }
 sxng-pipeline = { path = "../pipeline" }
+sxng-raytracing = { path = "../raytracing" }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader",
     "Win32_System_Memory", "Win32_System_SystemServices", "Win32_System_Threading",
