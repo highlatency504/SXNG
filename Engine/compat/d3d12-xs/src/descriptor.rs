@@ -31,6 +31,9 @@ use super::{
 
 const HEAP_IID: GUID = GUID::from_u128(0x8efb471d_616c_4f49_90f7_127bb763fa51);
 const STRIDES: [usize; 4] = [32, 16, 128, 128];
+pub(super) const SAMPLER: u32 = 1;
+pub(super) const RENDER_TARGETS: u32 = 2;
+pub(super) const DEPTH_STENCILS: u32 = 3;
 const SHADER_VISIBLE: u32 = 1;
 static HEAP_RANGES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
@@ -80,6 +83,32 @@ impl DescriptorHeaps {
         Some(())
     }
 
+    pub(super) fn write_sampler(&self, start: usize, record: [u32; 4]) -> Option<()> {
+        let heaps = self.entries();
+        if !(Range { start, count: 1 }).valid(&heaps, SAMPLER, STRIDES[SAMPLER as usize]) {
+            return None;
+        }
+        unsafe { ptr::with_exposed_provenance_mut::<[u32; 4]>(start).write(record) };
+        Some(())
+    }
+
+    pub(super) fn write_target(&self, start: usize, kind: u32, record: [u32; 8]) -> Option<()> {
+        let heaps = self.entries();
+        if !(Range { start, count: 1 }).valid(&heaps, kind, stride(kind)?) {
+            return None;
+        }
+        unsafe { ptr::with_exposed_provenance_mut::<[u32; 8]>(start).write_unaligned(record) };
+        Some(())
+    }
+
+    pub(super) fn read_target(&self, start: usize, kind: u32) -> Option<[u32; 8]> {
+        let heaps = self.entries();
+        if !(Range { start, count: 1 }).valid(&heaps, kind, stride(kind)?) {
+            return None;
+        }
+        Some(unsafe { ptr::with_exposed_provenance::<[u32; 8]>(start).read_unaligned() })
+    }
+
     fn entries(&self) -> MutexGuard<'_, BTreeMap<usize, Backing>> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -126,7 +155,7 @@ impl BoundHeap {
         }
         let heap = unsafe { &*object.cast::<Heap>() };
         if heap.parent.as_ptr() != parent
-            || heap.desc.kind != 0
+            || heap.desc.kind > SAMPLER
             || heap.desc.flags != SHADER_VISIBLE
         {
             return None;
@@ -135,12 +164,24 @@ impl BoundHeap {
         Some(Self(object.cast()))
     }
 
-    pub(super) fn records(&self, start: usize, count: usize) -> Option<Vec<[u32; 8]>> {
+    pub(super) fn is_sampler(&self) -> bool {
+        unsafe { (*self.0).desc.kind == SAMPLER }
+    }
+
+    pub(super) fn records<const N: usize>(
+        &self,
+        start: usize,
+        count: usize,
+    ) -> Option<Vec<[u32; N]>> {
         let heap = unsafe { &*self.0 };
+        let step = size_of::<[u32; N]>();
+        if stride(heap.desc.kind) != Some(step) {
+            return None;
+        }
         let _guard = unsafe { &*heap.parent.as_ptr() }.descriptors.entries();
         let offset = start.checked_sub(heap.start)?;
-        if !offset.is_multiple_of(32)
-            || (offset / 32).checked_add(count)? > heap.desc.count as usize
+        if !offset.is_multiple_of(step)
+            || (offset / step).checked_add(count)? > heap.desc.count as usize
         {
             return None;
         }
