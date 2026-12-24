@@ -1,0 +1,28 @@
+# SXNG first-frame laboratory
+
+This kit drives a synthetic first frame through the guest graphics ABI of the D3D12.X adapter and the presentation module. Each phase is a separate case, so the report shows which capabilities already work end to end and the exact entry point where integration stops.
+
+## Reproduction
+
+Build the product engine in Release with the presentation module and pass its output directory. The run needs Windows x64, a hardware D3D12 adapter, an interactive desktop and Python 3.13. Reserve the GPU before running.
+
+```powershell
+python -B kits/first-frame/check.py $release
+python -B kits/first-frame/check.py $release --require-frame
+```
+
+The default run passes when every available phase passes and lists each pending phase with the entry point that raised the unsupported-slot diagnostic `0xE0535801`. With `--require-frame`, a pending phase fails the run. Use it to accept the integrated first frame.
+
+The kit reuses the device, resource, descriptor and command helpers of [`kits/compat-abi`](../compat-abi/).
+
+## Phases
+
+| Phase | Workload | Acceptance |
+| --- | --- | --- |
+| F01 | A compute shader writes a 64x40 R8G8B8A8 pattern through a typed texture UAV on a guest direct list. | The texture copied to a readback buffer matches the pattern for every texel. |
+| F02 | A guest render target view clears the same kind of texture, then clears a rectangle with a second color. | Every texel matches the expected color. |
+| F03 | The presentation module creates a hidden window in the same process as the adapter. | Creation, the window handle and destruction succeed. |
+| F04 | The guest direct queue clears both halves of a texture, submits the list with an origin token and presents one full-surface 72-byte plane. | Every captured window RGB pixel matches the expected two-color result after the guest releases the source. Missing plane pointers and unsupported plane counts return explicit errors. |
+| F05 | The guest device creates a graphics pipeline from an empty description. | The call is implemented and rejects the description without creating an object. |
+
+F04 drives the queue entry point connected to the presentation module. F05 probes the separate requirement for graphics pipelines, translated shaders and render target binding.
