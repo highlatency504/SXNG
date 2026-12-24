@@ -6,7 +6,7 @@ The command-state component provides a device-scoped, platform-independent state
 
 A command-list-local state cache cannot validate transitions or hazards between lists that are reordered at submission. A single global state map updated during recording also cannot represent concurrently recorded lists. The selected design records operations per list and applies them in submission order against a transactional shadow of the touched device resources. The adapter retains the native list, queue, resource and fence objects and remains responsible for creating native commands. This boundary permits deterministic testing of the dependency model independently of GPU access.
 
-The product crate lives in `Engine/compat/command-state`. Its independent validation kit lives on the lab branch. Registration as a dependency in the graphics adapter is an integration step. The crate does not submit GPU commands itself.
+The product crate lives in `Engine/compat/command-state` and is a normal engine workspace member. Its independent validation kit lives on the lab branch. Registration as a dependency in the graphics adapter is an integration step. The crate does not submit GPU commands itself.
 
 ## Ownership and submission
 
