@@ -341,6 +341,24 @@ class EndToEndCheck(unittest.TestCase):
         message = self.failure("run", guest, "--state-dir", self.data, code=7, phase="load", runner=self.bare)
         self.assertIn("xmem.dll required by guest.dll was not found", message)
 
+    def test_e13_delayed_modules_are_reported_without_blocking_launch(self):
+        image = self.early_guest(self.compile(
+            "helper.dll", "module.c", "USE_MEMORY", "SKIP_MEMORY",
+            libraries=[self.output / "xmem.dll.lib", "delayimp.lib", "/DELAYLOAD:xmem.dll"],
+        ))
+        [module] = [item for item in self.link(image) if item["name"] == "xmem.dll"]
+        self.assertEqual((module["source"], module["delayed"], module["missingSymbols"]), ("compatibility", True, []))
+        [module] = [item for item in self.link(image, self.bare) if item["name"] == "xmem.dll"]
+        self.assertEqual((module["source"], module["delayed"]), ("missing", True))
+        message = self.failure("run", image, "--state-dir", self.data, code=10, phase="protocol", runner=self.bare)
+        self.assertIn("0x00000041", message)
+
+        [helper] = [item for item in self.link(image) if item["name"] == "helper.dll"]
+        self.assertFalse(helper["delayed"])
+        image.with_name("helper.dll").unlink()
+        message = self.failure("run", image, "--state-dir", self.data, code=7, phase="load", runner=self.bare)
+        self.assertNotIn("xmem.dll", message)
+
     def test_e12_damaged_link_tables_end_in_a_report(self):
         generator = random.Random(0xB05)
         directory = self.case / "damaged"

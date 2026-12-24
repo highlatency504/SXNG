@@ -19,6 +19,9 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
 __declspec(dllexport) int WINAPI sxng_lab_present(void) {
     int value = VALUE;
 #ifdef USE_MEMORY
+#ifdef SKIP_MEMORY
+    if (GetTickCount64() == 0)
+#endif
     value += XMemFreePhysicalPages(0, NULL);
 #endif
     return value;

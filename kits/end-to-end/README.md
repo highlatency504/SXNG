@@ -37,5 +37,6 @@ A failed phase ends the session with its number as marker and exit code, and its
 | E10 | A DLL guest resolves compatibility modules. |
 | E11 | Services without an implementation are listed as `E2E_PENDING`. |
 | E12 | Altered import and export tables end in a report or a structural error. |
+| E13 | Delay-loaded modules are reported and do not block launch. |
 
 `E2E_PENDING` lines are informative and never count as executed coverage. A passing run does not demonstrate GPU rendering, presentation, audio output, input devices, asynchronous streaming or transactional saves. Interaction uses a scripted file, and saves use exclusive file creation. When one of these services becomes available to guests, add its phase to `scene.c` and an exact check to `check.py`.
