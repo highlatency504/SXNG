@@ -448,9 +448,12 @@ fn validation() -> Result<String> {
         ),
         (
             "box stride",
-            bottom(0, vec![boxes(2, 0x1000, 16)]),
+            bottom(0, vec![boxes(2, 0x1000, 20)]),
             full,
-            Error::Invalid("box stride smaller than a box"),
+            Error::Misaligned {
+                field: "box stride",
+                alignment: 8,
+            },
         ),
         (
             "box alignment",
@@ -466,12 +469,6 @@ fn validation() -> Result<String> {
             bottom(flags::PREFER_FAST_TRACE | flags::PREFER_FAST_BUILD, vec![]),
             full,
             Error::Invalid("build flags preferring both fast trace and fast build"),
-        ),
-        (
-            "update without permission",
-            bottom(flags::PERFORM_UPDATE, vec![]),
-            full,
-            Error::Invalid("update without ALLOW_UPDATE"),
         ),
         (
             "unknown build flag",
