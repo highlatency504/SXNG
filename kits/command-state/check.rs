@@ -965,6 +965,195 @@ fn same_batch_readback_plans_actual_producers_and_whole_buffer_barrier() {
 }
 
 #[test]
+fn native_completion_does_not_publish_guest_memory() {
+    let mut device = DeviceState::<&str>::new().unwrap();
+    let producer = device.create_queue(QueueKind::Compute).unwrap();
+    let consumer = device.create_queue(QueueKind::Copy).unwrap();
+    let source = device
+        .register_resource(buffer(64, MemoryClass::Device, None))
+        .unwrap();
+    let destination = device
+        .register_resource(buffer(64, MemoryClass::Readback, None))
+        .unwrap();
+
+    let mut prepared = device
+        .prepare_with_readbacks(producer, &[], &[copy_readback(source, destination, 0, 0)])
+        .unwrap();
+    prepared.require_publication().unwrap();
+    prepared.require_publication().unwrap();
+    let receipt = prepared.commit_with_readbacks("staging");
+    let producer_signal = device.signal_point(producer).unwrap();
+    assert_eq!(
+        device.signal_visibility(&producer_signal),
+        Ok(SignalVisibility::Pending)
+    );
+    assert_eq!(
+        device.finish_publication(receipt.point, PublicationOutcome::Published),
+        Err(Error::InvalidCompletion)
+    );
+
+    device.wait_for(consumer, &producer_signal).unwrap();
+    let list = single_list(&mut device, QueueKind::Copy);
+    let consumer_point = submit(&mut device, consumer, list, "consumer");
+    let consumer_signal = device.signal_point(consumer).unwrap();
+    assert_eq!(consumer_signal.points().count(), 2);
+    assert_eq!(
+        device
+            .observe_completion(consumer, consumer_point.serial())
+            .unwrap(),
+        vec!["consumer"]
+    );
+    assert_eq!(
+        device.signal_visibility(&consumer_signal),
+        Ok(SignalVisibility::Pending)
+    );
+    assert_eq!(
+        device
+            .observe_completion(producer, receipt.point.serial())
+            .unwrap(),
+        vec!["staging"]
+    );
+    assert_eq!(
+        device.readback_status(receipt.readbacks[0]),
+        Ok(ReadbackStatus::Ready)
+    );
+    assert!(device.is_complete(receipt.point));
+    assert_eq!(device.release_queue(producer), Err(Error::QueueInFlight));
+    assert_eq!(
+        device
+            .prepare_with_readbacks(producer, &[], &[copy_readback(source, destination, 8, 0)])
+            .err(),
+        Some(Error::PublicationInFlight {
+            resource: destination,
+            previous: receipt.point,
+        })
+    );
+    let disjoint = device
+        .prepare_with_readbacks(producer, &[], &[copy_readback(source, destination, 8, 8)])
+        .unwrap();
+    drop(disjoint);
+    assert_eq!(
+        device.signal_visibility(&producer_signal),
+        Ok(SignalVisibility::Pending)
+    );
+    assert_eq!(
+        device.signal_visibility(&consumer_signal),
+        Ok(SignalVisibility::Pending)
+    );
+
+    device
+        .finish_publication(receipt.point, PublicationOutcome::Published)
+        .unwrap();
+    assert_eq!(
+        device.signal_visibility(&producer_signal),
+        Ok(SignalVisibility::Ready)
+    );
+    assert_eq!(
+        device.signal_visibility(&consumer_signal),
+        Ok(SignalVisibility::Ready)
+    );
+    assert_eq!(
+        device.finish_publication(receipt.point, PublicationOutcome::Published),
+        Err(Error::InvalidPublication)
+    );
+    let reusable = device
+        .prepare_with_readbacks(producer, &[], &[copy_readback(source, destination, 8, 0)])
+        .unwrap();
+    drop(reusable);
+    device.release_queue(producer).unwrap();
+    assert_eq!(
+        device.signal_visibility(&producer_signal),
+        Ok(SignalVisibility::Ready)
+    );
+}
+
+#[test]
+fn publication_failures_are_ordered_and_scoped_to_the_signal_frontier() {
+    let mut device = DeviceState::<()>::new().unwrap();
+    let queue = device.create_queue(QueueKind::Direct).unwrap();
+    let independent = device.create_queue(QueueKind::Direct).unwrap();
+    let source = device
+        .register_resource(buffer(64, MemoryClass::Device, None))
+        .unwrap();
+    let destination = device
+        .register_resource(buffer(64, MemoryClass::Readback, None))
+        .unwrap();
+
+    let mut abandoned = device
+        .prepare_with_readbacks(queue, &[], &[copy_readback(source, destination, 0, 0)])
+        .unwrap();
+    abandoned.require_publication().unwrap();
+    drop(abandoned);
+
+    let list = single_list(&mut device, QueueKind::Direct);
+    device.close_list(list).unwrap();
+    let mut ordinary = device.prepare_submission(queue, &[list]).unwrap();
+    assert_eq!(
+        ordinary.require_publication(),
+        Err(Error::InvalidPublication)
+    );
+    let ordinary_point = ordinary.commit(());
+    let ordinary_signal = device.signal_point(queue).unwrap();
+    device
+        .observe_completion(queue, ordinary_point.serial())
+        .unwrap();
+    assert_eq!(
+        device.signal_visibility(&ordinary_signal),
+        Ok(SignalVisibility::Ready)
+    );
+
+    let mut first = device
+        .prepare_with_readbacks(queue, &[], &[copy_readback(source, destination, 0, 0)])
+        .unwrap();
+    first.require_publication().unwrap();
+    let first = first.commit_with_readbacks(()).point;
+    let first_signal = device.signal_point(queue).unwrap();
+
+    let mut second = device
+        .prepare_with_readbacks(queue, &[], &[copy_readback(source, destination, 8, 8)])
+        .unwrap();
+    second.require_publication().unwrap();
+    let second = second.commit_with_readbacks(()).point;
+    let second_signal = device.signal_point(queue).unwrap();
+    device.observe_completion(queue, second.serial()).unwrap();
+
+    device
+        .finish_publication(second, PublicationOutcome::Failed)
+        .unwrap();
+    assert_eq!(
+        device.signal_visibility(&second_signal),
+        Ok(SignalVisibility::Pending)
+    );
+    assert_eq!(
+        device.signal_visibility(&ordinary_signal),
+        Ok(SignalVisibility::Ready)
+    );
+    device
+        .finish_publication(first, PublicationOutcome::Published)
+        .unwrap();
+    assert_eq!(
+        device.signal_visibility(&first_signal),
+        Ok(SignalVisibility::Ready)
+    );
+    assert_eq!(
+        device.signal_visibility(&second_signal),
+        Ok(SignalVisibility::PublicationFailed(second))
+    );
+
+    let own_signal = device.signal_point(independent).unwrap();
+    assert_eq!(
+        device.signal_visibility(&own_signal),
+        Ok(SignalVisibility::Ready)
+    );
+    device.wait_for(independent, &second_signal).unwrap();
+    let dependent_signal = device.signal_point(independent).unwrap();
+    assert_eq!(
+        device.signal_visibility(&dependent_signal),
+        Ok(SignalVisibility::PublicationFailed(second))
+    );
+}
+
+#[test]
 fn readback_cross_queue_disjoint_and_overlap_require_distinct_dependencies() {
     let mut device = DeviceState::<()>::new().unwrap();
     let producer = device.create_queue(QueueKind::Compute).unwrap();

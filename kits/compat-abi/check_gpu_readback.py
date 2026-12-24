@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import check_views as views
+import check_xmem as memory
 from check_abi import HR, OUT, PTR, U32, U64, bind
 from check_device import COMMAND_ALLOCATOR, COMMAND_QUEUE, FENCE, XBOX_GRAPHICS_LIST6, ListDescX, QueueDesc, method
 from check_gpu_copy import Range
@@ -55,6 +56,77 @@ def reference_values(seeds, iterations, salt):
     return struct.pack(f"<{LANES}I", *result)
 
 
+class GuestPublication:
+    COVERAGE = 1024
+    GUARD = 16
+    OFFSETS = (16, 544)
+
+    def __init__(self, test):
+        self.test = test
+        memory.XMEM = test.modules[0]
+        self.capture, self.publish, self.cancel = memory.writeback_functions()
+        self.token = None
+        self.base = memory.reserve_graphics(2)
+        test.addCleanup(lambda: test.assertTrue(memory.release_placeholder(self.base, 2)))
+        self.pages = memory.physical_frames(3)
+        test.addCleanup(lambda: test.assertTrue(memory.release_frames(self.pages)))
+        self.original = (memory.SIZE_T * 2)(self.pages[0], self.pages[1])
+        self.replacement = (memory.SIZE_T * 2)(self.pages[0], self.pages[2])
+        test.assertEqual(memory.map_frames(self.base, 2, self.original), self.base)
+        test.addCleanup(lambda: test.assertEqual(memory.map_frames(self.base, 2), self.base))
+        test.addCleanup(self.cancel_pending)
+        self.address = self.base + memory.PAGE_BYTES - 128
+        self.expected = b""
+
+    def recapture(self):
+        token = U64()
+        self.test.assertEqual(self.capture(self.address, self.COVERAGE, c.byref(token)), 0)
+        self.token = token.value
+
+    def prepare(self):
+        self.test.assertIsNone(self.token)
+        c.memset(self.address - self.GUARD, 0xA7, self.COVERAGE + 2 * self.GUARD)
+        self.recapture()
+        c.memset(self.address + 400, 0xCC, 32)
+        self.expected = self.contents()
+
+    def contents(self):
+        return c.string_at(self.address - self.GUARD, self.COVERAGE + 2 * self.GUARD)
+
+    def assert_unchanged(self):
+        self.test.assertEqual(self.contents(), self.expected)
+
+    def replace_and_restore(self):
+        self.test.assertEqual(memory.map_frames(self.base, 2, self.replacement), self.base)
+        self.test.assertEqual(memory.map_frames(self.base, 2, self.original), self.base)
+        self.assert_unchanged()
+
+    def deliver(self, data, stale):
+        self.assert_unchanged()
+        self.test.assertIn(len(data), (HALF_BYTES, TOTAL_BYTES))
+        payload = c.create_string_buffer(data)
+        intervals = [(offset, HALF_BYTES, c.addressof(payload) + index * HALF_BYTES)
+                     for index, offset in enumerate(self.OFFSETS[:len(data) // HALF_BYTES])]
+        spans = (memory.GraphicsWriteSpan * len(intervals))(*intervals)
+        if stale:
+            self.test.assertEqual(self.publish(self.token, spans, len(spans)), memory.INVALID_ARGUMENT)
+            self.token = None
+            self.assert_unchanged()
+            self.recapture()
+        self.test.assertEqual(self.publish(self.token, spans, len(spans)), 0)
+        self.token = None
+        expected = bytearray(self.expected)
+        for index, (offset, length, _) in enumerate(intervals):
+            start = offset + self.GUARD
+            expected[start:start + length] = data[index * HALF_BYTES:index * HALF_BYTES + length]
+        self.test.assertEqual(self.contents(), expected)
+
+    def cancel_pending(self):
+        if self.token is not None:
+            self.cancel(self.token)
+            self.token = None
+
+
 class GpuReadback(views.DescriptorCompute):
     def setUp(self):
         views.DIRECTORY = DIRECTORY
@@ -92,7 +164,7 @@ class GpuReadback(views.DescriptorCompute):
         finally:
             method(resource, 9, None, U32, PTR)(resource, 0, c.byref(Range(0, 0)))
 
-    def exercise(self, separate_queues):
+    def exercise(self, separate_queues, guest_publication=False):
         root = self.root_signature()
         with patch.object(views, "SHADER", SHADER):
             shader = views.compile_shader()
@@ -136,6 +208,7 @@ class GpuReadback(views.DescriptorCompute):
         self.assertTrue(event, c.get_last_error())
         self.addCleanup(bind(kernel, "CloseHandle", c.c_int, PTR), event)
         wait_event = bind(kernel, "WaitForSingleObject", U32, PTR, U32)
+        publication = GuestPublication(self) if guest_publication else None
 
         previous = [None, None]
         for turn in range(1, 9):
@@ -147,6 +220,9 @@ class GpuReadback(views.DescriptorCompute):
             salt = (0x94D049BB * turn) & MASK
             self.write_upload(constants, 0, struct.pack("<III", iterations, salt, half * LANES))
             previous[half] = reference_values(seeds, iterations, salt)
+            stale = publication is not None and turn == 8
+            if publication is not None:
+                publication.prepare()
 
             self.transition(producer, output, COMMON, UNORDERED_ACCESS)
             method(producer, 25, None, PTR)(producer, pipeline)
@@ -175,12 +251,19 @@ class GpuReadback(views.DescriptorCompute):
                 self.signal(consumer_queue, finished, turn)
                 self.assertEqual(method(finished, 9, HR, U64, PTR)(finished, turn, event), 0)
                 self.assertEqual(wait_event(event, 10), 258, f"readback finished before producer gate, turn {turn}")
+                if publication is not None:
+                    publication.assert_unchanged()
+                    if stale:
+                        publication.replace_and_restore()
             finally:
                 self.assertEqual(method(gate, 10, HR, U64)(gate, turn), 0)
             self.assertEqual(wait_event(event, 10000), 0, f"GPU fence did not complete, turn {turn}")
             self.assertEqual(method(finished, 8, U64)(finished), turn)
-            self.assertEqual(self.read(download, length), b"".join(block for block in previous if block is not None),
+            actual = self.read(download, length)
+            self.assertEqual(actual, b"".join(block for block in previous if block is not None),
                              f"GPU readback data mismatch, turn {turn}")
+            if publication is not None:
+                publication.deliver(actual, stale)
             self.assertEqual(method(self.device, 37, HR)(self.device), 0)
 
     def test_shader_write_and_readback_in_one_queue(self):
@@ -188,6 +271,12 @@ class GpuReadback(views.DescriptorCompute):
 
     def test_shader_write_and_readback_across_compute_and_copy_queues(self):
         self.exercise(True)
+
+    def test_guest_publication_from_completed_direct_queue_readback(self):
+        self.exercise(False, guest_publication=True)
+
+    def test_guest_publication_from_completed_cross_queue_readback(self):
+        self.exercise(True, guest_publication=True)
 
 
 if __name__ == "__main__":
@@ -197,6 +286,8 @@ if __name__ == "__main__":
     suite = unittest.TestSuite([
         GpuReadback("test_shader_write_and_readback_in_one_queue"),
         GpuReadback("test_shader_write_and_readback_across_compute_and_copy_queues"),
+        GpuReadback("test_guest_publication_from_completed_direct_queue_readback"),
+        GpuReadback("test_guest_publication_from_completed_cross_queue_readback"),
     ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)
