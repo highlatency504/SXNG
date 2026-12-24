@@ -34,6 +34,112 @@ void main(uint3 id : SV_DispatchThreadID)
 """
 
 
+VERTEX_SHADER = b"""
+float4 main(uint id : SV_VertexID) : SV_Position
+{
+    const float2 positions[] = {
+        float2(-0.5, 0.6), float2(0.5, 0.6), float2(-0.5, -0.6)
+    };
+    return float4(positions[id], 0, 1);
+}
+"""
+
+PIXEL_SHADER = b"""
+cbuffer Tint : register(b0) { float4 color; }
+float4 main() : SV_Target0 { return color; }
+"""
+
+
+class ShaderBytecode(c.Structure):
+    _fields_ = [("data", PTR), ("size", c.c_size_t)]
+
+
+class StreamOutput(c.Structure):
+    _fields_ = [("declarations", PTR), ("entries", U32), ("strides", PTR), ("buffers", U32), ("stream", U32)]
+
+
+class TargetBlend(c.Structure):
+    _fields_ = [(name, U32) for name in (
+        "enabled", "logic_enabled", "src", "dest", "operation",
+        "src_alpha", "dest_alpha", "operation_alpha", "logic",
+    )] + [("mask", c.c_uint8)]
+
+
+class Blend(c.Structure):
+    _fields_ = [("alpha_to_coverage", U32), ("independent", U32), ("targets", TargetBlend * 8)]
+
+
+class Rasterizer(c.Structure):
+    _fields_ = [
+        ("fill", U32), ("cull", U32), ("ccw", U32), ("bias", c.c_int32),
+        ("clamp", c.c_float), ("slope", c.c_float), ("clip", U32), ("multisample", U32),
+        ("antialiased_line", U32), ("forced_samples", U32), ("conservative", U32),
+    ]
+
+
+class StencilOp(c.Structure):
+    _fields_ = [(name, U32) for name in ("fail", "depth_fail", "pass_", "function")]
+
+
+class DepthStencil(c.Structure):
+    _fields_ = [
+        ("depth", U32), ("write_mask", U32), ("function", U32), ("stencil", U32),
+        ("read_mask", c.c_uint8), ("stencil_write_mask", c.c_uint8),
+        ("front", StencilOp), ("back", StencilOp),
+    ]
+
+
+class InputLayout(c.Structure):
+    _fields_ = [("elements", PTR), ("count", U32)]
+
+
+class TargetFormats(c.Structure):
+    _fields_ = [("formats", U32 * 8), ("count", U32)]
+
+
+class Samples(c.Structure):
+    _fields_ = [("count", U32), ("quality", U32)]
+
+
+class GraphicsPipeline(c.Structure):
+    _fields_ = [
+        ("root", PTR), ("vs", ShaderBytecode), ("ps", ShaderBytecode),
+        ("ds", ShaderBytecode), ("hs", ShaderBytecode), ("gs", ShaderBytecode),
+        ("output", StreamOutput), ("blend", Blend), ("sample_mask", U32),
+        ("rasterizer", Rasterizer), ("depth", DepthStencil), ("input", InputLayout),
+        ("strip_cut", U32), ("topology", U32), ("target_count", U32), ("formats", U32 * 8),
+        ("depth_format", U32), ("samples", Samples), ("nodes", U32), ("cache", ShaderBytecode),
+        ("flags", U32),
+    ]
+
+
+class Viewport(c.Structure):
+    _fields_ = [(name, c.c_float) for name in ("x", "y", "width", "height", "near", "far")]
+
+
+def pipeline_subobject(tag, value):
+    body = struct.pack("<I", tag)
+    if c.alignment(value) == 8:
+        body += bytes(4)
+    body += bytes(value)
+    return body.ljust((len(body) + 7) & ~7, b"\0")
+
+
+def triangle_description(root, vertex, pixel):
+    desc = GraphicsPipeline()
+    desc.root = root
+    desc.vs, desc.ps = (ShaderBytecode(c.addressof(blob), len(blob) - 1) for blob in (vertex, pixel))
+    desc.blend.targets[0] = TargetBlend(0, 0, 2, 1, 1, 2, 1, 1, 5, 15)
+    desc.sample_mask = 0xFFFFFFFF
+    desc.rasterizer.fill, desc.rasterizer.cull, desc.rasterizer.clip = 3, 1, 1
+    desc.depth = DepthStencil(0, 0, 8, 0, 255, 255, StencilOp(1, 1, 1, 8), StencilOp(1, 1, 1, 8))
+    desc.topology = 3
+    desc.target_count = 1
+    desc.formats[0] = R8G8B8A8_UNORM
+    desc.samples.count = 1
+    return desc
+
+
 class Plane(c.Structure):
     _fields_ = [
         ("token", U64), ("count", U32), ("resources", PTR), ("source", PTR),
@@ -178,14 +284,84 @@ class FirstFrame(views.DescriptorCompute):
         self.assertEqual(present(self.queue, 1, None, None) & 0xFFFFFFFF, 0x80004003)
         self.assertEqual(present(self.queue, 2, c.byref(plane), None) & 0xFFFFFFFF, 0x80004001)
 
-    def frame_f05_guest_graphics_pipeline_is_created(self):
-        desc = c.create_string_buffer(GRAPHICS_PIPELINE_DESC_BYTES)
-        pipeline = PTR(1)
+    def frame_f05_guest_graphics_pipeline_draws_a_triangle(self):
+        self.assertEqual(c.sizeof(GraphicsPipeline), GRAPHICS_PIPELINE_DESC_BYTES)
+        empty = GraphicsPipeline()
         create = method(self.device, DEVICE_GRAPHICS_PIPELINE_SLOT, HR, PTR, PTR, c.POINTER(PTR))
-        status = self.probe(f"device slot {DEVICE_GRAPHICS_PIPELINE_SLOT} CreateGraphicsPipelineState",
-                            create, self.device, desc, views.guid(views.PIPELINE), c.byref(pipeline))
-        self.assertLess(status, 0, "an empty graphics description is rejected")
-        self.assertIsNone(pipeline.value)
+        rejected = PTR(1)
+        self.assertEqual(create(self.device, c.byref(empty), views.guid(views.PIPELINE),
+                                c.byref(rejected)) & 0xFFFFFFFF, 0x80070057)
+        self.assertIsNone(rejected.value)
+        root = self.root_signature((((2, 1, 0),),))
+        vertex = views.compile_shader(VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(PIXEL_SHADER, b"ps_5_1")
+        desc = triangle_description(root, vertex, pixel)
+        stream = b"".join(pipeline_subobject(tag, value) for tag, value in (
+            (0, root), (1, desc.vs), (2, desc.ps), (8, desc.blend), (9, U32(desc.sample_mask)),
+            (10, desc.rasterizer), (11, desc.depth), (14, U32(desc.topology)),
+            (15, TargetFormats(desc.formats, 1)), (17, desc.samples),
+        ))
+        packet = c.create_string_buffer(stream)
+        stream_desc = (U64 * 2)(len(stream), c.addressof(packet))
+
+        for slot, request in ((DEVICE_GRAPHICS_PIPELINE_SLOT, desc), (86, stream_desc)):
+            with self.subTest(slot=slot):
+                self.draw_triangle(slot, request, root)
+
+    def draw_triangle(self, slot, request, root):
+        device = self.device
+        create = method(device, slot, HR, PTR, PTR, c.POINTER(PTR))
+        pipeline = PTR(1)
+        status = self.probe(f"device pipeline creation slot {slot}",
+                            create, device, c.byref(request), views.guid(views.PIPELINE), c.byref(pipeline))
+        self.assertEqual(status & 0xFFFFFFFF, 0)
+        self.own(pipeline)
+
+        self.recorder()
+        commands = self.commands
+        target = self.texture(WIDTH, HEIGHT, 1, R8G8B8A8_UNORM, RENDER_TARGET, flags=1)
+        render_heap = self.heap(1, False, 2)
+        target_handle = views.ADDRESS(method(render_heap, 9, views.ADDRESS)(render_heap))
+        method(device, 20, None, PTR, PTR, views.ADDRESS)(device, target, None, target_handle)
+        method(commands, 52, None, views.ADDRESS, PTR, U32, PTR)(
+            commands, target_handle, (c.c_float * 4)(0, 0, 1, 1), 0, None)
+        method(commands, 50, None, U32, PTR, c.c_int32, PTR)(
+            commands, 1, c.byref(target_handle), slot == 86, None)
+
+        tint = self.buffer(256, 2, 0xAC3)
+        self.write_upload(tint, 0, struct.pack("<4f", 1, 0, 0, 1))
+        gpu_address = method(tint, 11, U64)(tint)
+        heap = self.heap(1, True)
+        cpu = method(heap, 9, views.ADDRESS)(heap)
+        gpu = method(heap, 10, views.ADDRESS)(heap)
+        view = (U32 * 4)(gpu_address & 0xFFFFFFFF, gpu_address >> 32, 256, 0)
+        method(device, 17, None, PTR, views.ADDRESS)(device, c.byref(view), cpu)
+
+        method(commands, 25, None, PTR)(commands, pipeline)
+        method(commands, 34, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
+        method(commands, 36, None, U32, views.ADDRESS)(commands, 0, gpu)
+        method(commands, 20, None, U32)(commands, 4)
+        method(commands, 21, None, U32, PTR)(
+            commands, 1, c.byref(Viewport(0, 0, WIDTH, HEIGHT, 0, 1)))
+        method(commands, 22, None, U32, PTR)(commands, 1, c.byref(views.Rect(18, 9, 47, 30)))
+        method(commands, 12, None, U32, U32, U32, U32)(commands, 3, 1, 0, 0)
+        self.drop(pipeline)
+        self.drop(render_heap)
+
+        readback = self.buffer(256 * HEIGHT, 3, 0x400)
+        self.transition(target, RENDER_TARGET, COPY_SOURCE)
+        self.copy_texture(views.placed(readback, 0, WIDTH, HEIGHT), views.subresource(target, 0))
+        self.drop(target)
+        self.submit(1)
+        self.finish(1)
+        red, blue = bytes((255, 0, 0, 255)), bytes((0, 0, 255, 255))
+        expected = [
+            b"".join(red if 18 <= x < 47 and 9 <= y < 30 and 24 * (x + .5 - 16) + 32 * (y + .5 - 8) < 768
+                     else blue for x in range(WIDTH))
+            for y in range(HEIGHT)
+        ]
+        self.assertEqual(self.rows(readback), expected)
 
 
 class Report(unittest.TextTestResult):
