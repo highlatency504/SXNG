@@ -41,6 +41,7 @@
         ArtworkPath: null,
         ImportedAt: minutes(1440 * (index + 3)),
         IsFavorite: favorite,
+        IsTrusted: false,
         Artwork: null,
       }));
   const config = {
@@ -235,6 +236,9 @@
     bootstrap: () => ({
       ...library(),
       preferences,
+      preferencesError: variant.has("damaged")
+        ? "expected value at line 1 column 1"
+        : null,
       runnerAvailable: !variant.has("norunner"),
       version: "0.1.0",
       dataDirectory: "D:\\SXNG\\Data",
@@ -244,6 +248,10 @@
     favorite: ({ id: target, enabled }) =>
       (catalog = catalog.map((game) =>
         game.Id === target ? { ...game, IsFavorite: enabled } : game,
+      )),
+    trust: ({ id: target, enabled }) =>
+      (catalog = catalog.map((game) =>
+        game.Id === target ? { ...game, IsTrusted: enabled } : game,
       )),
     remove_game: ({ id: target }) =>
       (catalog = catalog.filter((game) => game.Id !== target)),

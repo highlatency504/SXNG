@@ -8,7 +8,7 @@ use std::{
 use sxng_launcher_core::{
     BASE_PRESET, CacheMode, ControlSettings, FolderStore, KeyTarget, Library, PadButton,
     Preferences, PresetAction, Presets, Runner, Session, SessionPhase, SessionSupervisor,
-    StickCurve, TitleProfile, TitleProfiles, launch_profile, load_preferences, save_preferences,
+    StickCurve, TitleProfile, TitleProfiles, launch_profile, load_preferences, recover_preferences, save_preferences,
     system_info,
 };
 
@@ -135,6 +135,14 @@ fn discovery_and_catalog_identity() {
     assert_eq!(entry.imported_at, game.imported_at);
     assert_eq!(entry.title, "Updated fixture");
     assert!(entry.is_favorite);
+    assert!(!entry.is_trusted);
+    library.set_trusted(entry.id, true).unwrap();
+    let refreshed = library.import(&exe).unwrap();
+    assert!(refreshed.games[0].is_trusted && refreshed.games[0].is_favorite);
+    library.remove(entry.id).unwrap();
+    let restored = library.import(&exe).unwrap().imported.remove(0);
+    assert_eq!(restored.id, entry.id);
+    assert!(!restored.is_trusted, "trust ends when the title is removed");
     assert_eq!(library.import(&standalone).unwrap().added, 1);
     assert_eq!(Library::new(fixture.join("data")).list().unwrap().len(), 2);
     fs::remove_file(exe).unwrap();
@@ -233,6 +241,36 @@ fn existing_preferences_round_trip() {
     assert_eq!(normalized.interface_scale, 130);
     assert_eq!(normalized.library_view, "grid");
     assert_eq!(normalized.library_sort, "recent");
+}
+
+#[test]
+fn damaged_preferences_are_set_aside() {
+    let fixture = Fixture::new();
+    let document = fixture.join("launcher-settings.json");
+    assert_eq!(
+        recover_preferences(&fixture.0),
+        (Preferences::default(), None)
+    );
+    let chosen = Preferences {
+        language: "en".into(),
+        ..Preferences::default()
+    };
+    save_preferences(&fixture.0, chosen.clone()).unwrap();
+    assert_eq!(recover_preferences(&fixture.0), (chosen.clone(), None));
+    for damaged in ["", "{", r#"{"UseGlass":"yes"}"#] {
+        fs::write(&document, damaged).unwrap();
+        assert!(save_preferences(&fixture.0, chosen.clone()).is_err());
+        let (preferences, reason) = recover_preferences(&fixture.0);
+        assert_eq!(preferences, Preferences::default());
+        assert!(reason.is_some_and(|reason| !reason.is_empty()));
+        assert!(!document.exists());
+        assert_eq!(
+            fs::read_to_string(fixture.join("launcher-settings.rejected.json")).unwrap(),
+            damaged
+        );
+        save_preferences(&fixture.0, chosen.clone()).unwrap();
+        assert_eq!(load_preferences(&fixture.0).unwrap(), chosen);
+    }
 }
 
 #[test]
@@ -449,14 +487,11 @@ fn launch_profiles_combine_title_and_engine_presets() {
         .remove(0)
         .id;
     let presets = Presets::<TitleProfile>::new(&root);
-    assert_eq!(
-        launch_profile(&root, game).unwrap(),
-        TitleProfile::default()
-    );
     let profile = |cache_mode, session_timeout_ms| TitleProfile {
         cache_mode,
         session_timeout_ms,
     };
+    assert_eq!(launch_profile(&root, game).unwrap(), profile(None, Some(0)));
     presets
         .apply(PresetAction::Update {
             id: BASE_PRESET,
@@ -485,6 +520,13 @@ fn launch_profiles_combine_title_and_engine_presets() {
     assert_eq!(
         launch_profile(&root, game).unwrap(),
         profile(Some(CacheMode::Off), Some(300_000))
+    );
+    TitleProfiles::new(&root)
+        .save(game, profile(None, Some(0)))
+        .unwrap();
+    assert_eq!(
+        launch_profile(&root, game).unwrap(),
+        profile(Some(CacheMode::ReadOnly), Some(0))
     );
     assert!(
         presets

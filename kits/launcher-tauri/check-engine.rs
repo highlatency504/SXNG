@@ -9,6 +9,7 @@ use std::{
 use sxng_launcher_core::{
     BASE_PRESET, CacheMode, ControlSettings, KeyTarget, Library, PadButton, PresetAction, Presets,
     Runner, SessionPhase, SessionSupervisor, StickCurve, TitleProfile, TitleProfiles,
+    launch_profile,
 };
 
 fn main() {
@@ -26,6 +27,9 @@ fn main() {
     let inspection = runner.inspect(&game).unwrap();
     assert_eq!(inspection.schema_version, 1);
     assert_eq!(inspection.architecture, "x86_64");
+    let unset = launch_profile(data, game.id).unwrap();
+    let unlimited = runner.effective_profile(&game, data, &unset).unwrap();
+    assert_eq!(unlimited.session_timeout_ms.value, 0);
     let profile = TitleProfile {
         cache_mode: Some(CacheMode::ReadOnly),
         session_timeout_ms: Some(12000),
