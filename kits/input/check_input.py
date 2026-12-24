@@ -1,6 +1,9 @@
 import argparse
 import ctypes as c
+import gc
+import json
 import math
+import os
 from pathlib import Path
 import shutil
 import statistics
@@ -26,6 +29,7 @@ def hresult(value):
 
 
 OK = 0
+OUT_OF_MEMORY = hresult(0x8007000E)
 NOT_IMPLEMENTED = hresult(0x80004001)
 NO_INTERFACE = hresult(0x80004002)
 POINTER_ERROR = hresult(0x80004003)
@@ -46,6 +50,9 @@ HOST, REPLAY = 0, 1
 ASYNC, BLOCKING = 1, 2
 HISTORY = 512
 QUEUE = 1024
+REGISTRATIONS = 64
+REPLAY_SLOTS = 8
+PROFILE_VARIABLE = "SXNG_INPUT_PROFILE"
 INFO_SIZE = 328
 INFO_OFFSETS = {"deviceId": 32, "deviceFamily": 96, "supportedInput": 104, "supportedRumbleMotors": 108,
                 "gamepadInfo": 256, "displayName": 296, "supportedSystemButtons": 320}
@@ -57,6 +64,9 @@ XBOX_LABELS = [4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 17, 20]
 
 A, B, X, Y = 0x4, 0x8, 0x10, 0x20
 MENU, VIEW, LEFT_SHOULDER, RIGHT_SHOULDER = 0x1, 0x2, 0x400, 0x800
+UP, DOWN, LEFT_THUMB, RIGHT_THUMB = 0x40, 0x80, 0x1000, 0x2000
+KEY_UP, KEY_EXTENDED, KEY_E1 = 0x1, 0x2, 0x4
+LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, MIDDLE_DOWN, MIDDLE_UP, WHEEL = 0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x400
 
 GAME_INPUT_IID = uuid.UUID("11BE2A7E-4254-445A-9C09-FFC40F006918")
 READING_IID = uuid.UUID("2156947A-E1FA-4DE0-A30B-D812931DBD8D")
@@ -83,6 +93,10 @@ class Rumble(c.Structure):
 class Battery(c.Structure):
     _fields_ = [("charge_rate", F32), ("max_charge_rate", F32), ("remaining", F32), ("full", F32),
                 ("status", c.c_int32)]
+
+
+class Mouse(c.Structure):
+    _fields_ = [("flags", U32), ("data", c.c_int32), ("dx", c.c_int32), ("dy", c.c_int32)]
 
 
 READING_CALLBACK = c.WINFUNCTYPE(None, U64, PTR, PTR, c.c_bool)
@@ -280,8 +294,11 @@ class InputCheck(unittest.TestCase):
         cls.disconnect = bind(cls.dll, "SxngInputReplayDisconnect", HR, U32)
         cls.applied_raw = bind(cls.dll, "SxngInputReplayRumble", HR, U32, c.POINTER(Rumble))
         cls.drain = bind(cls.dll, "SxngInputDrain", HR, U64)
+        cls.key_raw = bind(cls.dll, "SxngInputReplayKey", HR, U32, U32, U32)
+        cls.mouse_raw = bind(cls.dll, "SxngInputReplayMouse", HR, c.POINTER(Mouse), U64)
 
     def setUp(self):
+        os.environ.pop(PROFILE_VARIABLE, None)
         self.assertEqual(self.focus(1), OK)
         self.assertEqual(self.select(REPLAY), OK)
         self.input = Input(self.dll)
@@ -391,7 +408,7 @@ class InputCheck(unittest.TestCase):
         self.assertEqual(self.disconnect(0), OK)
         self.assertEqual(device.status(), 0)
         self.assertEqual(self.input.current(KIND_GAMEPAD, device)[0], DEVICE_DISCONNECTED)
-        self.assertEqual(self.current().gamepad().values(), expected(pad()))
+        self.assertEqual(self.input.current()[0], READING_NOT_FOUND, "a disconnected device has no current reading")
         self.connect(0, third)
         self.assertEqual(device.status(), STATUS_ACTIVE)
         result, found = self.input.find(identity)
@@ -721,6 +738,359 @@ class InputCheck(unittest.TestCase):
         self.assertEqual(self.connect_raw(0, None), ILLEGAL_METHOD_CALL)
         self.assertEqual(self.drain(1_000_000), OK)
         self.assertGreaterEqual(self.input.timestamp(), first)
+
+
+    def test_i16_readings_have_one_identity(self):
+        device = self.device(0, pad(A))
+        delivered = []
+        callback = READING_CALLBACK(lambda token, context, pointer, overrun: delivered.append(pointer))
+        result, token = self.input.register_reading(callback)
+        self.assertEqual(result, OK)
+        first = self.current()
+        self.submit(0, pad(B))
+        self.settle()
+        second = self.current()
+        pointers = {self.current().pointer, self.current(device).pointer, delivered[0]}
+        for lookup in (self.input.next(first), self.input.temporal(self.input.timestamp(), device)):
+            self.assertEqual(lookup[0], OK)
+            pointers.add(self.keep(lookup[1]).pointer)
+        self.assertEqual(pointers, {second.pointer})
+        result, previous = self.input.previous(second)
+        self.keep(previous)
+        self.assertEqual((result, previous.pointer), (OK, first.pointer))
+        self.assertTrue(self.input.unregister(token))
+
+    def test_i17_quiet_devices_keep_their_readings(self):
+        quiet = self.device(0, pad(X, lx=0.5))
+        held = self.current(quiet)
+        busy = self.device(1)
+        for index in range(HISTORY + 8):
+            self.submit(1, pad(lx=(index % 50) / 50.0 + 0.01))
+        self.assertEqual(self.current(quiet).pointer, held.pointer)
+        self.assertEqual(self.input.next(held, KIND_GAMEPAD, quiet)[0], READING_NOT_FOUND)
+        result, temporal = self.input.temporal(self.input.timestamp(), quiet)
+        self.keep(temporal)
+        self.assertEqual((result, temporal.pointer), (OK, held.pointer))
+        self.assertEqual(self.input.next(held)[0], REFERENCE_TOO_OLD, "readings of the busy device were discarded")
+        self.assertEqual(self.current().pointer, self.current(busy).pointer)
+        self.assertEqual(self.disconnect(1), OK)
+        self.assertEqual(self.current().pointer, held.pointer)
+
+    def test_i18_stop_during_blocking_enumeration(self):
+        for slot in range(3):
+            self.connect(slot)
+        seen = []
+
+        def on_device(token, context, device, timestamp, current, previous):
+            seen.append(device)
+            self.input.stop(token)
+
+        callback = DEVICE_CALLBACK(on_device)
+        result, token = self.input.register_device(callback, BLOCKING, STATUS_ACTIVE)
+        self.assertEqual((result, len(seen)), (OK, 1))
+        self.assertTrue(self.input.unregister(token))
+
+    def test_i19_unregister_confirms_retirement_after_a_timeout(self):
+        entered, gate = threading.Event(), threading.Event()
+        calls = []
+
+        def on_reading(token, context, pointer, overrun):
+            calls.append(token)
+            entered.set()
+            gate.wait(10)
+
+        callback = READING_CALLBACK(on_reading)
+        self.connect(0)
+        result, token = self.input.register_reading(callback)
+        self.assertEqual(result, OK)
+        self.submit(0, pad(A))
+        self.assertTrue(entered.wait(5))
+        self.assertFalse(self.input.unregister(token, 1000))
+        self.submit(0, pad(B))
+        self.assertFalse(self.input.unregister(token, 0))
+        gate.set()
+        self.assertTrue(self.input.unregister(token))
+        self.assertFalse(self.input.unregister(token))
+        self.submit(0, pad(X))
+        self.settle()
+        self.assertEqual(len(calls), 1)
+
+    def test_i20_live_events_wait_for_blocking_enumeration(self):
+        self.connect(0)
+        self.connect(1)
+        events = []
+        started = threading.Event()
+
+        def on_device(token, context, device, timestamp, current, previous):
+            if not events:
+                worker = threading.Thread(target=lambda: (self.disconnect(1), started.set()))
+                worker.start()
+                started.wait(5)
+                worker.join()
+                time.sleep(0.05)
+            events.append((Device(device).device_id()[5], current, previous))
+
+        callback = DEVICE_CALLBACK(on_device)
+        result, token = self.input.register_device(callback, BLOCKING)
+        self.assertEqual(result, OK)
+        self.settle()
+        self.assertEqual(events, [(0, STATUS_ACTIVE, 0), (1, STATUS_ACTIVE, 0), (1, 0, STATUS_ACTIVE)])
+        self.assertTrue(self.input.unregister(token))
+
+    def test_i21_registrations_and_status_queue_are_bounded(self):
+        gate, entered = threading.Event(), threading.Event()
+        events = []
+
+        def on_device(token, context, device, timestamp, current, previous):
+            entered.set()
+            gate.wait(20)
+            events.append((current, previous))
+
+        callback = DEVICE_CALLBACK(on_device)
+        tokens = []
+        for _ in range(REGISTRATIONS):
+            result, token = self.input.register_device(callback)
+            self.assertEqual(result, OK)
+            tokens.append(token)
+        self.assertEqual(self.input.register_device(callback), (OUT_OF_MEMORY, 0))
+        self.assertEqual(self.input.register_reading(READING_CALLBACK(lambda *values: None)), (OUT_OF_MEMORY, 0))
+        for token in tokens[1:]:
+            self.assertTrue(self.input.unregister(token))
+        self.connect(0)
+        self.assertTrue(entered.wait(5))
+        for _ in range(QUEUE * 2):
+            self.assertEqual(self.disconnect(0), OK)
+            self.connect(0)
+        gate.set()
+        self.settle()
+        self.assertLessEqual(len(events), QUEUE + REPLAY_SLOTS)
+        self.assertEqual(events[-1][0], STATUS_ACTIVE)
+        for before, after in zip(events, events[1:]):
+            self.assertEqual(after[1], before[0], "status transitions stay continuous")
+        self.assertTrue(self.input.unregister(tokens[0]))
+
+    def test_i22_last_release_inside_callbacks(self):
+        for enumeration in (BLOCKING, ASYNC):
+            with self.subTest(enumeration=enumeration):
+                self.connect(0)
+                self.connect(1)
+                done = threading.Event()
+                calls = []
+
+                def on_device(token, context, device, timestamp, current, previous):
+                    calls.append(self.input.release())
+                    done.set()
+
+                callback = DEVICE_CALLBACK(on_device)
+                result, _ = self.input.register_device(callback, enumeration, STATUS_ACTIVE)
+                self.assertEqual(result, OK)
+                self.assertTrue(done.wait(5))
+                time.sleep(0.05)
+                self.assertEqual(calls, [0])
+                self.assertEqual(self.select(REPLAY), OK, "the hub stops with the last instance")
+                self.input = Input(self.dll)
+
+    def restart(self, profile):
+        for item in reversed(self.held):
+            item.release()
+        self.held.clear()
+        self.assertEqual(self.input.release(), 0)
+        os.environ[PROFILE_VARIABLE] = json.dumps(profile)
+        self.input = Input(self.dll)
+
+    def key(self, scan, down=True, extended=False, virtual_key=0):
+        flags = (0 if down else KEY_UP) | (KEY_EXTENDED if extended else 0)
+        self.assertEqual(self.key_raw(scan, flags, virtual_key), OK)
+
+    def mouse(self, flags=0, data=0, dx=0, dy=0, elapsed=0):
+        self.assertEqual(self.mouse_raw(c.byref(Mouse(flags, data, dx, dy)), elapsed), OK)
+
+    def state(self):
+        return self.current().gamepad()
+
+    def close(self, actual, *wanted):
+        for value, target in zip(actual, wanted, strict=True):
+            self.assertAlmostEqual(value, target, places=5)
+
+    def test_p01_buttons_follow_the_profile(self):
+        self.restart({"buttons": {"a": "b", "b": "a", "x": None, "leftBumper": "leftTrigger",
+                                  "leftTrigger": "y", "menu": "up"}})
+        self.connect(0, pad(A | X | UP))
+        self.assertEqual(self.state().buttons, B | UP | MENU)
+        self.submit(0, pad(B | Y, lt=0.49))
+        state = self.state()
+        self.assertEqual((state.buttons, state.left_trigger), (A | Y, 1.0))
+        self.submit(0, pad(lt=0.5))
+        state = self.state()
+        self.assertEqual((state.buttons, state.left_trigger), (LEFT_SHOULDER, 0.0))
+
+    def test_p02_sticks_and_triggers_follow_their_curves(self):
+        stick = {"deadZone": 20, "outerZone": 80, "curve": "linear", "invertX": True, "invertY": False}
+        self.restart({"leftStick": stick, "rightStick": {"deadZone": 0, "outerZone": 100, "curve": "precise"},
+                      "leftTrigger": {"start": 20, "end": 70}})
+        self.connect(0, pad(lx=0.2, ry=0.5, lt=0.2, rt=0.3))
+        state = self.state()
+        self.close(state.values()[1:], 0.0, 0.3, 0.0, 0.0, 0.0, 0.5 ** 1.8)
+        self.submit(0, pad(lx=0.3, ly=0.4, lt=0.45))
+        state = self.state()
+        self.close((state.left_x, state.left_y, state.left_trigger), -0.3, 0.4, 0.5)
+        self.submit(0, pad(lx=1.0, ly=-1.0, lt=1.0))
+        state = self.state()
+        self.close((state.left_x, state.left_y, state.left_trigger), -math.sqrt(0.5), -math.sqrt(0.5), 1.0)
+        self.restart({"swapSticks": True, "leftStick": {"invertY": True}})
+        self.connect(0, pad(lx=0.25, ry=0.75))
+        state = self.state()
+        self.close(state.values()[3:], 0.0, -0.75, 0.25, 0.0)
+
+    def test_p03_vibration_strength(self):
+        self.restart({"vibration": {"grips": 50, "triggers": 0}})
+        device = self.device(0)
+        device.rumble(Rumble(1.0, 0.5, 1.0, 1.0))
+        self.assertEqual(self.applied(0), (0.5, 0.25, 0.0, 0.0))
+
+    def test_p04_keyboard_drives_the_first_controller(self):
+        self.restart({"keys": {"a": "Space", "up": "ArrowUp", "rightTrigger": "Numpad8", "menu": "Pause",
+                               "view": "NumLock", "moveUp": "KeyW", "moveDown": "KeyS", "moveLeft": "KeyA",
+                               "moveRight": "KeyD", "b": "Lang5"}})
+        device = self.keep(self.current().device())
+        self.assertEqual((device.status(), device.device_id()[5]), (STATUS_ACTIVE, 0))
+        self.key(0x39)
+        self.key(0x39)
+        self.assertEqual(self.state().buttons, A)
+        self.key(0x48, extended=True)
+        self.assertEqual((self.state().buttons, self.state().right_trigger), (A | UP, 0.0))
+        self.key(0x48)
+        self.assertEqual(self.state().right_trigger, 1.0)
+        self.assertEqual(self.key_raw(0x1D, KEY_E1, 0x13), OK)
+        self.assertEqual(self.key_raw(0x45, 0, 0xFF), OK)
+        self.assertEqual(self.state().buttons, A | UP | MENU)
+        self.key(0x45, virtual_key=0x90)
+        self.assertEqual(self.state().buttons, A | UP | MENU | VIEW)
+        for scan, down in ((0x39, False), (0x11, True), (0x20, True)):
+            self.key(scan, down)
+        state = self.state()
+        self.close((state.left_x, state.left_y), math.sqrt(0.5), math.sqrt(0.5))
+        self.key(0x1E)
+        self.close((self.state().left_x, self.state().left_y), 0.0, 1.0)
+        before = self.current().sequence()
+        self.key(0x10)
+        self.assertEqual(self.current().sequence(), before, "an unassigned key has no effect")
+
+    def test_p05_mouse_steers_the_right_stick(self):
+        profile = {"keys": {"rightTrigger": "Mouse0", "leftTrigger": "Mouse2", "y": "Mouse1", "up": "WheelUp",
+                            "down": "WheelDown"}, "mouse": {"sensitivity": 100, "invertY": False}}
+        self.restart(profile)
+        for _ in range(20):
+            self.mouse(dx=10, elapsed=2000)
+        self.close((self.state().right_x,), 0.0)
+        self.mouse(flags=LEFT_DOWN)
+        self.assertEqual(self.state().right_trigger, 1.0)
+        for _ in range(100):
+            self.mouse(dx=2, dy=-1, elapsed=2000)
+        state = self.state()
+        self.assertAlmostEqual(state.right_x, 0.5, places=2)
+        self.assertAlmostEqual(state.right_y, 0.25, places=2)
+        for _ in range(100):
+            self.mouse(dx=50, elapsed=2000)
+        self.close((self.state().right_x, self.state().right_y), 1.0, 0.0)
+        for _ in range(100):
+            self.mouse(elapsed=2000)
+        self.assertEqual((self.state().right_x, self.state().right_y), (0.0, 0.0))
+        self.mouse(flags=LEFT_UP | RIGHT_DOWN | MIDDLE_DOWN)
+        state = self.state()
+        self.assertEqual((state.left_trigger, state.right_trigger, state.buttons), (1.0, 0.0, Y))
+        self.mouse(flags=RIGHT_UP | MIDDLE_UP)
+        presses = 0
+        pressed = False
+        self.mouse(flags=WHEEL, data=240)
+        for _ in range(200):
+            current = bool(self.state().buttons & UP)
+            presses += current and not pressed
+            pressed = current
+            self.mouse(elapsed=1000)
+        self.assertEqual((presses, pressed), (2, False))
+        self.mouse(flags=WHEEL, data=-60)
+        self.assertEqual(self.state().buttons, 0)
+        self.mouse(flags=WHEEL, data=-60)
+        self.assertEqual(self.state().buttons, DOWN)
+        profile["mouse"] = {"sensitivity": 200, "invertY": True}
+        self.restart(profile)
+        self.mouse(flags=LEFT_DOWN)
+        for _ in range(100):
+            self.mouse(dy=-1, elapsed=2000)
+        self.assertAlmostEqual(self.state().right_y, -0.5, places=2)
+
+    def test_p06_controller_and_keyboard_combine(self):
+        self.restart({"keys": {"a": "Space", "moveUp": "KeyW", "moveLeft": "KeyA"}})
+        device = self.keep(self.current().device())
+        self.connect(0, pad(B, lx=0.5))
+        self.key(0x39)
+        state = self.state()
+        self.assertEqual((state.buttons, state.left_x), (A | B, 0.5))
+        self.key(0x11)
+        self.close((self.state().left_x, self.state().left_y), 0.0, 1.0)
+        device.rumble(Rumble(1.0, 1.0, 0.0, 0.0))
+        self.assertEqual(self.applied(0), (1.0, 1.0, 0.0, 0.0))
+        self.assertEqual(self.disconnect(0), OK)
+        self.assertEqual(device.status(), STATUS_ACTIVE, "the keyboard keeps the device connected")
+        self.assertEqual((self.state().buttons, self.applied(0)), (A, (0.0, 0.0, 0.0, 0.0)))
+        self.assertEqual(self.submit_raw(0, c.byref(pad())), DEVICE_DISCONNECTED)
+        self.connect(1, pad(X))
+        self.assertEqual(self.state().buttons, X)
+
+    def test_p07_focus_releases_the_keyboard(self):
+        self.restart({"keys": {"a": "Space", "rightTrigger": "Mouse0"}})
+        self.connect(0, pad(B))
+        self.key(0x39)
+        self.mouse(flags=LEFT_DOWN, dx=100, elapsed=2000)
+        self.assertEqual(self.focus(0), OK)
+        self.assertEqual(self.state().values(), expected(pad(B)), "background controller input is kept")
+        self.key(0x39)
+        self.mouse(flags=LEFT_DOWN, dx=100, elapsed=2000)
+        self.assertEqual(self.state().values(), expected(pad(B)))
+        self.assertEqual(self.focus(1), OK)
+        self.mouse(dx=100, elapsed=2000)
+        self.assertEqual(self.state().values(), expected(pad(B)), "the mouse waits for an assigned press")
+        self.key(0x39)
+        self.assertEqual(self.state().buttons, A | B)
+
+    def test_p08_profile_validation(self):
+        os.environ[PROFILE_VARIABLE] = "{}"
+        self.restart({})
+        self.assertEqual(self.key_raw(0x39, 0, 0x20), ILLEGAL_METHOD_CALL)
+        self.assertEqual(self.input.current()[0], READING_NOT_FOUND)
+        self.connect(0, pad(A, lx=0.123, rt=0.456))
+        self.assertEqual(self.state().buttons, A)
+        self.close((self.state().left_x, self.state().right_trigger), 0.123, 0.456)
+        for item in reversed(self.held):
+            item.release()
+        self.held.clear()
+        self.assertEqual(self.input.release(), 0)
+        self.input = None
+        for text in ("", "[]", '{"unknown": 1}', '{"buttons": {"moveUp": "a"}}', '{"leftStick": {"deadZone": 51}}',
+                     '{"rightTrigger": {"end": 59}}', '{"mouse": {"sensitivity": 9}}', '{"keys": {"a": "not a key"}}',
+                     '{"vibration": {"grips": 101}}'):
+            with self.subTest(text=text):
+                os.environ[PROFILE_VARIABLE] = text or " "
+                out = PTR(1)
+                self.assertEqual(self.dll.GameInputCreate(c.byref(out)), INVALID_ARGUMENT)
+                self.assertIsNone(out.value)
+
+    def test_p09_host_source_with_keyboard(self):
+        self.assertEqual(self.input.release(), 0)
+        os.environ[PROFILE_VARIABLE] = json.dumps({"keys": {"a": "F24", "b": "Space"}})
+        self.assertEqual(self.select(HOST), OK)
+        for _ in range(3):
+            self.input = Input(self.dll)
+            device = self.keep(self.current().device())
+            self.assertEqual(device.status(), STATUS_ACTIVE)
+            self.assertEqual(self.key_raw(0x39, 0, 0x20), ILLEGAL_METHOD_CALL)
+            self.assertEqual(self.state().buttons, 0)
+            for item in reversed(self.held):
+                item.release()
+            self.held.clear()
+            self.assertEqual(self.input.release(), 0)
+        self.input = Input(self.dll)
 
 
 def main():
