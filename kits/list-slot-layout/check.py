@@ -9,6 +9,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,7 +19,8 @@ SOURCES = {
     "list": "Engine/compat/d3d12-xs/src/command_list.rs",
     "queue": "Engine/compat/d3d12-xs/src/queue.rs",
 }
-ASSIGNMENT = re.compile(r"slots\[(\d+)\]\s*=\s*(.+?)\s+as\s+\*const\s*\(\);")
+ASSIGNMENT = re.compile(r"slots\[([^\]]+)\]\s*=\s*(.+?)\s+as\s+\*const\s*\(\);")
+NAMED_SLOT = re.compile(r"(?:[a-zA-Z_]\w*::)*[a-zA-Z_]\w*")
 
 
 def slots(interface, layout):
@@ -40,11 +42,31 @@ def adapter_methods(interface):
     return {name: entry["method"] for entry in LAYOUTS[interface]["methods"] for name in entry["adapter"]}
 
 
-def parse_adapter(text):
+def parse_adapter(text, source=None):
     """Slot to function name from the `static VTABLE` block of an adapter source."""
     start = text.index("static VTABLE")
     end = text.index("Vtable(slots)", start)
-    return {int(slot): name for slot, name in ASSIGNMENT.findall(text[start:end])}
+    assigned = {}
+    for expression, name in ASSIGNMENT.findall(text[start:end]):
+        expression = expression.strip()
+        if expression.isdecimal():
+            slot = int(expression)
+        else:
+            if source is None or NAMED_SLOT.fullmatch(expression) is None:
+                raise ValueError(f"Unresolved slot index: {expression}")
+            *modules, constant = expression.split("::")
+            code = text
+            if modules:
+                module = source.with_suffix("").joinpath(*modules).with_suffix(".rs")
+                code = module.read_text(encoding="utf-8")
+            value = re.search(rf"\bconst\s+{re.escape(constant)}\s*:\s*usize\s*=\s*(\d+)\s*;", code)
+            if value is None:
+                raise ValueError(f"Unresolved slot index: {expression}")
+            slot = int(value[1])
+        if slot in assigned:
+            raise ValueError(f"Duplicate slot assignment: {slot}")
+        assigned[slot] = name
+    return assigned
 
 
 def classify(interface, table):
@@ -79,11 +101,11 @@ def call(interface, layout, table):
     or the method the call reaches instead.
     """
     names = adapter_methods(interface)
-    implemented = {names[f] for f in table.values() if f in names}
+    tracked = set(names.values())
     inserted = {entry["method"] for entry in LAYOUTS[interface]["inserted"]}
     outcomes = {}
     for slot, method in sorted(slots(interface, layout).items()):
-        if method not in implemented and method not in inserted:
+        if method not in tracked and method not in inserted:
             continue
         function = table.get(slot)
         if function is None:
@@ -208,11 +230,27 @@ class SyntheticCaller(unittest.TestCase):
                 "    Vtable(slots)\n};\n")
         self.assertEqual(parse_adapter(text), {0: "query", 37: "set_root_constant::<37, false>"})
 
+    def test_parser_reports_indirect_execution_at_a_named_index(self):
+        source_text = ("static VTABLE: Vtable<160> = {\n"
+                       "    slots[indirect::EXECUTE_SLOT] = indirect::execute as *const ();\n"
+                       "    Vtable(slots)\n};\n")
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "command_list.rs"
+            module = source.with_suffix("")
+            module.mkdir()
+            (module / "indirect.rs").write_text("pub(super) const EXECUTE_SLOT: usize = 61;\n",
+                                                encoding="utf-8")
+            self.assertEqual(call("list", 2, parse_adapter(source_text, source))["ExecuteIndirect"],
+                             (61, "intended"))
+            with self.assertRaisesRegex(ValueError, "Unresolved slot index"):
+                parse_adapter(source_text.replace("EXECUTE_SLOT", "UNKNOWN_SLOT"), source)
+
 
 def report(root):
     """Print the classification and both callers for the adapter tables under `root`."""
     for interface in INTERFACES:
-        table = parse_adapter((root / SOURCES[interface]).read_text(encoding="utf-8"))
+        source = root / SOURCES[interface]
+        table = parse_adapter(source.read_text(encoding="utf-8"), source)
         verdict, rows, unmapped = classify(interface, table)
         print(f"{interface}: {len(table)} slots, {verdict}")
         insertion = LAYOUTS[interface]["insertion"]

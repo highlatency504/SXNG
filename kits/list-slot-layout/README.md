@@ -9,14 +9,14 @@ python -B kits/list-slot-layout/check.py --sxng-root ../SXNG --calls <file>
 
 The unit tests check that the table follows the insertion rule, that the classifier recognises each layout, a mixed table and a misplaced method, and that each synthetic caller reaches the intended methods through a table of its own layout. `--sxng-root` reads the `static VTABLE` blocks of the adapter's command list and queue and reports, for every assigned slot from the insertion point on, which layout it agrees with. It then runs the caller of each layout through the adapter table. `--calls` writes both callers as JSON: method, slot, byte offset and argument shape of every call from the insertion point on, for a native caller or a trace comparison. The kit does not change the adapter.
 
-## Result on main c809cd2
+## Baseline before the indirect execution fix
 
 | Table | Verdict | Layout 1 caller | Layout 2 caller |
 | --- | --- | --- | --- |
 | Command list | Mixed: `ExecuteIndirect` at 59 follows layout 1; the pipeline cache action (131), pipeline wait (132) and extended reset (139) follow layout 2. | The pipeline cache action, pipeline wait and extended reset reach unsupported slots. | `ExecuteIndirect` at 61 reaches an unsupported slot. The first inserted method at 59 reaches `ExecuteIndirect` with arguments of another shape. |
 | Queue | Layout 2 for all six positioned methods. | Five calls reach unsupported slots and `GetTimestampFrequency` at 16 reaches `Signal`. | All calls reach their methods; the two inserted methods are not implemented. |
 
-Neither caller is fully served by the current list table. The queue already follows layout 2, so a guest that uses layout 2 queues probably uses layout 2 lists. In that case `ExecuteIndirect` belongs at slot 61 and the inserted methods at 59 and 60 need their own entries. The [indirect execution kit](../indirect-execution) calls slot 59 and has to move with the adapter.
+The baseline list had mixed positions. After the adapter moved `ExecuteIndirect` to slot 61, the checker classified both tables as layout 2. The [indirect execution kit](../indirect-execution) exercises that call on the GPU. Slots 59 and 60 remain unsupported on the list, as do slots 14 and 15 on the queue.
 
 ## Observations that settle the layout
 
