@@ -1,10 +1,66 @@
 # DirectStorage compatibility
 
-`xcrdapi.dll` exposes the Xbox DirectStorage factory ABI and translates file ownership to Windows handles. Factory staging stores its size and defers allocation and scheduling until request execution is implemented.
+`xcrdapi.dll` exposes the console DirectStorage ABI. It reads files and memory, decompresses RFC 1950 streams on the CPU and reports completion through status arrays, fences and events. The contract follows the public [DirectStorage reference](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/dstorage/dstorage_members) and [overview](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/console/storage/directstorage/directstorage-overview).
 
-- `DStorageGetFactory` provides the supported factory IID. `QueryInterface` also accepts IUnknown and retains object identity. Reference operations preserve the static factory across subsequent acquisition.
-- `SetStagingBufferSize` supports zero and 32 MiB. A mutex serializes configuration with the file registry. Reconfiguration with a live file fails without changing the configured size.
-- `storage_file::open` requires the supported file IID, readable NUL-terminated UTF-16 input and writable output. It opens with `GENERIC_READ` and `FILE_SHARE_READ`. `Close` closes the handle, while the final reference releases the object. `GetHandle` returns a duplicated read-only handle owned by the caller. A mutex serializes duplication and closure; callers retain a reference during each FFI operation.
-- `CreateQueue` and `CreateStatusArray` return `E_NOTIMPL` and a null output. Asynchronous queues, scheduling and decompression remain planned.
+## Supported requests
 
-The synthetic checks cover factory identity and lifetime, staging configuration, read-only access and initialization without worker creation. Run the [Graphics suite](VERIFICATION.md). See the [factory API](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/dstorage/interfaces/idstoragefactoryx/idstoragefactoryx).
+| Source | Transformation | Result |
+| --- | --- | --- |
+| File | None | Overlapped reads directly into the destination in blocks of up to 4 MiB. |
+| File | Zlib | Reads through the staging budget and inflates into the destination. |
+| Memory | None or zlib | Copied or inflated on the CPU. Requires a realtime memory queue. |
+| Any | BCPack, swizzle or physical pages | Fails with `E_NOTIMPL`. |
+
+A request also fails with `E_INVALIDARG` when a reserved bit is set, its source type differs from the queue, a size is zero, uncompressed sizes differ, a compressed file offset is not aligned to 16 bytes, memory ranges overlap or resident buffers exceed 1 GiB. `IntermediateSize` is ignored without BCPack. Bytes after the end of a compressed stream are ignored; a stream that is truncated, damaged or does not fill the destination exactly fails with `ERROR_INVALID_DATA`.
+
+Enqueue methods return no result, so an invalid request occupies its queue position and fails there.
+
+## Queues and notification
+
+- Capacity is 128 to 8192 entries, with one slot reserved. An entry holds its slot until it retires. Enqueueing into a full queue blocks.
+- Work starts on `Submit`, or when half of the capacity has been enqueued since the last submission. `AutoSubmitDisabled` removes the second trigger, and `RequestCountUntilAutoSubmit` is then zero.
+- Requests start in queue order and may run concurrently. Entries retire in queue order: a status, fence or event is written only after every earlier entry finished and its bytes are visible to the CPU.
+- A status receives the first failure since the previous status or fence, or `S_OK`. A failed request does not hold back later entries. An event does not clear the pending failure.
+- `CancelRequestsWithTag` completes matching requests that have not started and stops running ones at the next block. Cancelled requests count as successful, and their destination contents are undefined.
+- Every failure increments the error record, stores the first failure in full and sets the manual-reset error event. `RetrieveErrorRecord` clears both. A failed `EnqueueSetEvent` is reported as a signal command with a null fence.
+- `Close` submits remaining entries and blocks until they retire; later enqueues are discarded. The final `Release` closes the queue. File `Close` blocks until submitted reads finish, and requests submitted afterwards fail with `ERROR_INVALID_HANDLE`.
+
+The guest keeps source and destination ranges, and any request name, valid until the request completes. Fences are retained and event handles are duplicated while they are queued.
+
+## Scheduling
+
+Six to nine workers start with the first submission and serve all queues. One worker is reserved for realtime queues, so decompression from memory progresses while file reads are saturated. Weighted fair queueing charges source bytes at 100, 10, 1 and 1 for low, normal, high and realtime priority. The module stays loaded once workers exist.
+
+Transient read errors, such as a lock conflict or resource exhaustion, are retried up to eight times with exponential delays totalling 255 ms. Other errors fail immediately.
+
+## Budgets and observation
+
+`SetStagingBufferSize` accepts 0, 16, 20, 24, 28 or 32 MiB while no queue or file exists. The budget covers leased and retained blocks. A worker leases at most one block of up to 4 MiB and waits when the budget is exhausted. Idle blocks are released with the last queue or file. A zero budget rejects compressed file reads with `E_UNEXPECTED`; other requests do not use staging.
+
+`GetStats` reports queues, submitted and running requests, bytes, storage requests, retries, decompression, staging stalls, open files, current and peak staging memory, and errors. Counters cover the process lifetime. Virtual disks are reported as zero.
+
+## Interface identity
+
+The factory and file accept their known IIDs and `IUnknown`. The public reference does not list the IIDs of queues and status arrays, so each object accepts the IID passed at creation and `IUnknown`; querying a queue for a different interface version returns `E_NOINTERFACE`.
+
+Method order for queues and status arrays, the 128 and 8192 capacity limits and the 64-character name limit follow the public Windows DirectStorage ABI. This order is an assumption for the console interfaces until a guest confirms it. The factory slots for `SetCpuAffinity` and `SetDebugFlags` share one handler that returns `S_OK`: affinity and debug flags are accepted and have no effect.
+
+## GPU destinations
+
+This contract is the input for GPU and physical-page destinations.
+
+1. A destination is currently a CPU-writable range. Inflation reads earlier output as history, so a write-combined or read-protected mapping needs an intermediate block charged to the staging budget.
+2. Physical pages arrive as 64 KiB page numbers with an offset into the first page. The memory module resolves them and keeps their backing alive from submission to retirement.
+3. Transformations apply in the order inflate, BCPack, swizzle. `IntermediateSize` is the BCPack stream size when both decompressors are used.
+4. The owner of GPU residency must receive the written address range after the last byte is stored and before the queue retires the request. A later fence signal then makes the range usable by GPU work that waits on it.
+5. A failed or cancelled request publishes its whole destination range as undefined.
+
+## Verification
+
+Build the engine, then run the synthetic storage kit from the laboratory checkout:
+
+```powershell
+python -B kits/storage/check.py <engine target directory>
+```
+
+The kit covers expected bytes, damaged streams, validation, ordering, cancellation, retries, closing, staging pressure, priorities and parallel producers. The [Graphics suite](VERIFICATION.md) covers factory identity and file ownership.
