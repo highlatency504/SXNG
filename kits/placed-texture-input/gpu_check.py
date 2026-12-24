@@ -9,6 +9,7 @@ import check_views as graphics
 import check_xmem as memory
 from check_abi import HR, PTR, U32, U64
 from check_device import method
+from check_xg import LayoutOut
 
 
 SHADER = b"""
@@ -22,8 +23,88 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 """
 
+VOLUME_SHADER = b"""
+Texture3D<float4> source : register(t0);
+RWTexture2D<uint> target : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height, depth;
+    source.GetDimensions(width, height, depth);
+    target[uint2(id.x, id.y + height * id.z)] = uint(round(source.Load(int4(id, 0)).r * 255));
+}
+"""
+
 
 class PlacedTextureCheck(graphics.DescriptorCompute):
+    def test_shader_reads_placed_volume_with_multiple_slices(self):
+        self.check_volume(9, 7, 5)
+
+    def test_single_voxel_retains_its_three_dimensional_view(self):
+        self.check_volume(1, 1, 1)
+
+    def check_volume(self, width, height, depth):
+        memory.XMEM = self.modules[0]
+        base = memory.reserve_graphics(1)
+        frames = memory.physical_frames(1)
+        self.addCleanup(memory.release_placeholder, base, 1)
+        self.addCleanup(memory.release_frames, frames)
+        self.addCleanup(memory.map_frames, base, 1)
+        self.assertEqual(memory.map_frames(base, 1, frames), base)
+
+        desc = texture.resource()
+        desc.dimension, desc.width, desc.height, desc.array = 4, width, height, depth
+        desc.format = graphics.R8G8B8A8_UNORM
+        xg = c.WinDLL(str(graphics.DIRECTORY / "xg_xs.dll"))
+        make = graphics.bind(xg, "XGCreateTextureComputer", HR, PTR, graphics.OUT)
+        plan = PTR()
+        self.assertEqual(make(c.byref(desc), c.byref(plan)), 0)
+        self.addCleanup(method(plan, 1, U32), plan)
+        layout = LayoutOut()
+        self.assertEqual(method(plan, 2, HR, PTR)(plan, c.byref(layout)), 0)
+        self.assertLessEqual(layout.size, memory.PAGE_BYTES)
+        expected = tuple((x * 17 + y * 31 + z * 53 + 7) & 255
+                         for z in range(depth) for y in range(height) for x in range(width))
+        linear = c.create_string_buffer(bytes(channel for value in expected for channel in (value, 0, 0, 255)))
+        tile = method(plan, 8, HR, PTR, U32, U32, PTR, U32, U32)
+        self.assertEqual(tile(plan, base, 0, 0, linear, width * 4, width * height * 4), 0)
+
+        device = self.device
+        heap = self.heap(2, True)
+        start = method(heap, 9, graphics.ADDRESS)(heap)
+        srv = c.create_string_buffer(struct.pack(
+            "<10IQ", desc.format, 8, texture.DEFAULT_COMPONENT_MAPPING, 0,
+            0, 1, 0, 0xCDCDCDCD, 0, 0, base))
+        method(device, 70, None, PTR, PTR, graphics.ADDRESS)(device, c.byref(desc), srv, start)
+        target = self.texture(width, height * depth, 1, graphics.R32_UINT, 8, flags=4)
+        readback = self.buffer(256 * height * depth, 3, 0x400)
+        uav = (U32 * 10)(graphics.R32_UINT, graphics.TEXTURE2D_VIEW)
+        method(device, 19, None, PTR, PTR, PTR, graphics.ADDRESS)(
+            device, target, None, c.byref(uav), start + graphics.STRIDE)
+        root = self.root_signature((((0, 1, 0), (1, 1, 0)),))
+        shader = graphics.compile_shader(VOLUME_SHADER)
+        compute = graphics.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, graphics.PIPELINE, (PTR,), c.byref(compute))
+        self.recorder()
+        commands = self.commands
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
+        method(commands, 35, None, U32, graphics.ADDRESS)(commands, 0, method(heap, 10, graphics.ADDRESS)(heap))
+        method(commands, 14, None, U32, U32, U32)(commands, width, height, depth)
+        self.transition(target, 8, 0x800)
+        self.copy_texture(
+            graphics.placed(readback, 0, width, height * depth, graphics.R32_UINT),
+            graphics.subresource(target, 0),
+        )
+        self.submit(1)
+        self.finish(1)
+        data = self.read(readback, 256 * height * depth)
+        actual = tuple(value for row in range(height * depth)
+                       for value in struct.unpack_from(f"<{width}I", data, row * 256))
+        self.assertEqual(actual, expected)
+
     def test_shader_reads_current_mapping_through_a_copied_view(self):
         memory.XMEM = self.modules[0]
         base = memory.reserve_graphics(1)
@@ -103,5 +184,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Sample a placed texture with the guest device.")
     parser.add_argument("directory", type=Path)
     graphics.DIRECTORY = parser.parse_args().directory.resolve(strict=True)
-    suite = unittest.TestSuite([PlacedTextureCheck("test_shader_reads_current_mapping_through_a_copied_view")])
+    suite = unittest.TestSuite(PlacedTextureCheck(case) for case in (
+        "test_shader_reads_current_mapping_through_a_copied_view",
+        "test_shader_reads_placed_volume_with_multiple_slices",
+        "test_single_voxel_retains_its_three_dimensional_view",
+    ))
     raise SystemExit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)
