@@ -29,7 +29,7 @@ mod xma_codec {
 }
 
 use xma::{DecoderError, StreamFormat};
-use xma_codec::{available, create_decoder};
+use xma_codec::CodecProvider;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -68,9 +68,8 @@ fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     match args[1].to_str().unwrap() {
         "missing" => {
-            assert!(!available());
             assert!(matches!(
-                create_decoder(format()),
+                CodecProvider::load(),
                 Err(DecoderError::Unavailable)
             ));
             println!(
@@ -78,18 +77,19 @@ fn main() {
             );
         }
         "present" => {
-            assert!(available());
             assert!(!codec_is_loaded());
+            let provider = CodecProvider::load().unwrap();
+            assert!(codec_is_loaded());
             assert!(matches!(
-                create_decoder(StreamFormat {
+                provider.create_decoder(StreamFormat {
                     sample_rate: 1,
                     channels: 2
                 }),
                 Err(DecoderError::InvalidData)
             ));
             let packet: [u8; 2048] = std::fs::read(&args[2]).unwrap().try_into().unwrap();
-            let mut first = create_decoder(format()).unwrap();
-            let mut second = create_decoder(format()).unwrap();
+            let mut first = provider.create_decoder(format()).unwrap();
+            let mut second = provider.create_decoder(format()).unwrap();
             assert!(codec_is_loaded());
             let mut buffer = [123i16; 257];
             assert_eq!(
@@ -124,6 +124,11 @@ fn main() {
             drop(first);
             assert!(codec_is_loaded());
             drop(second);
+            assert!(codec_is_loaded());
+            let third = provider.create_decoder(format()).unwrap();
+            drop(provider);
+            assert!(codec_is_loaded());
+            drop(third);
             assert!(!codec_is_loaded());
             println!(
                 "PASS Rust loader and trait decode, pending output, reset, shared provider, independent voices and final unload"
