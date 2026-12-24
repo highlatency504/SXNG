@@ -3,6 +3,7 @@ import ctypes as c
 import gc
 import json
 import math
+from multiprocessing.connection import Listener
 import os
 from pathlib import Path
 import shutil
@@ -14,6 +15,7 @@ import threading
 import time
 import unittest
 import uuid
+import zlib
 
 
 DIRECTORY = None
@@ -65,6 +67,9 @@ XBOX_LABELS = [4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 17, 20]
 A, B, X, Y = 0x4, 0x8, 0x10, 0x20
 MENU, VIEW, LEFT_SHOULDER, RIGHT_SHOULDER = 0x1, 0x2, 0x400, 0x800
 UP, DOWN, LEFT_THUMB, RIGHT_THUMB = 0x40, 0x80, 0x1000, 0x2000
+LEFT, RIGHT = 0x100, 0x200
+HAT = [UP, UP | RIGHT, RIGHT, RIGHT | DOWN, DOWN, DOWN | LEFT, LEFT, LEFT | UP]
+SONY, DUALSHOCK4, DUALSHOCK4_ADAPTER, DUALSENSE = 0x054C, 0x09CC, 0x0BA0, 0x0CE6
 KEY_UP, KEY_EXTENDED, KEY_E1 = 0x1, 0x2, 0x4
 LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, MIDDLE_DOWN, MIDDLE_UP, WHEEL = 0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x400
 
@@ -282,6 +287,38 @@ def msvc_layout(source):
         return dict(line.split("=") for line in probed.stdout.split())
 
 
+class ReportPipe:
+    def __init__(self, check, product, input_bytes, output_bytes):
+        self.path = rf"\\.\pipe\sxng-input-{uuid.uuid4()}"
+        self.input_bytes, self.output_bytes = input_bytes, output_bytes
+        listener = Listener(self.path, "AF_PIPE")
+        check.assertEqual(check.device_raw(self.path, SONY, product, input_bytes, output_bytes), OK)
+        self.connection = listener.accept()
+        listener.close()
+
+    def send(self, report):
+        self.connection.send_bytes(bytes(report).ljust(self.input_bytes, b"\0"))
+
+    def receive(self, timeout=5):
+        if not self.connection.poll(timeout):
+            return None
+        report = self.connection.recv_bytes()
+        if len(report) != self.output_bytes:
+            raise AssertionError(f"output report has {len(report)} bytes")
+        return report
+
+    def close(self):
+        self.connection.close()
+
+
+def extended(sticks=(128, 128, 128, 128), triggers=(0, 0), face=8, shoulders=0):
+    return bytes((*sticks, *triggers, 0x5A, face, shoulders, 0xFF, 0))
+
+
+def compact(sticks=(128, 128, 128, 128), triggers=(0, 0), face=8, shoulders=0):
+    return bytes((*sticks, face, shoulders, 0xFF, *triggers))
+
+
 class InputCheck(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -295,6 +332,7 @@ class InputCheck(unittest.TestCase):
         cls.applied_raw = bind(cls.dll, "SxngInputReplayRumble", HR, U32, c.POINTER(Rumble))
         cls.drain = bind(cls.dll, "SxngInputDrain", HR, U64)
         cls.key_raw = bind(cls.dll, "SxngInputReplayKey", HR, U32, U32, U32)
+        cls.device_raw = bind(cls.dll, "SxngInputReplayDevice", HR, c.c_wchar_p, U32, U32, U32, U32)
         cls.mouse_raw = bind(cls.dll, "SxngInputReplayMouse", HR, c.POINTER(Mouse), U64)
 
     def setUp(self):
@@ -1090,6 +1128,199 @@ class InputCheck(unittest.TestCase):
                 item.release()
             self.held.clear()
             self.assertEqual(self.input.release(), 0)
+        self.input = Input(self.dll)
+
+
+    def pipe(self, product, input_bytes, output_bytes):
+        pipe = ReportPipe(self, product, input_bytes, output_bytes)
+        self.addCleanup(pipe.close)
+        return pipe
+
+    def eventually(self, read, wanted, message=None):
+        limit = time.monotonic() + 5
+        while (value := read()) != wanted and time.monotonic() < limit:
+            time.sleep(0.002)
+        self.assertEqual(value, wanted, message)
+
+    def sample(self, slot=0):
+        identifier = b"SXNG" + bytes((REPLAY, slot)) + bytes(26)
+        result, device = self.input.find(identifier)
+        if result != OK:
+            return None
+        result, reading = self.input.current(KIND_GAMEPAD, device)
+        device.release()
+        if result != OK:
+            return None
+        values = reading.gamepad().values()
+        reading.release()
+        return values
+
+    def verify_controls(self, pipe, header, body):
+        def check(wanted, **fields):
+            pipe.send(header + body(**fields))
+            self.eventually(self.sample, expected(wanted), str(fields))
+
+        check(pad())
+        for index, buttons in enumerate(HAT):
+            check(pad(buttons), face=index)
+        for bit, button in ((0x10, X), (0x20, A), (0x40, B), (0x80, Y)):
+            check(pad(button), face=bit | 8)
+        for bit, button in ((0x1, LEFT_SHOULDER), (0x2, RIGHT_SHOULDER), (0x4, 0), (0x8, 0), (0x10, VIEW), (0x20, MENU),
+                            (0x40, LEFT_THUMB), (0x80, RIGHT_THUMB)):
+            check(pad(button), shoulders=bit)
+        check(pad(lt=1.0, rt=0.2), triggers=(255, 51))
+        check(pad(lx=-1.0, ly=1.0, rx=1.0, ry=-1.0), sticks=(0, 0, 255, 255))
+        check(pad(lx=1 / 127, ly=-1 / 127, rx=-1.0, ry=1.0), sticks=(129, 129, 1, 1))
+
+    def test_h01_wired_reports(self):
+        for product, body, output in ((DUALSENSE, extended, 48), (DUALSHOCK4, compact, 32)):
+            with self.subTest(product=hex(product)):
+                pipe = self.pipe(product, 64, output)
+                self.verify_controls(pipe, b"\x01", body)
+                pipe.close()
+                self.eventually(self.sample, None)
+
+    def test_h02_wireless_reports(self):
+        for product, size, header, body in ((DUALSENSE, 78, b"\x31\x10", extended), (DUALSHOCK4, 547, b"\x11\xc0\x00", compact)):
+            with self.subTest(product=hex(product)):
+                pipe = self.pipe(product, size, size)
+                self.verify_controls(pipe, b"\x01", compact)
+                self.verify_controls(pipe, header, body)
+                before = self.current().sequence()
+                pipe.send(b"\x7f" + bytes(20))
+                pipe.send(header + body(face=8 | 0x20))
+                self.eventually(self.sample, expected(pad(A)))
+                self.assertEqual(self.current().sequence(), before + 1, "unknown reports are ignored")
+                pipe.close()
+                self.eventually(self.sample, None)
+
+    def test_h03_empty_adapter(self):
+        pipe = self.pipe(DUALSHOCK4_ADAPTER, 64, 32)
+        empty = bytearray(b"\x01" + compact()).ljust(64, b"\0")
+        empty[31] = 0x4
+        pipe.send(empty)
+        time.sleep(0.05)
+        self.assertIsNone(self.sample())
+        pipe.send(b"\x01" + compact(face=0x28))
+        self.eventually(self.sample, expected(pad(A)))
+        pipe.send(empty)
+        self.eventually(self.sample, None)
+        self.assertEqual(self.device_status(0), 0)
+
+    def device_status(self, slot):
+        result, device = self.input.find(b"SXNG" + bytes((REPLAY, slot)) + bytes(26))
+        self.assertEqual(result, OK)
+        status = device.status()
+        device.release()
+        return status
+
+    def test_h04_slots_and_reconnection(self):
+        self.connect(0, pad(Y))
+        first, second = self.pipe(DUALSENSE, 64, 48), self.pipe(DUALSHOCK4, 64, 32)
+        first.send(b"\x01" + extended(face=0x28))
+        self.eventually(lambda: self.sample(1), expected(pad(A)))
+        second.send(b"\x01" + compact(face=0x48))
+        self.eventually(lambda: self.sample(2), expected(pad(B)))
+        self.assertEqual(self.sample(0), expected(pad(Y)))
+        first.close()
+        self.eventually(lambda: self.sample(1), None)
+        self.assertEqual(self.device_status(1), 0)
+        third = self.pipe(DUALSENSE, 78, 78)
+        third.send(b"\x01" + compact(face=0x88))
+        self.eventually(lambda: self.sample(1), expected(pad(Y)))
+        self.assertEqual(self.sample(2), expected(pad(B)))
+
+    def test_h05_vibration_reports(self):
+        wired = {DUALSENSE: (48, bytes((2, 3, 0, 128, 255))), DUALSHOCK4: (32, bytes((5, 1, 0, 0, 128, 255)))}
+        for product, (size, prefix) in wired.items():
+            with self.subTest(product=hex(product)):
+                pipe = self.pipe(product, 64, size)
+                pipe.send(b"\x01" + (extended if product == DUALSENSE else compact)())
+                self.eventually(self.sample, expected(pad()))
+                device = self.device_at(0)
+                self.assertIsNone(pipe.receive(0.05), "no output before the first request")
+                device.rumble(Rumble(1.0, 0.5, 0.0, 0.0))
+                self.assertEqual(pipe.receive(), prefix.ljust(size, b"\0"))
+                device.rumble(None)
+                self.assertEqual(pipe.receive(), prefix[:-2].ljust(size, b"\0"))
+                pipe.close()
+                self.eventually(self.sample, None)
+        for product, size, body in ((DUALSENSE, 78, extended), (DUALSHOCK4, 547, compact)):
+            with self.subTest(product=hex(product), wireless=True):
+                pipe = self.pipe(product, size, size)
+                pipe.send(b"\x01" + compact())
+                self.eventually(self.sample, expected(pad()))
+                device = self.device_at(0)
+                for sequence, (low, high) in enumerate(((1.0, 0.5), (0.5, 1.0))):
+                    device.rumble(Rumble(low, high, 0.0, 0.0))
+                    report = pipe.receive()
+                    motors = bytes((round(high * 255), round(low * 255)))
+                    header = (bytes((0x31, sequence << 4, 0x10, 3, 0)) if product == DUALSENSE
+                              else bytes((0x11, 0xC0, 0x20, 0xF1, 4, 0)))
+                    self.assertEqual(report[:len(header) + 2], header + motors)
+                    checksum = zlib.crc32(b"\xa2" + report[:74])
+                    self.assertEqual(int.from_bytes(report[74:78], "little"), checksum)
+                    self.assertFalse(any(report[78:]))
+                pipe.close()
+                self.eventually(self.sample, None)
+
+    def device_at(self, slot):
+        result, device = self.input.find(b"SXNG" + bytes((REPLAY, slot)) + bytes(26))
+        self.assertEqual(result, OK)
+        return self.keep(device)
+
+    def test_h06_vibration_lifetime(self):
+        pipe = self.pipe(DUALSENSE, 64, 48)
+        pipe.send(b"\x01" + extended())
+        self.eventually(self.sample, expected(pad()))
+        device = self.device_at(0)
+        device.rumble(Rumble(1.0, 1.0, 0.0, 0.0))
+        on, off = bytes((2, 3, 0, 255, 255)).ljust(48, b"\0"), bytes((2, 3)).ljust(48, b"\0")
+        self.assertEqual(pipe.receive(), on)
+        started = time.monotonic()
+        self.assertEqual(pipe.receive(), on, "active vibration is refreshed")
+        self.assertGreater(time.monotonic() - started, 1.5)
+        self.input.focus_policy(DISABLE_BACKGROUND_INPUT)
+        self.assertEqual(self.focus(0), OK)
+        self.assertEqual(pipe.receive(), off)
+        self.assertEqual(self.focus(1), OK)
+        self.assertEqual(pipe.receive(), on)
+        for item in reversed(self.held):
+            item.release()
+        self.held.clear()
+        self.assertEqual(self.input.release(), 0)
+        self.assertEqual(pipe.receive(), off, "vibration stops with the hub")
+        self.input = Input(self.dll)
+
+    def test_h07_profile_and_keyboard(self):
+        self.restart({"buttons": {"a": "b", "b": "a"}, "keys": {"y": "Space"}, "vibration": {"grips": 50}})
+        pipe = self.pipe(DUALSENSE, 64, 48)
+        pipe.send(b"\x01" + extended(face=0x28))
+        self.eventually(self.sample, expected(pad(B)))
+        self.key(0x39)
+        self.assertEqual(self.sample(), expected(pad(B | Y)))
+        self.device_at(0).rumble(Rumble(1.0, 0.0, 0.0, 0.0))
+        self.assertEqual(pipe.receive()[3:5], bytes((0, 128)))
+        pipe.close()
+        self.eventually(self.sample, expected(pad(Y)), "the keyboard keeps the slot connected")
+
+    def test_h08_invalid_devices(self):
+        missing = r"\\.\pipe\sxng-input-missing"
+        for arguments in ((missing, SONY, 0x1234, 64, 48), (missing, 0x045E, DUALSENSE, 64, 48),
+                          (missing, SONY, 0x10000 | DUALSENSE, 64, 48), ("", SONY, DUALSENSE, 64, 48),
+                          (None, SONY, DUALSENSE, 64, 48), ("x" * 600, SONY, DUALSENSE, 64, 48)):
+            self.assertEqual(self.device_raw(*arguments), INVALID_ARGUMENT)
+        self.assertEqual(self.device_raw(missing, SONY, DUALSENSE, 64, 48), OK)
+        pipe = self.pipe(DUALSENSE, 64, 48)
+        pipe.send(b"\x01" + extended(face=0x18))
+        self.eventually(self.sample, expected(pad(X)))
+        self.assertEqual(self.input.release(), 0)
+        self.assertEqual(self.device_raw(missing, SONY, DUALSENSE, 64, 48), ILLEGAL_METHOD_CALL)
+        self.assertEqual(self.select(HOST), OK)
+        self.input = Input(self.dll)
+        self.assertEqual(self.device_raw(missing, SONY, DUALSENSE, 64, 48), ILLEGAL_METHOD_CALL)
+        self.assertEqual(self.input.release(), 0)
+        self.assertEqual(self.select(REPLAY), OK)
         self.input = Input(self.dll)
 
 
