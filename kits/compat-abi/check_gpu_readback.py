@@ -372,6 +372,54 @@ class GpuReadback(views.DescriptorCompute):
     def test_completion_values_reach_registered_private_graphics_memory(self):
         self.exercise_completion_values(remap=False, private=True)
 
+    def test_completion_timestamps_use_the_native_gpu_clock(self):
+        guest = GuestMemory(self, private=True)
+        c.memset(guest.address - guest.GUARD, 0xA7, guest.COVERAGE + 2 * guest.GUARD)
+        guest.expected = guest.contents()
+        queue, _, commands = self.queue_and_list(DIRECT)
+        queries = self.create_object(39, "0d9658ae-ed45-469e-a61d-970ec583cab4",
+                                     (PTR,), (U32 * 3)(1, 2, 0))
+        brackets = self.buffer(16, 3, 0x400)
+        upload = self.buffer(4 * 1024 * 1024, 2, 0xAC3)
+        download = self.buffer(8 * 1024 * 1024, 3, 0x400)
+        end_query = method(commands, 29, None, PTR, U32, U32)
+        copy = method(commands, 15, None, PTR, U64, PTR, U64, U64)
+        timestamp = method(commands, 72, None, U64, U64, U32, U32)
+        end_query(commands, queries, 2, 0)
+        copy(commands, download, 0, upload, 0, 4 * 1024 * 1024)
+        for index in range(65):
+            timestamp(commands, guest.address + index * 8, 0, 0, 1)
+        copy(commands, download, 4 * 1024 * 1024, upload, 0, 4 * 1024 * 1024)
+        end_query(commands, queries, 2, 1)
+        method(commands, 30, None, PTR, U32, U32, U32, PTR, U64)(
+            commands, queries, 2, 0, 2, brackets, 0)
+        self.assertEqual(method(commands, 9, HR)(commands), 0)
+
+        gate, done = (self.create_object(36, FENCE, (U64, U32), 0, 0) for _ in range(2))
+        event, wait_event = self.completion_event()
+        self.assertEqual(method(queue, 17, HR, PTR, U64)(queue, gate, 1), 0)
+        try:
+            method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(commands))
+            self.signal(queue, done, 1)
+            self.assertEqual(method(done, 9, HR, U64, PTR)(done, 1, event), 0)
+            self.assertEqual(wait_event(event, 15), 258)
+            guest.assert_unchanged()
+        finally:
+            self.assertEqual(method(gate, 10, HR, U64)(gate, 1), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(method(done, 8, U64)(done), 1)
+
+        before, after = struct.unpack("<QQ", self.read(brackets, 16))
+        samples = struct.unpack("<65Q", c.string_at(guest.address, 65 * 8))
+        self.assertGreater(before, 0)
+        self.assertLess(before, after)
+        self.assertEqual(samples, tuple(sorted(samples)))
+        self.assertGreaterEqual(samples[0], before)
+        self.assertLessEqual(samples[-1], after)
+        contents = guest.contents()
+        self.assertEqual(contents[:guest.GUARD], guest.expected[:guest.GUARD])
+        self.assertEqual(contents[guest.GUARD + 65 * 8:], guest.expected[guest.GUARD + 65 * 8:])
+
     def exercise_address(self, separate_queues, invalidate=False):
         guest = GuestMemory(self)
         c.memset(guest.address - guest.GUARD, 0xA7, guest.COVERAGE + 2 * guest.GUARD)
@@ -712,6 +760,7 @@ if __name__ == "__main__":
         GpuReadback("test_completion_value_writes_follow_the_gpu_and_recording_order"),
         GpuReadback("test_completion_value_write_rejects_a_stale_mapping"),
         GpuReadback("test_completion_values_reach_registered_private_graphics_memory"),
+        GpuReadback("test_completion_timestamps_use_the_native_gpu_clock"),
         GpuReadback("test_address_uav_automatically_publishes_to_guest_memory"),
         GpuReadback("test_address_uav_cross_queue_publication_detects_stale_mapping"),
         GpuReadback("test_address_uav_uses_pending_gpu_bytes_for_the_next_batch"),
