@@ -96,6 +96,7 @@ struct Recording {
     allocator: AllocatorRef,
     address_reads: Vec<AddressRead>,
     value_writes: Vec<writeback::ValueWrite>,
+    timestamp_queries: Option<values::TimestampQueries>,
     bindings: Bindings,
     graphics_bindings: Bindings,
     raster: draw::Raster,
@@ -345,6 +346,7 @@ pub(super) unsafe extern "system" fn create_x(
             allocator,
             address_reads: Vec::new(),
             value_writes: Vec::new(),
+            timestamp_queries: None,
             bindings: Bindings::default(),
             graphics_bindings: Bindings::default(),
             raster: draw::Raster::default(),
@@ -484,6 +486,7 @@ unsafe extern "system" fn reset(
     recording.allocator = next;
     recording.address_reads.clear();
     recording.value_writes.clear();
+    recording.timestamp_queries = None;
     recording.bindings = Bindings::default();
     recording.graphics_bindings = Bindings::default();
     recording.raster = draw::Raster::default();

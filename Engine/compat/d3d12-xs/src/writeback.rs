@@ -3,7 +3,7 @@ use std::{
     ffi::c_void,
     mem::ManuallyDrop,
     ops::Range,
-    ptr,
+    ptr, slice,
     sync::{Arc, Mutex},
 };
 
@@ -448,11 +448,17 @@ pub(super) struct PendingWrite {
     token: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct ValueWrite {
     address: usize,
     bytes: usize,
-    value: u64,
+    source: ValueSource,
+}
+
+#[derive(Clone)]
+enum ValueSource {
+    Literal(u64),
+    Timestamp(ID3D12QueryHeap, u32),
 }
 
 impl ValueWrite {
@@ -463,8 +469,12 @@ impl ValueWrite {
         .then_some(Self {
             address,
             bytes,
-            value,
+            source: ValueSource::Literal(value),
         })
+    }
+
+    pub(super) fn use_timestamp(&mut self, heap: ID3D12QueryHeap, index: u32) {
+        self.source = ValueSource::Timestamp(heap, index);
     }
 
     fn range(&self) -> Range<usize> {
@@ -712,6 +722,43 @@ impl NativeList {
     }
 }
 
+struct TimestampResults {
+    native: ID3D12Resource,
+    count: usize,
+}
+
+impl TimestampResults {
+    fn map(&self) -> Result<MappedTimestamps<'_>, i32> {
+        let mut data = ptr::null_mut::<c_void>();
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: self.count * size_of::<u64>(),
+        };
+        unsafe { self.native.Map(0, Some(&range), Some(&mut data)) }
+            .map_err(|error| error.code().0)?;
+        let data = data.cast::<u64>();
+        if data.is_null() || !data.is_aligned() {
+            unsafe { self.native.Unmap(0, Some(&D3D12_RANGE::default())) };
+            return Err(E_FAIL);
+        }
+        Ok(MappedTimestamps {
+            native: &self.native,
+            values: unsafe { slice::from_raw_parts(data, self.count) },
+        })
+    }
+}
+
+struct MappedTimestamps<'a> {
+    native: &'a ID3D12Resource,
+    values: &'a [u64],
+}
+
+impl Drop for MappedTimestamps<'_> {
+    fn drop(&mut self) {
+        unsafe { self.native.Unmap(0, Some(&D3D12_RANGE::default())) };
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Transfers {
     uploads: Vec<Upload>,
@@ -720,6 +767,7 @@ pub(super) struct Transfers {
     prelude: Option<NativeList>,
     prelude_ids: Option<(AllocatorId, ListId)>,
     tail: Option<NativeList>,
+    timestamps: Option<TimestampResults>,
     reused: Vec<u64>,
 }
 
@@ -738,9 +786,8 @@ impl Transfers {
             .try_reserve_exact(values.len())
             .map_err(|_| E_OUTOFMEMORY)?;
         for value in values {
-            transfers
-                .values
-                .push((value, Capture::value(value.address, value.bytes)?));
+            let capture = Capture::value(value.address, value.bytes)?;
+            transfers.values.push((value, capture));
         }
         if let Err(error) = transfers.prepare_inner(tracker, host, native_kind, kind, plans) {
             transfers.release(tracker);
@@ -888,12 +935,27 @@ impl Transfers {
         if plan.len() != self.downloads.len() || plan.len() != tickets.len() {
             return Err(E_INVALIDARG);
         }
-        if plan.is_empty() {
+        let queries = self
+            .values
+            .iter()
+            .filter_map(|(write, _)| match &write.source {
+                ValueSource::Timestamp(heap, index) => Some((heap, *index)),
+                ValueSource::Literal(_) => None,
+            });
+        let query_count = queries.clone().count();
+        if plan.is_empty() && query_count == 0 {
             return Ok(());
         }
         let tail = NativeList::new(host, kind)?;
-        let enhanced: ID3D12GraphicsCommandList7 =
-            tail.list.cast().map_err(|error| error.code().0)?;
+        let enhanced = if plan.is_empty() {
+            None
+        } else {
+            Some(
+                tail.list
+                    .cast::<ID3D12GraphicsCommandList7>()
+                    .map_err(|error| error.code().0)?,
+            )
+        };
         for ((copy, ticket), download) in plan.iter().zip(tickets).zip(&mut self.downloads) {
             if copy.copy != download.copy() || ticket.destination() != download.id {
                 return Err(E_INVALIDARG);
@@ -924,7 +986,7 @@ impl Transfers {
                     access = D3D12_BARRIER_ACCESS_COMMON;
                 }
                 buffer_barrier(
-                    &enhanced,
+                    enhanced.as_ref().ok_or(E_INVALIDARG)?,
                     &download.shadow.native,
                     sync,
                     access,
@@ -942,6 +1004,34 @@ impl Transfers {
                 )
             };
             download.ticket = Some(*ticket);
+        }
+        if query_count != 0 {
+            let bytes = query_count
+                .checked_mul(size_of::<u64>())
+                .ok_or(E_OUTOFMEMORY)?;
+            let native = buffer(
+                host,
+                bytes as u64,
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            for (offset, (heap, index)) in queries.enumerate() {
+                unsafe {
+                    tail.list.ResolveQueryData(
+                        heap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        index,
+                        1,
+                        &native,
+                        (offset * size_of::<u64>()) as u64,
+                    );
+                }
+            }
+            self.timestamps = Some(TimestampResults {
+                native,
+                count: query_count,
+            });
         }
         unsafe { tail.list.Close() }.map_err(|error| error.code().0)?;
         self.tail = Some(tail);
@@ -974,9 +1064,23 @@ impl Transfers {
                 outcome = PublicationOutcome::Failed;
             }
         }
-        for (value, capture) in &mut self.values {
-            if capture.publish_value(value.value).is_err() {
-                outcome = PublicationOutcome::Failed;
+        {
+            let timestamps = self
+                .timestamps
+                .as_ref()
+                .and_then(|results| results.map().ok());
+            let mut samples = timestamps
+                .as_ref()
+                .into_iter()
+                .flat_map(|mapped| mapped.values);
+            for (write, capture) in &mut self.values {
+                let value = match &write.source {
+                    ValueSource::Literal(value) => Some(*value),
+                    ValueSource::Timestamp(..) => samples.next().copied(),
+                };
+                if value.is_none_or(|value| capture.publish_value(value).is_err()) {
+                    outcome = PublicationOutcome::Failed;
+                }
             }
         }
         let result = if self.write_count() == 0 {

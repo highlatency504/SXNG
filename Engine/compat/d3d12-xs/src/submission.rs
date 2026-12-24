@@ -414,7 +414,7 @@ impl Runtime {
         values.extend(
             lists
                 .iter()
-                .flat_map(|list| list.value_writes.iter().copied()),
+                .flat_map(|list| list.value_writes.iter().cloned()),
         );
         let plans = writeback::plan(
             lists.iter().flat_map(SubmissionList::shadow_uses),
