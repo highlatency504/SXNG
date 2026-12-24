@@ -87,6 +87,7 @@ impl Drop for Layout {
 
 #[derive(Clone, Copy)]
 enum Shape {
+    Line,
     Plane,
     Volume,
     Cube,
@@ -96,7 +97,7 @@ enum Shape {
 impl Shape {
     fn subresources(self) -> (u32, u32) {
         match self {
-            Self::Plane | Self::Volume => (0, 1),
+            Self::Line | Self::Plane | Self::Volume => (0, 1),
             Self::Cube => (0, u32::from(CUBE_FACES)),
             Self::Array { first, count, .. } => (u32::from(first), u32::from(count)),
         }
@@ -135,6 +136,13 @@ impl View {
         }
         let view = D3D12_SRV_DIMENSION(words[1] as i32);
         let shape = match (declaration.Dimension, view) {
+            (D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1D)
+                if declaration.Height == 1
+                    && declaration.DepthOrArraySize == 1
+                    && words[6] == 0 =>
+            {
+                Shape::Line
+            }
             (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2D)
                 if declaration.DepthOrArraySize == 1 && words[6..8] == [0, 0] =>
             {
@@ -194,6 +202,7 @@ impl View {
                 count: (words[7] >> 16) as u16,
                 cube: words[5] >> 16 == 4,
             },
+            5 => Shape::Line,
             _ => return None,
         };
         Some(Self {
@@ -210,6 +219,7 @@ impl View {
 
     pub(super) fn record(&self) -> [u32; 8] {
         let (shape, layers) = match self.shape {
+            Shape::Line => (5, 0),
             Shape::Plane => (0, 0),
             Shape::Volume => (1, 0),
             Shape::Cube => (2, 0),
@@ -229,6 +239,7 @@ impl View {
 
     fn desc(&self, layout: D3D12_TEXTURE_LAYOUT) -> D3D12_RESOURCE_DESC {
         let dimension = match self.shape {
+            Shape::Line => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
             Shape::Plane | Shape::Cube | Shape::Array { .. } => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Shape::Volume => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         };
@@ -250,6 +261,9 @@ impl View {
 
     pub(super) fn source(&self, device: &Device) -> Option<Range<usize>> {
         let required = match self.shape {
+            Shape::Line if self.height == 1 && self.depth_or_array == 1 => {
+                D3D12_FORMAT_SUPPORT1_TEXTURE1D
+            }
             Shape::Plane if self.depth_or_array == 1 => D3D12_FORMAT_SUPPORT1_TEXTURE2D,
             Shape::Volume
                 if u32::from(self.width.max(self.height).max(self.depth_or_array))
@@ -320,6 +334,15 @@ impl View {
         let native = resource::committed_on(&device.host, &heap, &native_desc, state, None)?;
         let upload = upload::upload_buffer(&device.host, footprints.bytes as u64)?;
         let (dimension, data) = match self.shape {
+            Shape::Line => (
+                D3D12_SRV_DIMENSION_TEXTURE1D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
             Shape::Plane => (
                 D3D12_SRV_DIMENSION_TEXTURE2D,
                 D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
