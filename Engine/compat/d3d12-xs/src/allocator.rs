@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use sxng_command_state::AllocatorId;
 use windows::{
     Win32::Graphics::Direct3D12::{
         D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
@@ -21,6 +22,7 @@ use super::{
     compute::Dispatch,
     device::{Device, DeviceRef},
     object::{ALLOCATOR, Header, Vtable, pageable_interface, unsupported_slots},
+    submission,
 };
 
 const ALLOCATOR_IID: GUID = GUID::from_u128(0x6102dee4_af59_4b09_b999_b44d73f09b24);
@@ -30,12 +32,33 @@ struct Allocator {
     object: Header<24>,
     kind: D3D12_COMMAND_LIST_TYPE,
     host: ID3D12CommandAllocator,
-    uploads: Mutex<Vec<ID3D12Resource>>,
-    dispatches: Mutex<Vec<Arc<Dispatch>>>,
+    resources: Arc<Mutex<Resources>>,
     parent: DeviceRef,
+    id: Option<AllocatorId>,
+}
+
+#[derive(Default)]
+struct Resources {
+    uploads: Vec<ID3D12Resource>,
+    dispatches: Vec<Arc<Dispatch>>,
 }
 
 pub(super) struct AllocatorRef(*mut Allocator);
+
+pub(super) struct RetainedAllocator {
+    _host: ID3D12CommandAllocator,
+    _resources: Arc<Mutex<Resources>>,
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            unsafe { &*self.parent.as_ptr() }
+                .commands
+                .retired_allocator(id);
+        }
+    }
+}
 
 impl AllocatorRef {
     pub(super) unsafe fn acquire(
@@ -60,19 +83,35 @@ impl AllocatorRef {
         unsafe { &(*self.0).host }
     }
 
+    pub(super) fn id(&self) -> Option<AllocatorId> {
+        unsafe { (*self.0).id }
+    }
+
+    pub(super) fn snapshot(&self) -> RetainedAllocator {
+        let allocator = unsafe { &*self.0 };
+        RetainedAllocator {
+            _host: allocator.host.clone(),
+            _resources: allocator.resources.clone(),
+        }
+    }
+
     pub(super) fn hold_upload(&self, upload: &ID3D12Resource) -> Result<(), i32> {
-        let mut uploads = unsafe { &(*self.0).uploads }.lock().map_err(|_| E_FAIL)?;
-        uploads.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
-        uploads.push(upload.clone());
+        let mut resources = unsafe { &(*self.0).resources }.lock().map_err(|_| E_FAIL)?;
+        resources
+            .uploads
+            .try_reserve(1)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        resources.uploads.push(upload.clone());
         Ok(())
     }
 
     pub(super) fn hold_dispatch(&self, dispatch: Arc<Dispatch>) -> Result<(), i32> {
-        let mut recorded = unsafe { &(*self.0).dispatches }
-            .lock()
-            .map_err(|_| E_FAIL)?;
-        recorded.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
-        recorded.push(dispatch);
+        let mut resources = unsafe { &(*self.0).resources }.lock().map_err(|_| E_FAIL)?;
+        resources
+            .dispatches
+            .try_reserve(1)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        resources.dispatches.push(dispatch);
         Ok(())
     }
 }
@@ -140,13 +179,25 @@ pub(super) unsafe extern "system" fn create(
         Ok(host) => host,
         Err(error) => return error.code().0,
     };
+    let id = if let Some(kind) = submission::kind(kind) {
+        let mut commands = match unsafe { &*parent }.commands.lock() {
+            Ok(commands) => commands,
+            Err(error) => return error,
+        };
+        match commands.tracker.create_allocator(kind) {
+            Ok(id) => Some(id),
+            Err(error) => return submission::hresult(error),
+        }
+    } else {
+        None
+    };
     let allocator = Box::new(Allocator {
         object: Header::new(&VTABLE),
         kind,
         host,
-        uploads: Mutex::new(Vec::new()),
-        dispatches: Mutex::new(Vec::new()),
+        resources: Arc::new(Mutex::new(Resources::default())),
         parent: unsafe { DeviceRef::retain(parent) },
+        id,
     });
     unsafe { out.write(Box::into_raw(allocator).cast()) };
     S_OK
@@ -197,16 +248,31 @@ unsafe extern "system" fn get_device(
 
 unsafe extern "system" fn reset(this: *const Allocator) -> i32 {
     let allocator = unsafe { &*this };
-    let Ok(mut uploads) = allocator.uploads.lock() else {
-        return E_FAIL;
+    let device = unsafe { &*allocator.parent.as_ptr() };
+    let mut commands = if let Some(id) = allocator.id {
+        let commands = match device.commands.lock() {
+            Ok(commands) => commands,
+            Err(error) => return error,
+        };
+        if let Err(error) = commands.tracker.can_reset_allocator(id) {
+            return submission::hresult(error);
+        }
+        Some(commands)
+    } else {
+        None
     };
-    let Ok(mut dispatches) = allocator.dispatches.lock() else {
+    let Ok(mut resources) = allocator.resources.lock() else {
         return E_FAIL;
     };
     if let Err(error) = unsafe { allocator.host.Reset() } {
         return error.code().0;
     }
-    uploads.clear();
-    dispatches.clear();
+    if let (Some(commands), Some(id)) = (&mut commands, allocator.id)
+        && let Err(error) = commands.tracker.reset_allocator(id)
+    {
+        return submission::hresult(error);
+    }
+    resources.uploads.clear();
+    resources.dispatches.clear();
     S_OK
 }
