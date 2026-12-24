@@ -1,10 +1,12 @@
 mod image;
+mod linkage;
 
 use std::{fmt, fs::File, io, path::Path};
 
 use serde::Serialize;
 
 use image::{Image, Section};
+pub use linkage::{ImportedModule, Symbol, exported_symbols, imported_modules};
 
 const IMPORT_DIRECTORY: usize = 1;
 const TLS_DIRECTORY: usize = 9;
@@ -88,7 +90,10 @@ fn inspect_file(
     expected: Option<ImageKind>,
 ) -> Result<(ImageKind, Inspection), InspectError> {
     let (mut image, kind) = Image::read(file, expected)?;
-    let imports = read_imports(&mut image)?;
+    let imports = linkage::import_descriptors(&mut image)?
+        .into_iter()
+        .map(|descriptor| descriptor.name)
+        .collect();
     let has_tls = match image.directory(TLS_DIRECTORY, "tls")? {
         Some((rva, size)) => {
             if size < TLS_DIRECTORY_SIZE as u32 {
@@ -109,48 +114,6 @@ fn inspect_file(
             imports,
             has_tls,
         },
-    ))
-}
-
-fn read_imports(image: &mut Image) -> Result<Vec<String>, InspectError> {
-    let Some((rva, size)) = image.directory(IMPORT_DIRECTORY, "imports")? else {
-        return Ok(Vec::new());
-    };
-
-    let mut imports = Vec::new();
-    let descriptor_size = IMPORT_DESCRIPTOR_SIZE as u32;
-    for index in 0..(size / descriptor_size).min(MAX_IMPORTS + 1) {
-        let descriptor =
-            image.read_rva::<IMPORT_DESCRIPTOR_SIZE>(rva + index * descriptor_size, "imports")?;
-        if descriptor.iter().all(|&byte| byte == 0) {
-            return Ok(imports);
-        }
-        if index == MAX_IMPORTS {
-            break;
-        }
-
-        let name_rva = u32_at(&descriptor, 12);
-        if name_rva == 0 {
-            return Err(invalid("imports", "import descriptor has no module name"));
-        }
-        let mut bytes = [0; MAX_MODULE_NAME_BYTES];
-        let bytes = image.read_rva_prefix(name_rva, &mut bytes, "imports")?;
-        let name_end = bytes
-            .iter()
-            .position(|&byte| byte == 0)
-            .ok_or_else(|| invalid("imports", "import module name is unterminated or too long"))?;
-        let name = &bytes[..name_end];
-        if name.is_empty() || !name.iter().all(|&byte| (0x20..=0x7e).contains(&byte)) {
-            return Err(invalid(
-                "imports",
-                "import module name is not printable ASCII",
-            ));
-        }
-        imports.push(String::from_utf8_lossy(name).into_owned());
-    }
-    Err(invalid(
-        "imports",
-        "import table has no terminator within its size and descriptor limit",
     ))
 }
 
