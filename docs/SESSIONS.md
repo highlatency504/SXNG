@@ -82,9 +82,10 @@ Publication relies on `SetFileInformationByHandle`. The expected data volume is 
 sxng-runner session <image> --data-dir <dir> --installation <guid> [--set key=value]...
 sxng-runner run <image> --data-dir <dir> --installation <guid> [--set key=value]... [--trace]
 sxng-runner run <image> --state-dir <dir> [--trace]
+sxng-runner link <image>
 ```
 
-`session` prepares the space and reports identity, build, paths, configuration and catalog without executing the image. `run` with an installation uses `saves/` as the guest file root and adds the same `session` object to its report. Reported paths are canonical Windows filesystem paths and can include an extended path prefix. The report schema remains 1 because the field is optional. The image stays open without write sharing from hashing until the guest ends, so the recorded build is the one that runs.
+`link` reports [module resolution](GUEST-PROTOCOL.md#module-resolution) and touches no state. `session` prepares the space and reports identity, build, paths, configuration and catalog without executing the image. `run` with an installation uses `saves/` as the guest file root and adds the same `session` object to its report. Reported paths are canonical Windows filesystem paths and can include an extended path prefix. The report schema remains 1 because the field is optional. The image stays open without write sharing from hashing until the guest ends, so the recorded build is the one that runs.
 
 | Code | Phase | Cause |
 | --- | --- | --- |

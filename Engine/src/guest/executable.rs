@@ -13,7 +13,11 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        NTSTATUS, STATUS_DLL_INIT_FAILED, STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND,
+        STATUS_INVALID_IMAGE_FORMAT, STATUS_INVALID_IMAGE_HASH, STATUS_INVALID_IMAGE_NOT_MZ,
+        STATUS_INVALID_IMAGE_PROTECT, STATUS_ORDINAL_NOT_FOUND, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -27,17 +31,32 @@ use windows_sys::Win32::{
 use super::{
     RunError,
     files::Files,
+    modules::InheritedDirectory,
     wire::{self, Outcome},
 };
 
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+const LOADER_FAILURES: [NTSTATUS; 8] = [
+    STATUS_DLL_INIT_FAILED,
+    STATUS_DLL_NOT_FOUND,
+    STATUS_ENTRYPOINT_NOT_FOUND,
+    STATUS_INVALID_IMAGE_FORMAT,
+    STATUS_INVALID_IMAGE_HASH,
+    STATUS_INVALID_IMAGE_NOT_MZ,
+    STATUS_INVALID_IMAGE_PROTECT,
+    STATUS_ORDINAL_NOT_FOUND,
+];
+
 pub(super) fn run(
     image: &Path,
+    modules: &Path,
     files: Files,
     time_limit: Duration,
     trace: impl Fn(&'static str),
 ) -> Result<(u32, u32, Outcome), RunError> {
     trace("process");
-    let mut child = GuestProcess::start(image).map_err(RunError::Load)?;
+    let mut child =
+        GuestProcess::start(image, modules).map_err(|error| RunError::Load(error.to_string()))?;
     let deadline = Instant::now() + time_limit;
     let process_id = child.process.id();
     let input = child
@@ -71,7 +90,10 @@ pub(super) fn run(
     broker
         .join()
         .map_err(|_| RunError::Protocol("guest service broker stopped".into()))?;
-    let outcome = result?;
+    let outcome = match result {
+        Err(RunError::Disconnected(error)) => return Err(child.disconnected(error, deadline)),
+        result => result?,
+    };
 
     trace("wait");
     let exit_code = child.wait_until(deadline)?;
@@ -84,7 +106,7 @@ struct GuestProcess {
 }
 
 impl GuestProcess {
-    fn start(image: &Path) -> io::Result<Self> {
+    fn start(image: &Path, modules: &Path) -> io::Result<Self> {
         let job = job_for_guest()?;
         let parent = image.parent().ok_or_else(|| {
             io::Error::new(
@@ -92,6 +114,7 @@ impl GuestProcess {
                 "guest image has no parent directory",
             )
         })?;
+        let inherited = InheritedDirectory::set(modules)?;
         let process = Command::new(image)
             .current_dir(parent)
             .stdin(Stdio::piped())
@@ -99,6 +122,7 @@ impl GuestProcess {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
+        drop(inherited);
         let assigned =
             unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) };
         let guest = Self {
@@ -109,6 +133,18 @@ impl GuestProcess {
             return Err(io::Error::last_os_error());
         }
         Ok(guest)
+    }
+
+    fn disconnected(&mut self, error: io::Error, deadline: Instant) -> RunError {
+        match self.wait_until(deadline.min(Instant::now() + EXIT_GRACE)) {
+            Ok(status) if LOADER_FAILURES.contains(&(status as NTSTATUS)) => {
+                RunError::Loader(status)
+            }
+            Ok(status) => RunError::Protocol(format!(
+                "guest process ended with status 0x{status:08X} before completing the protocol"
+            )),
+            Err(_) => RunError::Protocol(format!("guest pipe: {error}")),
+        }
     }
 
     fn wait_until(&mut self, deadline: Instant) -> Result<u32, RunError> {
