@@ -767,6 +767,54 @@ class DescriptorCompute(unittest.TestCase):
                 end = start + level.width * 2
                 self.assertEqual(actual[start + 2048:end + 2048], payload[start:end], f"mip {index}, row {row}")
 
+    def test_committed_resource3_preserves_guest_metadata_and_clears_after_transition(self):
+        self.recorder()
+        create = method(self.device, 127, HR, PTR, U32, PTR, U32, PTR, PTR, U32, PTR, PTR, OUT)
+        heap = HeapProperties(1, 0, 0, 1, 1)
+        desc = AddressBufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0x300005)
+        color = (c.c_float * 4)(64 / 255, 128 / 255, 1, 1)
+        clear = ClearValue(R8G8B8A8_UNORM, color)
+
+        def make(layout=3, heap_flags=8, protected=None, count=0, formats=None, expected=0):
+            texture = PTR(1)
+            packet = c.create_string_buffer(c.sizeof(desc) + 1)
+            c.memmove(c.byref(packet, 1), c.byref(desc), c.sizeof(desc))
+            status = create(self.device, c.byref(heap), heap_flags, c.byref(packet, 1), layout,
+                            c.byref(clear), protected, count, formats, guid(RESOURCE), c.byref(texture))
+            self.assertEqual(status, expected)
+            if expected:
+                self.assertIsNone(texture.value)
+                return None
+            return self.own(texture)
+
+        texture = make()
+        reported = BufferDesc()
+        flags = U32()
+        method(texture, 10, None, PTR)(texture, c.byref(reported))
+        for name, _ in BufferDesc._fields_:
+            self.assertEqual(getattr(reported, name), getattr(desc, name), name)
+        self.assertEqual(method(texture, 14, HR, PTR, PTR)(texture, None, c.byref(flags)), 0)
+        self.assertEqual(flags.value, 8)
+        make(layout=12, expected=NOT_IMPLEMENTED)
+        make(protected=1, expected=NOT_IMPLEMENTED)
+        make(count=1, expected=INVALID_ARGUMENT)
+        make(count=1, formats=c.byref(U32(R8G8B8A8_UNORM)), expected=NOT_IMPLEMENTED)
+        desc.feedback[0] = 4
+        make(expected=NOT_IMPLEMENTED)
+
+        targets = self.heap(1, False, 2)
+        start = method(targets, 9, ADDRESS)(targets)
+        method(self.device, 20, None, PTR, PTR, ADDRESS)(self.device, texture, None, start)
+        self.transition(texture, 8, RENDER_TARGET)
+        method(self.commands, 52, None, ADDRESS, PTR, U32, PTR)(self.commands, start, color, 0, None)
+        self.transition(texture, RENDER_TARGET, COPY_SOURCE)
+        readback = self.buffer(1024, 3, 0x400)
+        self.copy_texture(placed(readback, 0, 8, 4), subresource(texture, 0))
+        self.submit(1)
+        actual = self.read(readback, 1024)
+        for row in range(4):
+            self.assertEqual(actual[row * 256:row * 256 + 32], bytes((64, 128, 255, 255)) * 8)
+
     def test_render_and_depth_views_clear_the_selected_texture_regions(self):
         device = self.device
         self.recorder()
