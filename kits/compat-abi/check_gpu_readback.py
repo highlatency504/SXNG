@@ -55,7 +55,7 @@ def reference_values(seeds, iterations, salt):
     return struct.pack(f"<{LANES}I", *result)
 
 
-class GuestPublication:
+class GuestMemory:
     COVERAGE = 1024
     GUARD = 16
     OFFSETS = (16, 544)
@@ -63,8 +63,6 @@ class GuestPublication:
     def __init__(self, test):
         self.test = test
         memory.XMEM = test.modules[0]
-        self.capture, self.publish, self.cancel = memory.writeback_functions()
-        self.token = None
         self.base = memory.reserve_graphics(2)
         test.addCleanup(lambda: test.assertTrue(memory.release_placeholder(self.base, 2)))
         self.pages = memory.physical_frames(3)
@@ -73,9 +71,27 @@ class GuestPublication:
         self.replacement = (memory.SIZE_T * 2)(self.pages[0], self.pages[2])
         test.assertEqual(memory.map_frames(self.base, 2, self.original), self.base)
         test.addCleanup(lambda: test.assertEqual(memory.map_frames(self.base, 2), self.base))
-        test.addCleanup(self.cancel_pending)
         self.address = self.base + memory.PAGE_BYTES - 128
         self.expected = b""
+
+    def contents(self):
+        return c.string_at(self.address - self.GUARD, self.COVERAGE + 2 * self.GUARD)
+
+    def assert_unchanged(self):
+        self.test.assertEqual(self.contents(), self.expected)
+
+    def replace_and_restore(self):
+        self.test.assertEqual(memory.map_frames(self.base, 2, self.replacement), self.base)
+        self.test.assertEqual(memory.map_frames(self.base, 2, self.original), self.base)
+        self.assert_unchanged()
+
+
+class GuestPublication(GuestMemory):
+    def __init__(self, test):
+        super().__init__(test)
+        self.capture, self.publish, self.cancel = memory.writeback_functions()
+        self.token = None
+        test.addCleanup(self.cancel_pending)
 
     def recapture(self):
         token = U64()
@@ -88,17 +104,6 @@ class GuestPublication:
         self.recapture()
         c.memset(self.address + 400, 0xCC, 32)
         self.expected = self.contents()
-
-    def contents(self):
-        return c.string_at(self.address - self.GUARD, self.COVERAGE + 2 * self.GUARD)
-
-    def assert_unchanged(self):
-        self.test.assertEqual(self.contents(), self.expected)
-
-    def replace_and_restore(self):
-        self.test.assertEqual(memory.map_frames(self.base, 2, self.replacement), self.base)
-        self.test.assertEqual(memory.map_frames(self.base, 2, self.original), self.base)
-        self.assert_unchanged()
 
     def deliver(self, data, stale):
         self.assert_unchanged()
@@ -281,6 +286,282 @@ class GpuReadback(views.DescriptorCompute):
     def test_guest_publication_from_completed_cross_queue_readback(self):
         self.exercise(True, guest_publication=True)
 
+    def exercise_address(self, separate_queues, invalidate=False):
+        guest = GuestMemory(self)
+        c.memset(guest.address - guest.GUARD, 0xA7, guest.COVERAGE + 2 * guest.GUARD)
+        desc = views.AddressBufferDesc(1, 0, guest.COVERAGE, 1, 1, 1, 0, 1, 0, 1, 0x20004)
+        output = self.create_object(133, views.RESOURCE, (views.ADDRESS, PTR, c.c_int32, PTR),
+                                    guest.address, c.byref(desc), -1, None)
+        root = self.root_signature()
+        shader = views.compile_shader(SHADER.replace(b"results[offset + id.x] = value;",
+                                                    b"results[offset + id.x] ^= value;"))
+        pipeline_desc = views.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        pipeline = self.create_object(11, views.PIPELINE, (PTR,), c.byref(pipeline_desc))
+        constants = self.buffer(256, 2, 0xAC3)
+        seeds_buffer = self.buffer(HALF_BYTES, 2, 0xAC3)
+        seeds = [(0x632BE59B ^ (index * 0x5BD1E995)) & MASK for index in range(LANES)]
+        self.write_upload(seeds_buffer, 0, struct.pack(f"<{LANES}I", *seeds))
+
+        heap = self.heap(4, True)
+        scratch = (U64 * 16)()
+        start = c.addressof(scratch)
+        table = method(heap, 10, views.ADDRESS)(heap)
+        gpu_address = method(constants, 11, U64)(constants)
+        cbv = (U32 * 4)(gpu_address & MASK, gpu_address >> 32, 256, 0)
+        srv = (U32 * 10)(views.R32_UINT, views.BUFFER, views.DEFAULT_COMPONENT_MAPPING, 0, 0, 0, LANES)
+        method(self.device, 17, None, PTR, views.ADDRESS)(self.device, c.byref(cbv), start)
+        create_srv = method(self.device, 18, None, PTR, PTR, views.ADDRESS)
+        create_srv(self.device, seeds_buffer, c.byref(srv), start + views.STRIDE)
+        create_srv(self.device, None, c.byref(srv), start + 2 * views.STRIDE)
+        create_uav = method(self.device, 19, None, PTR, PTR, PTR, views.ADDRESS)
+        copy_descriptors = method(self.device, 24, None, U32, views.ADDRESS, views.ADDRESS, U32)
+
+        producer_queue, producer_allocator, producer = self.queue_and_list(COMPUTE if separate_queues else DIRECT)
+        consumer_queue = producer_queue
+        if separate_queues:
+            consumer_queue, consumer_allocator, consumer = self.queue_and_list(COPY)
+            consumer_download = self.buffer(12, 3, 0x400)
+        gate = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        written = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        finished = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        event = bind(kernel, "CreateEventW", PTR, PTR, c.c_int, c.c_int, c.c_wchar_p)(None, 0, 0, None)
+        self.assertTrue(event, c.get_last_error())
+        self.addCleanup(bind(kernel, "CloseHandle", c.c_int, PTR), event)
+        wait_event = bind(kernel, "WaitForSingleObject", U32, PTR, U32)
+
+        for turn in range(1, 7):
+            if turn > 1:
+                self.reset_commands(producer_allocator, producer)
+                if separate_queues:
+                    self.reset_commands(consumer_allocator, consumer)
+            offset = guest.OFFSETS[(turn - 1) & 1]
+            iterations = 7000 + turn * 103
+            salt = (0x94D049BB * turn) & MASK
+            params = struct.pack("<III", iterations, salt, 0)
+            self.write_upload(constants, 0, params)
+            prior = [(turn * 31 + index * 257) & MASK for index in range(LANES)]
+            c.memmove(guest.address + offset, struct.pack(f"<{LANES}I", *prior), HALF_BYTES)
+            c.memset(guest.address + offset + HALF_BYTES, 0xC4, 64)
+            guest.expected = guest.contents()
+            values = struct.unpack(f"<{LANES}I", reference_values(seeds, iterations, salt))
+            result = struct.pack(f"<{LANES}I", *(value ^ old for value, old in zip(values, prior)))
+            expected = bytearray(guest.expected)
+            expected[guest.GUARD + offset:guest.GUARD + offset + HALF_BYTES] = result
+
+            uav = (U32 * 10)(views.R32_UINT, views.BUFFER, offset // 4, 0, LANES + 16)
+            create_uav(self.device, output, None, c.byref(uav), start + 3 * views.STRIDE)
+            copy_descriptors(self.device, 4, table, start, 0)
+            method(producer, 25, None, PTR)(producer, pipeline)
+            method(producer, 32, None, U32, PTR)(producer, 1, (PTR * 1)(heap))
+            method(producer, 33, None, PTR)(producer, root)
+            method(producer, 35, None, U32, views.ADDRESS)(producer, 0, table)
+            method(producer, 14, None, U32, U32, U32)(producer, 1, 1, 1)
+            self.assertEqual(method(producer, 9, HR)(producer), 0)
+            if separate_queues:
+                method(consumer, 15, None, PTR, U64, PTR, U64, U64)(consumer, consumer_download, 0, constants, 0, 12)
+                self.assertEqual(method(consumer, 9, HR)(consumer), 0)
+
+            self.assertEqual(method(producer_queue, 17, HR, PTR, U64)(producer_queue, gate, turn), 0)
+            stale = invalidate and turn == 6
+            try:
+                method(producer_queue, 10, None, U32, PTR)(producer_queue, 1, (PTR * 1)(producer))
+                if separate_queues:
+                    self.signal(producer_queue, written, turn)
+                    self.assertEqual(method(consumer_queue, 17, HR, PTR, U64)(consumer_queue, written, turn), 0)
+                    method(consumer_queue, 10, None, U32, PTR)(consumer_queue, 1, (PTR * 1)(consumer))
+                self.signal(consumer_queue, finished, turn)
+                self.assertEqual(method(finished, 9, HR, U64, PTR)(finished, turn, event), 0)
+                self.assertEqual(wait_event(event, 10), 258)
+                guest.assert_unchanged()
+                if stale:
+                    guest.replace_and_restore()
+            finally:
+                self.assertEqual(method(gate, 10, HR, U64)(gate, turn), 0)
+            self.assertEqual(wait_event(event, 10000), 0)
+            if stale:
+                self.assertEqual(method(finished, 8, U64)(finished), (1 << 64) - 1)
+                guest.assert_unchanged()
+                return
+            self.assertEqual(method(finished, 8, U64)(finished), turn)
+            self.assertEqual(guest.contents(), expected, f"automatic publication mismatch, turn {turn}")
+            self.assertEqual(self.read(output, guest.COVERAGE), expected[guest.GUARD:-guest.GUARD])
+            if separate_queues:
+                self.assertEqual(self.read(consumer_download, 12), params)
+
+    def test_address_uav_automatically_publishes_to_guest_memory(self):
+        self.exercise_address(False)
+
+    def test_address_uav_cross_queue_publication_detects_stale_mapping(self):
+        self.exercise_address(True, invalidate=True)
+
+    def address_output(self):
+        guest = GuestMemory(self)
+        c.memset(guest.address - guest.GUARD, 0xA7, guest.COVERAGE + 2 * guest.GUARD)
+        desc = views.AddressBufferDesc(1, 0, guest.COVERAGE, 1, 1, 1, 0, 1, 0, 1, 0x20004)
+        output = self.create_object(133, views.RESOURCE, (views.ADDRESS, PTR, c.c_int32, PTR),
+                                    guest.address, c.byref(desc), -1, None)
+        return guest, output
+
+    def pipeline_for(self, root, source):
+        shader = views.compile_shader(source)
+        desc = views.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        return self.create_object(11, views.PIPELINE, (PTR,), c.byref(desc))
+
+    def record_address_dispatch(self, commands, root, pipeline, source, source_first, output, output_first,
+                                iterations, salt):
+        constants = self.buffer(256, 2, 0xAC3)
+        self.write_upload(constants, 0, struct.pack("<III", iterations, salt, 0))
+        heap = self.heap(4, True)
+        scratch = (U64 * 16)()
+        start = c.addressof(scratch)
+        table = method(heap, 10, views.ADDRESS)(heap)
+        address = method(constants, 11, U64)(constants)
+        cbv = (U32 * 4)(address & MASK, address >> 32, 256, 0)
+        srv = (U32 * 10)(views.R32_UINT, views.BUFFER, views.DEFAULT_COMPONENT_MAPPING, 0,
+                         source_first, 0, LANES)
+        uav = (U32 * 10)(views.R32_UINT, views.BUFFER, output_first, 0, LANES)
+        method(self.device, 17, None, PTR, views.ADDRESS)(self.device, c.byref(cbv), start)
+        create_srv = method(self.device, 18, None, PTR, PTR, views.ADDRESS)
+        create_srv(self.device, source, c.byref(srv), start + views.STRIDE)
+        null_view = (U32 * 10)(views.R32_UINT, views.BUFFER, views.DEFAULT_COMPONENT_MAPPING, 0, 0, 0, LANES)
+        create_srv(self.device, None, c.byref(null_view), start + 2 * views.STRIDE)
+        method(self.device, 19, None, PTR, PTR, PTR, views.ADDRESS)(
+            self.device, output, None, c.byref(uav), start + 3 * views.STRIDE)
+        method(self.device, 24, None, U32, views.ADDRESS, views.ADDRESS, U32)(self.device, 4, table, start, 0)
+        method(commands, 25, None, PTR)(commands, pipeline)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 35, None, U32, views.ADDRESS)(commands, 0, table)
+        method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
+
+    def completion_event(self):
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        event = bind(kernel, "CreateEventW", PTR, PTR, c.c_int, c.c_int, c.c_wchar_p)(None, 0, 0, None)
+        self.assertTrue(event, c.get_last_error())
+        self.addCleanup(bind(kernel, "CloseHandle", c.c_int, PTR), event)
+        return event, bind(kernel, "WaitForSingleObject", U32, PTR, U32)
+
+    def exercise_pending_batches(self, separate_queues, invalidate=False):
+        guest, output = self.address_output()
+        offset = guest.OFFSETS[0]
+        prior = [(index * 129 + 7) & MASK for index in range(LANES)]
+        seeds = [(0x632BE59B ^ (index * 0x5BD1E995)) & MASK for index in range(LANES)]
+        c.memmove(guest.address + offset, struct.pack(f"<{LANES}I", *prior), HALF_BYTES)
+        guest.expected = guest.contents()
+        seeds_buffer = self.buffer(HALF_BYTES, 2, 0xAC3)
+        self.write_upload(seeds_buffer, 0, struct.pack(f"<{LANES}I", *seeds))
+        root = self.root_signature()
+        pipeline = self.pipeline_for(root, SHADER.replace(b"results[offset + id.x] = value;",
+                                                          b"results[offset + id.x] ^= value;"))
+        if separate_queues:
+            consumer_queue, _, second = self.queue_and_list(COMPUTE)
+            queue, _, first = self.queue_and_list(COMPUTE)
+        else:
+            queue, _, first = self.queue_and_list(DIRECT)
+            consumer_queue, _, second = self.queue_and_list(DIRECT, queue)
+        params = [(7011, 0xB34C8F12), (8101, 0x91E4A2C7)]
+        expected_lanes = prior
+        for commands, (iterations, salt) in zip((first, second), params):
+            self.record_address_dispatch(commands, root, pipeline, seeds_buffer, 0, output, offset // 4, iterations, salt)
+            self.assertEqual(method(commands, 9, HR)(commands), 0)
+            values = struct.unpack(f"<{LANES}I", reference_values(seeds, iterations, salt))
+            expected_lanes = [value ^ old for value, old in zip(values, expected_lanes)]
+        gate = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        written = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        finished = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        event, wait_event = self.completion_event()
+        self.assertEqual(method(queue, 17, HR, PTR, U64)(queue, gate, 1), 0)
+        try:
+            method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(first))
+            if separate_queues:
+                self.signal(queue, written, 1)
+                self.assertEqual(method(consumer_queue, 17, HR, PTR, U64)(consumer_queue, written, 1), 0)
+            execute = method(consumer_queue, 10, None, U32, PTR)
+            if invalidate:
+                guest.replace_and_restore()
+                self.assert_diagnostic(execute, consumer_queue, 1, (PTR * 1)(second))
+            else:
+                execute(consumer_queue, 1, (PTR * 1)(second))
+            self.signal(consumer_queue, finished, 1)
+            self.assertEqual(method(finished, 9, HR, U64, PTR)(finished, 1, event), 0)
+            self.assertEqual(wait_event(event, 10), 258)
+            guest.assert_unchanged()
+        finally:
+            self.assertEqual(method(gate, 10, HR, U64)(gate, 1), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        if invalidate:
+            self.assertEqual(method(finished, 8, U64)(finished), (1 << 64) - 1)
+            guest.assert_unchanged()
+            return
+        self.assertEqual(method(finished, 8, U64)(finished), 1)
+        expected = bytearray(guest.expected)
+        expected[guest.GUARD + offset:guest.GUARD + offset + HALF_BYTES] = struct.pack(f"<{LANES}I", *expected_lanes)
+        self.assertEqual(guest.contents(), expected)
+
+    def test_address_uav_uses_pending_gpu_bytes_for_the_next_batch(self):
+        self.exercise_pending_batches(False)
+
+    def test_address_uav_publication_order_across_queues(self):
+        self.exercise_pending_batches(True)
+
+    def test_address_uav_rejects_reuse_of_an_invalidated_pending_mapping(self):
+        self.exercise_pending_batches(False, invalidate=True)
+
+    def test_address_uav_is_read_by_a_shader_on_another_queue(self):
+        guest, output = self.address_output()
+        offset = guest.OFFSETS[0]
+        prior = [(index * 129 + 7) & MASK for index in range(LANES)]
+        seeds = [(0x632BE59B ^ (index * 0x5BD1E995)) & MASK for index in range(LANES)]
+        c.memmove(guest.address + offset, struct.pack(f"<{LANES}I", *prior), HALF_BYTES)
+        guest.expected = guest.contents()
+        seeds_buffer = self.buffer(HALF_BYTES, 2, 0xAC3)
+        self.write_upload(seeds_buffer, 0, struct.pack(f"<{LANES}I", *seeds))
+        consumer_output = self.buffer(HALF_BYTES, 1, COMMON, flags=4)
+        download = self.buffer(HALF_BYTES, 3, 0x400)
+        root = self.root_signature()
+        producer_pipeline = self.pipeline_for(root, SHADER.replace(b"results[offset + id.x] = value;",
+                                                                   b"results[offset + id.x] ^= value;"))
+        consumer_pipeline = self.pipeline_for(root, SHADER)
+        producer_queue, _, producer = self.queue_and_list(COMPUTE)
+        consumer_queue, _, consumer = self.queue_and_list(COMPUTE)
+        producer_iterations, producer_salt = 7011, 0xB34C8F12
+        consumer_iterations, consumer_salt = 1301, 0x91E4A2C7
+        self.record_address_dispatch(producer, root, producer_pipeline, seeds_buffer, 0, output,
+                                     offset // 4, producer_iterations, producer_salt)
+        self.assertEqual(method(producer, 9, HR)(producer), 0)
+        self.transition(consumer, consumer_output, COMMON, UNORDERED_ACCESS)
+        self.record_address_dispatch(consumer, root, consumer_pipeline, output, offset // 4, consumer_output,
+                                     0, consumer_iterations, consumer_salt)
+        self.transition(consumer, consumer_output, UNORDERED_ACCESS, COPY_SOURCE)
+        method(consumer, 15, None, PTR, U64, PTR, U64, U64)(consumer, download, 0, consumer_output, 0, HALF_BYTES)
+        self.assertEqual(method(consumer, 9, HR)(consumer), 0)
+
+        gate = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        written = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        finished = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        event, wait_event = self.completion_event()
+        self.assertEqual(method(producer_queue, 17, HR, PTR, U64)(producer_queue, gate, 1), 0)
+        try:
+            method(producer_queue, 10, None, U32, PTR)(producer_queue, 1, (PTR * 1)(producer))
+            self.signal(producer_queue, written, 1)
+            self.assertEqual(method(consumer_queue, 17, HR, PTR, U64)(consumer_queue, written, 1), 0)
+            method(consumer_queue, 10, None, U32, PTR)(consumer_queue, 1, (PTR * 1)(consumer))
+            self.signal(consumer_queue, finished, 1)
+            self.assertEqual(method(finished, 9, HR, U64, PTR)(finished, 1, event), 0)
+            self.assertEqual(wait_event(event, 10), 258)
+            guest.assert_unchanged()
+        finally:
+            self.assertEqual(method(gate, 10, HR, U64)(gate, 1), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(method(finished, 8, U64)(finished), 1)
+        values = struct.unpack(f"<{LANES}I", reference_values(seeds, producer_iterations, producer_salt))
+        result_lanes = [value ^ old for value, old in zip(values, prior)]
+        expected = bytearray(guest.expected)
+        expected[guest.GUARD + offset:guest.GUARD + offset + HALF_BYTES] = struct.pack(f"<{LANES}I", *result_lanes)
+        self.assertEqual(guest.contents(), expected)
+        self.assertEqual(self.read(download, HALF_BYTES), reference_values(result_lanes, consumer_iterations, consumer_salt))
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -291,6 +572,12 @@ if __name__ == "__main__":
         GpuReadback("test_shader_write_and_readback_across_compute_and_copy_queues"),
         GpuReadback("test_guest_publication_from_completed_direct_queue_readback"),
         GpuReadback("test_guest_publication_from_completed_cross_queue_readback"),
+        GpuReadback("test_address_uav_automatically_publishes_to_guest_memory"),
+        GpuReadback("test_address_uav_cross_queue_publication_detects_stale_mapping"),
+        GpuReadback("test_address_uav_uses_pending_gpu_bytes_for_the_next_batch"),
+        GpuReadback("test_address_uav_publication_order_across_queues"),
+        GpuReadback("test_address_uav_rejects_reuse_of_an_invalidated_pending_mapping"),
+        GpuReadback("test_address_uav_is_read_by_a_shader_on_another_queue"),
     ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)
