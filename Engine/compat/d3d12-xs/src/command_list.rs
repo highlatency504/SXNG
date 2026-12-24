@@ -14,11 +14,12 @@ use windows::{
         D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
         D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_GLOBAL_BARRIER, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATES,
-        D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION,
-        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-        ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12PipelineState, ID3D12Resource,
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER,
+        D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+        D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, ID3D12GraphicsCommandList,
+        ID3D12GraphicsCommandList7, ID3D12PipelineState, ID3D12Resource,
     },
     Win32::Graphics::Direct3D12::{D3D12_CLEAR_FLAGS, ID3D12DescriptorHeap},
     Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -466,62 +467,126 @@ unsafe extern "system" fn dispatch(this: *const List, x: u32, y: u32, z: u32) {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct GuestBarrier {
-    kind: u32,
-    flags: u32,
+struct GuestTransition {
     object: *const c_void,
     subresource: u32,
     before: i32,
     after: i32,
-    padding: u32,
 }
 
-const _: () = assert!(size_of::<GuestBarrier>() == 32);
+#[repr(C)]
+union GuestBarrierData {
+    transition: GuestTransition,
+    uav: *const c_void,
+}
+
+#[repr(C)]
+struct GuestBarrier {
+    kind: i32,
+    flags: u32,
+    data: GuestBarrierData,
+}
+
+const _: () = {
+    assert!(size_of::<GuestBarrier>() == 32);
+    assert!(std::mem::offset_of!(GuestBarrier, data) == 8);
+};
+
+enum TranslatedBarrier<'a> {
+    Transition(GuestTransition, &'a ID3D12Resource),
+    Uav(Option<&'a ID3D12Resource>),
+}
+
+impl TranslatedBarrier<'_> {
+    fn resource(&self) -> Option<&ID3D12Resource> {
+        match self {
+            Self::Transition(_, host) => Some(host),
+            Self::Uav(host) => *host,
+        }
+    }
+
+    fn native(self) -> D3D12_RESOURCE_BARRIER {
+        match self {
+            Self::Transition(desc, host) => D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: ManuallyDrop::new(Some(host.clone())),
+                        Subresource: desc.subresource,
+                        StateBefore: D3D12_RESOURCE_STATES(desc.before),
+                        StateAfter: D3D12_RESOURCE_STATES(desc.after),
+                    }),
+                },
+            },
+            Self::Uav(host) => D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: ManuallyDrop::new(host.cloned()),
+                    }),
+                },
+            },
+        }
+    }
+}
 
 fn record_transitions(list: &List, barriers: &[GuestBarrier]) -> Option<()> {
     let mut recording = list.recording.lock().ok()?;
     if recording.closed {
         return None;
     }
-    let mut resources = Vec::new();
-    resources.try_reserve_exact(barriers.len()).ok()?;
+    let mut translated = Vec::new();
+    translated.try_reserve_exact(barriers.len()).ok()?;
     for barrier in barriers {
-        if barrier.kind != 0 || barrier.flags != 0 || barrier.before == barrier.after {
+        if barrier.flags != 0 {
             return None;
         }
-        let host = unsafe {
-            resource::transition_target(
-                barrier.object,
-                list.parent.as_ptr(),
-                barrier.subresource,
-                [barrier.before, barrier.after],
-            )
-        }?;
-        resources.push(host);
+        let native_kind = if barrier.kind == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 {
+            let desc = unsafe { barrier.data.transition };
+            if desc.before == desc.after {
+                return None;
+            }
+            let host = unsafe {
+                resource::transition_target(
+                    desc.object,
+                    list.parent.as_ptr(),
+                    desc.subresource,
+                    [desc.before, desc.after],
+                )
+            }?;
+            TranslatedBarrier::Transition(desc, host)
+        } else if barrier.kind == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 {
+            if list.guest.kind == D3D12_COMMAND_LIST_TYPE_COPY {
+                return None;
+            }
+            let object = unsafe { barrier.data.uav };
+            let host = if object.is_null() {
+                None
+            } else {
+                Some(unsafe { resource::uav_target(object, list.parent.as_ptr()) }?)
+            };
+            TranslatedBarrier::Uav(host)
+        } else {
+            return None;
+        };
+        translated.push(native_kind);
     }
     let mut native = Vec::new();
     native.try_reserve_exact(barriers.len()).ok()?;
-    for host in &resources {
+    for host in translated.iter().filter_map(TranslatedBarrier::resource) {
         recording.allocator.hold_upload(host).ok()?;
     }
-    for (barrier, host) in barriers.iter().zip(resources) {
-        native.push(D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: ManuallyDrop::new(Some(host.clone())),
-                    Subresource: barrier.subresource,
-                    StateBefore: D3D12_RESOURCE_STATES(barrier.before),
-                    StateAfter: D3D12_RESOURCE_STATES(barrier.after),
-                }),
-            },
-        });
-    }
+    native.extend(translated.into_iter().map(TranslatedBarrier::native));
     unsafe { list.host.ResourceBarrier(&native) };
     for barrier in native {
-        let transition = unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) };
-        drop(ManuallyDrop::into_inner(transition.pResource));
+        let resource = if barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) }.pResource
+        } else {
+            unsafe { ManuallyDrop::into_inner(barrier.Anonymous.UAV) }.pResource
+        };
+        drop(ManuallyDrop::into_inner(resource));
     }
     recording.pending_cache_sync = false;
     Some(())
@@ -604,41 +669,42 @@ unsafe extern "system" fn copy_buffer_region(
     recording.pending_cache_sync = false;
 }
 
-#[derive(Clone, Copy)]
+#[repr(C)]
+union GuestCopyData {
+    subresource: u32,
+    placed: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+}
+
 #[repr(C)]
 struct GuestCopyLocation {
     object: *const c_void,
     kind: i32,
-    padding: u32,
-    placed: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    data: GuestCopyData,
 }
 
 const _: () = {
     assert!(size_of::<GuestCopyLocation>() == 48);
     assert!(size_of::<GuestCopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
-    assert!(std::mem::offset_of!(GuestCopyLocation, placed) == 16);
+    assert!(std::mem::offset_of!(GuestCopyLocation, data) == 16);
 };
 
 impl GuestCopyLocation {
     fn subresource(&self) -> Option<u32> {
-        (self.kind == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0)
-            .then_some(self.placed.Offset as u32)
-    }
-
-    fn footprint_bytes(&self, device: &Device) -> Option<u64> {
-        if self.kind != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT.0
-            || !self
-                .placed
-                .Offset
-                .is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
-        {
+        if self.kind != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 {
             return None;
         }
-        texture::footprint_bytes(device, &self.placed.Footprint)
+        Some(unsafe { self.data.subresource })
     }
 
-    fn placed_extent(&self) -> [u32; 2] {
-        [self.placed.Footprint.Width, self.placed.Footprint.Height]
+    fn footprint(&self) -> Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> {
+        if self.kind != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT.0 {
+            return None;
+        }
+        let placed = unsafe { self.data.placed };
+        placed
+            .Offset
+            .is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
+            .then_some(placed)
     }
 }
 
@@ -671,7 +737,11 @@ impl CopyEnd {
         }
     }
 
-    fn buffer(host: &ID3D12Resource, offset: u64, guest: &GuestCopyLocation) -> Self {
+    fn buffer(
+        host: &ID3D12Resource,
+        offset: u64,
+        placed: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    ) -> Self {
         Self {
             location: D3D12_TEXTURE_COPY_LOCATION {
                 pResource: ManuallyDrop::new(Some(host.clone())),
@@ -679,12 +749,12 @@ impl CopyEnd {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: offset,
-                        Footprint: guest.placed.Footprint,
+                        Footprint: placed.Footprint,
                     },
                 },
             },
-            extent: guest.placed_extent(),
-            format: guest.placed.Footprint.Format,
+            extent: [placed.Footprint.Width, placed.Footprint.Height],
+            format: placed.Footprint.Format,
             depth: false,
         }
     }
@@ -696,13 +766,18 @@ impl Drop for CopyEnd {
     }
 }
 
-fn copied_extent(source: [u32; 2], region: Option<&D3D12_BOX>, block: u32) -> Option<[u32; 2]> {
+fn copied_extent(
+    source: [u32; 2],
+    region: Option<&D3D12_BOX>,
+    block: [u32; 2],
+) -> Option<[u32; 2]> {
     let Some(region) = region else {
         return Some(source);
     };
-    if [region.left, region.top, region.right, region.bottom]
-        .iter()
-        .any(|edge| !edge.is_multiple_of(block))
+    if !region.left.is_multiple_of(block[0])
+        || !region.right.is_multiple_of(block[0])
+        || !region.top.is_multiple_of(block[1])
+        || !region.bottom.is_multiple_of(block[1])
         || region.left >= region.right
         || region.top >= region.bottom
         || (region.front, region.back) != (0, 1)
@@ -727,6 +802,12 @@ unsafe fn record_texture_copy(
 ) -> Option<()> {
     let parent = list.parent.as_ptr();
     let device = unsafe { &*parent };
+    if source.object == destination.object
+        && let Some(index) = source.subresource()
+        && destination.subresource() == Some(index)
+    {
+        return None;
+    }
     let to = if let Some(index) = destination.subresource() {
         let (host, desc) = unsafe { resource::copy_texture(destination.object, parent) }?;
         let depth = texture::is_depth(desc);
@@ -738,11 +819,12 @@ unsafe fn record_texture_copy(
             depth,
         )
     } else {
-        let offset = destination.placed.Offset;
-        let bytes = destination.footprint_bytes(device)?;
+        let placed = destination.footprint()?;
+        let offset = placed.Offset;
+        let bytes = texture::footprint_bytes(device, &placed.Footprint)?;
         let host =
             unsafe { resource::copy_destination(destination.object, parent, offset, bytes) }?;
-        CopyEnd::buffer(host, offset, destination)
+        CopyEnd::buffer(host, offset, placed)
     };
     let (source_extent, source_format, source_depth) = if let Some(index) = source.subresource() {
         let (_, desc) = unsafe { resource::copy_texture(source.object, parent) }?;
@@ -752,18 +834,20 @@ unsafe fn record_texture_copy(
             texture::is_depth(desc),
         )
     } else {
+        let placed = source.footprint()?;
         (
-            source.placed_extent(),
-            source.placed.Footprint.Format,
+            [placed.Footprint.Width, placed.Footprint.Height],
+            placed.Footprint.Format,
             false,
         )
     };
     if (source_depth || to.depth) && (region.is_some() || origin != [0, 0]) {
         return None;
     }
-    let block = texture::block_size(to.format);
+    let block = texture::block_extent(to.format);
     if !texture::copy_compatible(to.format, source_format)
-        || origin.iter().any(|edge| !edge.is_multiple_of(block))
+        || !origin[0].is_multiple_of(block[0])
+        || !origin[1].is_multiple_of(block[1])
     {
         return None;
     }
@@ -781,11 +865,12 @@ unsafe fn record_texture_copy(
         CopyEnd::texture(host, index, source_extent, source_format, source_depth)
     } else {
         destination.subresource()?;
-        let offset = source.placed.Offset;
-        let bytes = source.footprint_bytes(device)?;
+        let placed = source.footprint()?;
+        let offset = placed.Offset;
+        let bytes = texture::footprint_bytes(device, &placed.Footprint)?;
         let backing = unsafe { resource::copy_source(source.object, parent, offset, bytes) }?;
         let (host, offset) = recording.copy_source(device, backing, offset, bytes)?;
-        CopyEnd::buffer(&host, offset, source)
+        CopyEnd::buffer(&host, offset, placed)
     };
     recording
         .allocator

@@ -74,6 +74,13 @@ fn valid(desc: &D3D12_SAMPLER_DESC) -> bool {
             .iter()
             .all(|mode| (1..=5).contains(&mode.0))
         && (i32::from(compared)..=8).contains(&desc.ComparisonFunc.0)
+        && desc.MinLOD <= desc.MaxLOD
+        && (![desc.AddressU, desc.AddressV, desc.AddressW]
+            .contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER)
+            || desc
+                .BorderColor
+                .iter()
+                .all(|value| (0.0..=1.0).contains(value)))
         && ![desc.MipLODBias, desc.MinLOD, desc.MaxLOD]
             .iter()
             .chain(&desc.BorderColor)

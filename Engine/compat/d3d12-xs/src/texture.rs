@@ -119,8 +119,8 @@ pub(super) fn supports(
         && support.Support1.0 & required.0 == required.0
 }
 
-const TYPELESS: [i32; 20] = [
-    1, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 70, 73, 76, 79, 82, 90, 94, 97,
+const TYPELESS: [i32; 22] = [
+    1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 70, 73, 76, 79, 82, 90, 92, 94, 97,
 ];
 const DEPTH_ONLY: [i32; 2] = [40, 55];
 const DEPTH_WITH_STENCIL: [i32; 2] = [20, 45];
@@ -130,6 +130,7 @@ const BLOCK_COMPRESSED: [i32; 7] = [70, 73, 76, 79, 82, 94, 97];
 fn group(format: DXGI_FORMAT) -> i32 {
     match format.0 {
         2..=4 => 1,
+        6..=8 => 5,
         10..=14 => 9,
         16..=18 => 15,
         20..=22 => 19,
@@ -147,6 +148,7 @@ fn group(format: DXGI_FORMAT) -> i32 {
         80..=81 => 79,
         83..=84 => 82,
         87 | 91 => 90,
+        88 | 93 => 92,
         95..=96 => 94,
         98..=99 => 97,
         other => other,
@@ -157,7 +159,7 @@ pub(super) fn view_format(resource: DXGI_FORMAT, view: DXGI_FORMAT) -> Option<DX
     if TYPELESS.contains(&resource.0) {
         (view != resource && group(view) == resource.0 && !depth_view(view)).then_some(view)
     } else {
-        (view.0 == 0 || view == resource).then_some(resource)
+        (!depth_view(resource) && (view.0 == 0 || view == resource)).then_some(resource)
     }
 }
 
@@ -210,11 +212,15 @@ pub(super) fn copy_compatible(first: DXGI_FORMAT, second: DXGI_FORMAT) -> bool {
     group(first) == group(second)
 }
 
-pub(super) fn block_size(format: DXGI_FORMAT) -> u32 {
+pub(super) fn block_extent(format: DXGI_FORMAT) -> [u32; 2] {
     if BLOCK_COMPRESSED.contains(&group(format)) {
-        4
+        [4, 4]
+    } else if matches!(format.0, 68 | 69 | 107..=109) {
+        [2, 1]
+    } else if format.0 == 66 {
+        [8, 1]
     } else {
-        1
+        [1, 1]
     }
 }
 
@@ -227,10 +233,10 @@ pub(super) fn extent(desc: &D3D12_RESOURCE_DESC, subresource: u32) -> Option<[u3
         return None;
     }
     let mip = subresource % u32::from(desc.MipLevels);
-    let block = block_size(desc.Format);
+    let block = block_extent(desc.Format);
     Some([
-        (desc.Width as u32 >> mip).max(1).next_multiple_of(block),
-        (desc.Height >> mip).max(1).next_multiple_of(block),
+        (desc.Width as u32 >> mip).max(1).next_multiple_of(block[0]),
+        (desc.Height >> mip).max(1).next_multiple_of(block[1]),
     ])
 }
 
@@ -238,15 +244,14 @@ pub(super) fn footprint_bytes(
     device: &Device,
     footprint: &D3D12_SUBRESOURCE_FOOTPRINT,
 ) -> Option<u64> {
+    let block = block_extent(footprint.Format);
     if footprint.Width == 0
         || footprint.Height == 0
         || footprint.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || footprint.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || footprint.Depth != 1
-        || !footprint.Width.is_multiple_of(block_size(footprint.Format))
-        || !footprint
-            .Height
-            .is_multiple_of(block_size(footprint.Format))
+        || !footprint.Width.is_multiple_of(block[0])
+        || !footprint.Height.is_multiple_of(block[1])
         || !footprint
             .RowPitch
             .is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)

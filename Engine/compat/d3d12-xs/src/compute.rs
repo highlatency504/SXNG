@@ -426,12 +426,19 @@ impl Dispatch {
         unsafe {
             list.SetPipelineState(&self.program.host);
             list.SetComputeRootSignature(&layout.host);
-            let views = Some(self.table.heap.clone());
-            match &self.samplers {
-                Some(samplers) => list.SetDescriptorHeaps(&[views, Some(samplers.clone())]),
-                None => list.SetDescriptorHeaps(&[views]),
+            match (&self.table.heap, &self.samplers) {
+                (Some(views), Some(samplers)) => {
+                    list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())])
+                }
+                (Some(views), None) => list.SetDescriptorHeaps(&[Some(views.clone())]),
+                (None, Some(samplers)) => list.SetDescriptorHeaps(&[Some(samplers.clone())]),
+                (None, None) => list.SetDescriptorHeaps(&[]),
             }
-            let view_base = self.table.heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            let view_base = self
+                .table
+                .heap
+                .as_ref()
+                .map_or(0, |heap| heap.GetGPUDescriptorHandleForHeapStart().ptr);
             let sampler_base = self
                 .samplers
                 .as_ref()

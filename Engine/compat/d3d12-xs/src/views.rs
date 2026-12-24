@@ -164,7 +164,8 @@ pub(super) unsafe extern "system" fn create_cbv(
     if desc.is_null() {
         return;
     }
-    let [lo, hi, size, _] = unsafe { desc.read_unaligned() };
+    let words = desc.cast::<u32>();
+    let [lo, hi, size] = std::array::from_fn(|index| unsafe { words.add(index).read_unaligned() });
     if unsafe { &*parent }
         .descriptors
         .write_view(handle, [CONSTANT, lo, hi, size, 0, 0, 0, 0])
@@ -183,25 +184,38 @@ unsafe fn create_view(
 ) -> Option<()> {
     let device = unsafe { &*parent };
     let id = unsafe { resource::generation(object, parent) }?;
-    let mut words = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() });
-    if let Some(w) = &mut words {
-        match (w[1], counter) {
-            (BUFFER_VIEW, None) => (w[3], w[9]) = (0, 0),
-            (BUFFER_VIEW, Some(_)) => w[9] = 0,
-            (TEXTURE2D_VIEW, None) => {
-                w[3] = 0;
-                w[8..].fill(0)
-            }
-            (TEXTURE2D_VIEW, Some(_)) => w[4..].fill(0),
-            _ => {}
-        }
-    }
+    let words = if desc.is_null() {
+        None
+    } else {
+        Some(unsafe { read_view_words(desc, counter.is_some()) }?)
+    };
     let shape = match counter {
         None => Shape::Shader(words),
         Some(ptr) => Shape::Unordered(words, unsafe { resource::generation(ptr, parent) }?),
     };
     let record = device.views.record(id, shape)?;
     device.descriptors.write_view(handle, record)
+}
+
+unsafe fn read_view_words(desc: *const Words, unordered: bool) -> Option<Words> {
+    let input = desc.cast::<u32>();
+    let mut words = [0; 10];
+    words[0] = unsafe { input.read_unaligned() };
+    words[1] = unsafe { input.add(1).read_unaligned() };
+    let (begin, end) = match (words[1], unordered) {
+        (BUFFER_VIEW, false) => (4, 9),
+        (BUFFER_VIEW, true) => (2, 9),
+        (TEXTURE2D_VIEW, false) => (4, 8),
+        (TEXTURE2D_VIEW, true) => (2, 4),
+        _ => return None,
+    };
+    if !unordered {
+        words[2] = unsafe { input.add(2).read_unaligned() };
+    }
+    for (index, word) in words.iter_mut().enumerate().take(end).skip(begin) {
+        *word = unsafe { input.add(index).read_unaligned() };
+    }
+    Some(words)
 }
 
 pub(super) unsafe extern "system" fn create_srv(
@@ -247,7 +261,7 @@ fn buffer_span(format: i32, first: u64, count: u32, stride: u32, flags: i32) -> 
 }
 
 pub(super) struct Table {
-    pub heap: ID3D12DescriptorHeap,
+    pub heap: Option<ID3D12DescriptorHeap>,
     pub reads: Vec<AddressRead>,
     resources: Vec<ID3D12Resource>,
 }
@@ -258,8 +272,15 @@ impl Table {
         records: &[Record],
         kinds: &[D3D12_DESCRIPTOR_RANGE_TYPE],
     ) -> Option<Self> {
-        if records.len() != kinds.len() || records.is_empty() {
+        if records.len() != kinds.len() {
             return None;
+        }
+        if records.is_empty() {
+            return Some(Self {
+                heap: None,
+                reads: Vec::new(),
+                resources: Vec::new(),
+            });
         }
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -267,13 +288,13 @@ impl Table {
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 1,
         };
-        let heap = unsafe { device.host.CreateDescriptorHeap(&desc) }.ok()?;
+        let heap: ID3D12DescriptorHeap = unsafe { device.host.CreateDescriptorHeap(&desc) }.ok()?;
+        let mut at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         let mut table = Self {
-            heap,
+            heap: Some(heap),
             reads: Vec::new(),
             resources: Vec::new(),
         };
-        let mut at = unsafe { table.heap.GetCPUDescriptorHandleForHeapStart() };
         let step = unsafe { device.host.GetDescriptorHandleIncrementSize(desc.Type) } as usize;
         for (&record, &kind) in records.iter().zip(kinds) {
             table.write(device, at, record, kind)?;
@@ -461,6 +482,7 @@ fn write_texture(
                     };
                     if view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D
                         || !valid_mapping(view.Shader4ComponentMapping)
+                        || desc.is_some_and(|desc| desc.DepthOrArraySize != 1)
                     {
                         return None;
                     }
@@ -509,7 +531,9 @@ fn write_texture(
                             .cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>()
                             .read_unaligned()
                     };
-                    if view.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D {
+                    if view.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D
+                        || desc.is_some_and(|desc| desc.DepthOrArraySize != 1)
+                    {
                         return None;
                     }
                     let slice = unsafe { view.Anonymous.Texture2D };
@@ -573,15 +597,32 @@ struct TargetPlan {
     read_only: u32,
 }
 
-fn normalize_target(words: &mut TargetWords, depth: bool) {
+unsafe fn read_target_words(desc: *const TargetWords, depth: bool) -> Option<TargetWords> {
+    let input = desc.cast::<u32>();
+    let mut words = [0; 6];
+    words[0] = unsafe { input.read_unaligned() };
+    words[1] = unsafe { input.add(1).read_unaligned() };
     let two_dimensional = if depth {
         DEPTH_TEXTURE2D
     } else {
         RENDER_TEXTURE2D
     };
-    if words[1] == two_dimensional {
-        words[4..].fill(0);
+    let array = if depth {
+        DEPTH_TEXTURE2D_ARRAY
+    } else {
+        RENDER_TEXTURE2D_ARRAY
+    };
+    let count = if words[1] == two_dimensional {
+        4
+    } else if words[1] == array {
+        6
+    } else {
+        return None;
+    };
+    for (index, word) in words.iter_mut().enumerate().take(count).skip(2) {
+        *word = unsafe { input.add(index).read_unaligned() };
     }
+    Some(words)
 }
 
 fn plan_target(
@@ -641,7 +682,7 @@ fn plan_target(
                 let (first, count) = (slice[1], slice[2]);
                 count != 0 && first.checked_add(count).is_some_and(|end| end <= layers)
             } else {
-                dimension == single
+                dimension == single && layers == 1
             };
             if !slices_valid
                 || slice[0] >= u32::from(desc.MipLevels)
@@ -671,10 +712,11 @@ unsafe fn create_target(
 ) -> Option<()> {
     let device = unsafe { &*parent };
     let id = unsafe { resource::generation(object, parent) }?;
-    let mut words = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() });
-    if let Some(words) = &mut words {
-        normalize_target(words, depth);
-    }
+    let words = if desc.is_null() {
+        None
+    } else {
+        Some(unsafe { read_target_words(desc, depth) }?)
+    };
     if id == 0 {
         words?;
     } else {

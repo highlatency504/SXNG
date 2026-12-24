@@ -91,6 +91,25 @@ pub(super) unsafe fn transition_target<'a>(
     }
 }
 
+pub(super) unsafe fn uav_target<'a>(
+    object: *const c_void,
+    parent: *mut Device,
+) -> Option<&'a ID3D12Resource> {
+    let resource = unsafe { acquire(object, parent) }?;
+    if resource.heap.Type != D3D12_HEAP_TYPE_DEFAULT
+        || !resource
+            .desc
+            .Flags
+            .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
+        return None;
+    }
+    match &resource.backing {
+        Backing::Committed(host) => Some(host),
+        Backing::Address(_) => None,
+    }
+}
+
 pub(super) unsafe fn copy_texture<'a>(
     object: *const c_void,
     parent: *mut Device,

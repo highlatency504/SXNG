@@ -20,6 +20,8 @@ Command allocators and lists preserve parent and allocator ownership. The extend
 
 The initial command subset covers global synchronization and supported cache operations, buffer state transitions, copies and compute dispatch. A guest synchronization or cache operation records a GPU barrier; the recording call itself does not wait on CPU. The guest serializes command recording and observes completion before recycling its allocator or mutating backing memory.
 
+`ResourceBarrier` receives a 32-byte discriminated record. Transition and UAV descriptors read only the fields of the selected union member. Resource-specific UAV barriers require an unordered-access-capable native resource, while a null resource denotes a global UAV barrier. Both forms are restricted to direct and compute lists. Unsupported flags and aliasing or split barrier requests are diagnosed before recording.
+
 ## Descriptors and resources
 
 Descriptor heap creation validates the base 16-byte descriptor and any supported placement extension. A placed heap requires writable backing memory retained by the guest. Internal storage is released with the last heap reference. A transfer validates device ownership, source and destination ranges, descriptor class and total count before modifying data.
@@ -27,6 +29,8 @@ Descriptor heap creation validates the base 16-byte descriptor and any supported
 `CreateResourceAtAddress` (slot 133) validates a 64-byte `D3D12_RESOURCE_DESC1` and the associated XMem reservation. The guest address is preserved as the ABI GPU address, with suitable host resources providing the native representation. Copies across mappings preserve CPU aliases and refresh backing before execution. Callers must map the required memory, retain the resource and synchronize updates with GPU completion.
 
 Slots 17, 18 and 19 register CBV, SRV and UAV buffer views. A view is associated with its buffer generation so a stale descriptor fails validation. Guest records are 32 bytes and external records require 8-byte alignment and valid memory. Slots 16 and 11 create root signatures and compute pipelines. The supported compute path accepts host DXBC, contiguous CBV/SRV/UAV tables with ALL visibility and explicit buffers. Active tables are materialized as compact native heaps; the allocator retains resources and bindings until reset.
+
+The descriptor ABI reads the active fields of buffer, 2D texture and 2D array render/depth views, with inactive union storage normalized without dereferencing it. Explicit single-layer texture views require a single-layer resource. Sampler-only root descriptor tables create a native sampler heap without an unused view heap. Standard samplers enforce ordered LOD limits and border components within the supported range when border addressing is selected.
 
 ## Textures, copies and samplers
 
@@ -64,5 +68,7 @@ Device slots 20 and 21 create render target and depth stencil views. A guest RTV
 ## Validation and limitations
 
 Synthetic cases cover independent device lifetimes, feature queries, heap properties, queue and fence identity, resource ownership, list state, descriptor validation, buffer copies and exact compute readback. Texture cases compare every subresource of a mipmapped array released while its submission waits and after an allocator restart, DEFAULT buffer contents across submissions, copies across a typeless family, block-compressed mips, uploads from mapped XMem, point and linear sampling of a selected mip with a typed texture UAV write, and console samplers read against their standard equivalents. Guest pointers must remain live, aligned and accessible during each call and all retained resources must remain valid during in-flight work.
+
+The copy location discriminator selects either the 32-bit subresource index or the placed footprint. A copy between identical subresources of one resource and invalid discriminators are refused. Copy block dimensions are tracked per axis for compressed and packed formats. The hardware kit also exercises a sampler-only compute root and explicit resource/global UAV barriers, including invalid resource and flag cases.
 
 Render target and depth cases clear a whole texture array, one mip and slice with and without a rectangle, a 32-bit depth texture and a 16-bit depth view over a typeless texture, then compare every texel, with the color and 32-bit depth textures released while the submission is in flight. Depth and stencil planes of a `D24_UNORM_S8_UINT` texture are cleared together and separately and copied through the footprints the device reports. 1D, 3D, multisample and video multi-plane textures, console-only depth stencil formats, placed resources, additional command paths, shader translation, native queue selection guarantees and full presentation require further work. The cost of building native descriptor heaps for each dispatch has not been measured. Run the [Graphics suite](VERIFICATION.md) and see the [roadmap](ROADMAP.md).
