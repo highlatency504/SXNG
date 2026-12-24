@@ -45,6 +45,7 @@ void main(uint3 id : SV_DispatchThreadID)
 TEXTURE2D = 3
 TEXTURE2D_VIEW = 4
 R8G8B8A8_TYPELESS, R8G8B8A8_UNORM = 27, 28
+BC1_UNORM = 71
 GREEN_AS_RED = 0x1000 | 1 | 1 << 3 | 2 << 6 | 3 << 9
 SAMPLER_STRIDE = 16
 TEXTURE_SHADER = b"""
@@ -589,6 +590,53 @@ class DescriptorCompute(unittest.TestCase):
         actual = self.read(readback, 768)
         for row in range(3):
             self.assertEqual(actual[row * 256:row * 256 + 64], payload[row * 256:row * 256 + 64])
+
+    def test_texture_copies_follow_format_groups_and_compressed_blocks(self):
+        self.recorder()
+        upload, readback = self.buffer(4096, 2, 0xAC3), self.buffer(4096, 3, 0x400)
+        typed = self.texture(8, 4, 1, R8G8B8A8_UNORM, 0x400)
+        typeless = self.texture(8, 4, 1, R8G8B8A8_TYPELESS, 0x400)
+        integers = self.texture(8, 4, 1, R32_UINT, 0x400)
+        compressed = self.texture(8, 8, 0, BC1_UNORM, 0x400)
+
+        def blocks(offset, width, height):
+            return CopyLocation(upload, 1, 0, offset, BC1_UNORM, width, height, 1, 256)
+
+        levels = [blocks(0, 8, 8), blocks(512, 4, 4), blocks(1024, 4, 4), blocks(1536, 4, 4)]
+        for target, source, region, x in (
+            (subresource(integers, 0), placed(upload, 0, 8, 4), None, 0),
+            (subresource(integers, 0), subresource(typed, 0), None, 0),
+            (subresource(compressed, 0), blocks(0, 6, 8), None, 0),
+            (subresource(compressed, 0), blocks(0, 4, 4), None, 2),
+            (subresource(compressed, 0), blocks(0, 8, 8), Box(0, 0, 0, 2, 4, 1), 0),
+            (subresource(compressed, 0), placed(upload, 0, 8, 8), None, 0),
+        ):
+            with self.subTest(source=source.kind, x=x):
+                self.assert_diagnostic(self.copy_texture, target, source, region, x)
+
+        payload = bytes((index * 41 + (index >> 8) * 3 + 5) & 0xFF for index in range(2048))
+        self.write_upload(upload, 0, payload)
+        self.copy_texture(subresource(typed, 0), placed(upload, 0, 8, 4))
+        for index, level in enumerate(levels):
+            self.copy_texture(subresource(compressed, index), level)
+        self.transition(typed, 0x400, 0x800)
+        self.copy_texture(subresource(typeless, 0), subresource(typed, 0))
+        self.transition(typeless, 0x400, 0x800)
+        self.transition(compressed, 0x400, 0x800)
+        self.copy_texture(placed(readback, 0, 8, 4), subresource(typeless, 0))
+        for index, level in enumerate(levels):
+            level.resource, level.offset = readback.value, level.offset + 2048
+            self.copy_texture(level, subresource(compressed, index))
+        self.submit(1)
+        self.finish(1)
+        actual = self.read(readback, 4096)
+        for row in range(4):
+            self.assertEqual(actual[row * 256:row * 256 + 32], payload[row * 256:row * 256 + 32], f"row {row}")
+        for index, level in enumerate(levels):
+            for row in range(level.height // 4):
+                start = level.offset - 2048 + row * 256
+                end = start + level.width * 2
+                self.assertEqual(actual[start + 2048:end + 2048], payload[start:end], f"mip {index}, row {row}")
 
 
 if __name__ == "__main__":
