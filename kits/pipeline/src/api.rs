@@ -205,6 +205,7 @@ type BuildRoot = unsafe extern "system" fn(
     *mut Diagnostic,
 ) -> i32;
 
+pub const CONSOLE_NUMBERING: u32 = 1;
 pub const RESOURCE_HEAP: u32 = 1;
 pub const SAMPLER_HEAP: u32 = 2;
 pub const INPUT_LAYOUT: u32 = 4;

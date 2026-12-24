@@ -20,10 +20,10 @@ use windows::{
 
 use api::{
     Api, BIND_CONSTANTS, BIND_TABLE, BIND_VIEW, Binding, Blob, CACHE_DAMAGED, CACHE_DISABLED,
-    CACHE_HIT, CACHE_REJECTED, CACHE_STORED, Diagnostic, Factory, GraphicsRequest, INPUT_LAYOUT,
-    InterfaceDesc, NONE, PHASE_BINDING, PHASE_CONFIG, PHASE_CREATE, PHASE_ROOT, PHASE_SHADER,
-    PHASE_STATE, PHASE_STREAM, RESOURCE_HEAP, RootView, S_OK, SAMPLER_HEAP, StageInterface,
-    VIEW_CBV, VIEW_SRV_TABLE,
+    CACHE_HIT, CACHE_REJECTED, CACHE_STORED, CONSOLE_NUMBERING, Diagnostic, Factory,
+    GraphicsRequest, INPUT_LAYOUT, InterfaceDesc, NONE, PHASE_BINDING, PHASE_CONFIG, PHASE_CREATE,
+    PHASE_ROOT, PHASE_SHADER, PHASE_STATE, PHASE_STREAM, RESOURCE_HEAP, RootView, S_OK,
+    SAMPLER_HEAP, StageInterface, VIEW_CBV, VIEW_SRV_TABLE,
 };
 use gpu::{Gpu, TARGET};
 use stream::Stream;
@@ -1388,6 +1388,31 @@ fn mesh_case(api: &Api, gpu: &mut Gpu) -> Result<()> {
         verify_fill(&pixels, expected).with_context(|| name.to_string())?;
     }
     ensure!(identities[0] != identities[1], "mesh identities collide");
+    let console_stream = Stream::default()
+        .with(24, bytecode(&direct))
+        .with(stream::BLEND, stream::default_blend())
+        .with(stream::DEPTH_STENCIL1, stream::no_depth())
+        .with(stream::TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+        .with(stream::TARGETS, stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM));
+    let mut console = request(&direct_root, &[], &direct, &console_stream);
+    console.flags = CONSOLE_NUMBERING;
+    let outcome = factory.graphics(&console);
+    let pipeline = match outcome.pipeline {
+        Some(pipeline) if outcome.code == S_OK => pipeline,
+        _ => bail!(
+            "console mesh pipeline {:#010x} {:?}",
+            outcome.code,
+            outcome.diagnostic
+        ),
+    };
+    ensure!(
+        outcome.result.identity == identities[0],
+        "console numbering changed the identity"
+    );
+    let pixels = gpu.render_mesh(&pipeline.state()?, &pipeline.root()?, |list| unsafe {
+        list.SetGraphicsRoot32BitConstants(0, 4, tint.as_ptr().cast(), 0);
+    })?;
+    verify_fill(&pixels, [255, 51, 0, 255]).context("console stream")?;
 
     let elements = elements();
     let with_layout = Stream::default()
@@ -1427,7 +1452,107 @@ fn mesh_case(api: &Api, gpu: &mut Gpu) -> Result<()> {
         outcome.diagnostic.subobject
     );
     println!(
-        "K08 mesh=pass tier={tier:#x} direct=pass amplified=pass undefined-topology={untyped_code:#010x} errors=2"
+        "K08 mesh=pass tier={tier:#x} direct=pass amplified=pass console-stream=pass undefined-topology={untyped_code:#010x} errors=2"
+    );
+    Ok(())
+}
+
+fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
+    D3D12_SHADER_BYTECODE {
+        pShaderBytecode: code.as_ptr().cast(),
+        BytecodeLength: code.len(),
+    }
+}
+
+fn console_case(api: &Api, gpu: &Gpu) -> Result<()> {
+    let factory = api.factory(&gpu.device, None)?;
+    let mut mesh = b"DXBC".to_vec();
+    mesh.resize(64, 0);
+    let mut pixel = b"DXBC".to_vec();
+    pixel.resize(64, 1);
+    let root = [0u8; 4];
+    let state = |kind: u32| {
+        Stream::default()
+            .with(kind, bytecode(&mesh))
+            .with(stream::BLEND, stream::default_blend())
+            .with(stream::DEPTH_STENCIL1, stream::no_depth())
+            .with(stream::TARGETS, stream::targets(DXGI_FORMAT_R8G8B8A8_UNORM))
+    };
+    let identify = |stream: &Stream, flags: u32| {
+        let mut request = GraphicsRequest::new(&root, &[], &pixel, &stream.words);
+        request.mesh = Blob::of(&mesh);
+        request.flags = flags;
+        factory.identify(&request)
+    };
+    let desktop = state(25);
+    let console = state(24);
+    let (code, desktop_result, diagnostic) = identify(&desktop, 0);
+    ensure!(
+        code == S_OK,
+        "desktop numbering {code:#010x} {diagnostic:?}"
+    );
+    let (code, console_result, diagnostic) = identify(&console, CONSOLE_NUMBERING);
+    ensure!(
+        code == S_OK,
+        "console numbering {code:#010x} {diagnostic:?}"
+    );
+    ensure!(
+        console_result.identity == desktop_result.identity,
+        "numbering changed the identity"
+    );
+
+    let amplification = state(23);
+    let (code, _, diagnostic) = identify(&amplification, 0);
+    expect(
+        code,
+        diagnostic,
+        E_INVALIDARG,
+        PHASE_STREAM,
+        "type 23 on desktop numbering",
+    )?;
+    ensure!(
+        diagnostic.subobject == 23,
+        "desktop type 23 subobject {}",
+        diagnostic.subobject
+    );
+    let extension = state(24).with(25, 0u32);
+    let (code, _, diagnostic) = identify(&extension, CONSOLE_NUMBERING);
+    expect(
+        code,
+        diagnostic,
+        E_NOTIMPL,
+        PHASE_STREAM,
+        "console extension type",
+    )?;
+    ensure!(
+        diagnostic.subobject == 25,
+        "console extension subobject {}",
+        diagnostic.subobject
+    );
+    let repeated = state(24).with(24, bytecode(&mesh));
+    let (code, _, diagnostic) = identify(&repeated, CONSOLE_NUMBERING);
+    expect(
+        code,
+        diagnostic,
+        E_INVALIDARG,
+        PHASE_STREAM,
+        "repeated console mesh",
+    )?;
+    ensure!(
+        diagnostic.subobject == 24,
+        "repeated subobject {}",
+        diagnostic.subobject
+    );
+    let (code, _, diagnostic) = identify(&console, 2);
+    expect(
+        code,
+        diagnostic,
+        E_INVALIDARG,
+        PHASE_CONFIG,
+        "unknown request flag",
+    )?;
+    println!(
+        "K09 console-numbering=pass identity=equal desktop23=invalid extension25=notimpl repeated=invalid flags=checked"
     );
     Ok(())
 }
@@ -1447,6 +1572,7 @@ fn run(directory: PathBuf, warp: bool) -> Result<()> {
     bindings_case(&api, &gpu, &programs)?;
     interface_case(&api, &mut gpu)?;
     mesh_case(&api, &mut gpu)?;
+    console_case(&api, &gpu)?;
     cost_case(&api, &gpu, &programs, &timing)
 }
 
