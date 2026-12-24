@@ -47,6 +47,7 @@ The tables hold 1108 operations. The following are rejected with a localized err
 
 - Indirect jumps, calls and subvector loops.
 - Global wave sync, ordered count, address probe, `IMAGE_GATHER4H` and `IMAGE_MSAA_LOAD`.
+- `S_WAIT_IDLE`, `DS_NOP` and coarse-derivative samples (`IMAGE_SAMPLE_CD` and its variants).
 - Buffer and flat transfers to the local data share, and residency status on buffer stores and atomics.
 - Lane shuffles or sub-dword selection on 64-bit operands, and lane shuffles on comparisons.
 
@@ -54,7 +55,7 @@ The container digest is exposed without verification. The view-dependency tables
 
 ## Sources and verification
 
-The container layout follows [`DxilContainer.h`](https://github.com/microsoft/DirectXShaderCompiler/blob/397ffb2264b4650c97b2418ec9a0f07228719317/include/dxc/DxilContainer/DxilContainer.h) and [`DxilPipelineStateValidation.h`](https://github.com/microsoft/DirectXShaderCompiler/blob/397ffb2264b4650c97b2418ec9a0f07228719317/include/dxc/DxilContainer/DxilPipelineStateValidation.h). Instruction semantics follow the AMD [RDNA 2 instruction set guide](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture) of November 2020. No source code from either is included.
+The container layout follows [`DxilContainer.h`](https://github.com/microsoft/DirectXShaderCompiler/blob/397ffb2264b4650c97b2418ec9a0f07228719317/include/dxc/DxilContainer/DxilContainer.h) and [`DxilPipelineStateValidation.h`](https://github.com/microsoft/DirectXShaderCompiler/blob/397ffb2264b4650c97b2418ec9a0f07228719317/include/dxc/DxilContainer/DxilPipelineStateValidation.h). No source code from them is included. Operation names and opcode numbers come from the LLVM instruction definitions; [the provenance record](../Engine/compat/shader-ir/PROVENANCE.md) lists the revision, files and license. The AMD [RDNA 2 instruction set guide](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture) of November 2020 is the reference for instruction behavior. No text from it is reproduced.
 
 Encodings are checked against the LLVM assembler in the pinned Rust toolchain. It settled two points where the guide is ambiguous or differs: the opcode position in data-share instructions, and the row-share and row-exchange shuffles. Where the assembler cannot express a combination, the decoder follows the guide: residency status on typed buffers and on 16-bit gathers, device coherence on buffer atomics, and the upper-half destination of `V_INTERP_P2_F16`.
 

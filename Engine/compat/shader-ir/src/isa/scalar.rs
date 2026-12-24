@@ -190,8 +190,8 @@ opcodes! { SOPP, Sopp;
     13 S_SETHALT () <- ();
     14 S_SLEEP () <- ();
     15 S_SETPRIO () <- ();
-    16 S_SENDMSG () <- (): M0_IN;
-    17 S_SENDMSGHALT () <- (): M0_IN;
+    16 S_SENDMSG () <- (): M0_IN EXEC_IN;
+    17 S_SENDMSGHALT () <- (): M0_IN EXEC_IN;
     18 S_TRAP () <- ();
     19 S_ICACHE_INV () <- ();
     20 S_INCPERFLEVEL () <- ();
@@ -209,7 +209,7 @@ opcodes! { SOPP, Sopp;
     35 S_WAITCNT_DEPCTR () <- ();
     36 S_ROUND_MODE () <- ();
     37 S_DENORM_MODE () <- ();
-    40 S_TTRACEDATA_IMM () <- (): M0_IN;
+    40 S_TTRACEDATA_IMM () <- ();
 }
 
 opcodes! { SMEM, Smem;
