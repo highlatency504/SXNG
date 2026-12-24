@@ -15,6 +15,7 @@ mod graphics;
 mod guest_program;
 mod object;
 mod page_pool;
+mod placed_texture;
 mod presentation;
 mod query_heap;
 mod queue;

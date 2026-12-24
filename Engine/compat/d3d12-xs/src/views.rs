@@ -2,6 +2,7 @@ use super::{
     descriptor::{DEPTH_STENCILS, RENDER_TARGETS},
     device::Device,
     object::{DEVICE, unsupported_slot},
+    placed_texture,
     resource::{self, Backing},
     texture,
     upload::AddressRead,
@@ -324,7 +325,13 @@ pub(super) unsafe extern "system" fn create_placed_srv(
     if resource.is_null() || view.is_null() || !resource.is_aligned() || !view.is_aligned() {
         unsupported_slot::<DEVICE, 70>()
     }
-    let data = unsafe { placed_buffer_srv(resource, view) };
+    let data = if unsafe { resource.read() } == BUFFER_VIEW {
+        unsafe { placed_buffer_srv(resource, view) }
+    } else {
+        unsafe { placed_texture::View::from_guest(resource, view) }
+            .filter(|view| view.source(device).is_some())
+            .map(|view| view.record())
+    };
     if data
         .and_then(|record| device.descriptors.write_view(handle, record))
         .is_none()
@@ -427,6 +434,7 @@ fn buffer_span(format: i32, first: u64, count: u32, stride: u32, flags: i32) -> 
 pub(super) struct Table {
     pub heap: Option<ID3D12DescriptorHeap>,
     pub reads: Vec<AddressRead>,
+    pub texture_reads: Vec<placed_texture::Read>,
     pub shadow_uses: Vec<ShadowUse>,
     resources: Vec<ID3D12Resource>,
 }
@@ -436,6 +444,7 @@ impl Table {
         device: &Device,
         records: &[Record],
         kinds: &[D3D12_DESCRIPTOR_RANGE_TYPE],
+        texture_state: D3D12_RESOURCE_STATES,
     ) -> Option<Self> {
         if records.len() != kinds.len() {
             return None;
@@ -444,6 +453,7 @@ impl Table {
             return Some(Self {
                 heap: None,
                 reads: Vec::new(),
+                texture_reads: Vec::new(),
                 shadow_uses: Vec::new(),
                 resources: Vec::new(),
             });
@@ -459,12 +469,13 @@ impl Table {
         let mut table = Self {
             heap: Some(heap),
             reads: Vec::new(),
+            texture_reads: Vec::new(),
             shadow_uses: Vec::new(),
             resources: Vec::new(),
         };
         let step = unsafe { device.host.GetDescriptorHandleIncrementSize(desc.Type) } as usize;
         for (&record, &kind) in records.iter().zip(kinds) {
-            table.write(device, at, record, kind)?;
+            table.write(device, at, record, kind, texture_state)?;
             at.ptr += step;
         }
         Some(table)
@@ -476,12 +487,24 @@ impl Table {
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
         record: Record,
         kind: D3D12_DESCRIPTOR_RANGE_TYPE,
+        texture_state: D3D12_RESOURCE_STATES,
     ) -> Option<()> {
         if record[0] == PLACED_BUFFER_SRV {
             if kind != D3D12_DESCRIPTOR_RANGE_TYPE_SRV {
                 return None;
             }
             return self.write_placed_buffer_srv(device, at, record);
+        }
+        if record[0] == placed_texture::TAG {
+            if kind != D3D12_DESCRIPTOR_RANGE_TYPE_SRV {
+                return None;
+            }
+            self.texture_reads.try_reserve(1).ok()?;
+            let read = placed_texture::View::from_record(record)
+                .prepare(device, at, texture_state)
+                .ok()?;
+            self.texture_reads.push(read);
+            return Some(());
         }
         if kind == D3D12_DESCRIPTOR_RANGE_TYPE_CBV {
             let [CONSTANT, lo, hi, size, ..] = record else {
@@ -1001,7 +1024,7 @@ fn write_texture(
     Some(host)
 }
 
-fn valid_mapping(mapping: u32) -> bool {
+pub(super) fn valid_mapping(mapping: u32) -> bool {
     mapping >> 12 == 1 && (0..4).all(|channel| (mapping >> (channel * 3)) & 7 <= 5)
 }
 

@@ -604,7 +604,11 @@ impl Bindings {
                 views.extend(heap.records::<8>(handle, span.len)?);
             }
         }
-        let table = Table::build(device, &views, &layout.ranges)?;
+        let state = match program.kind {
+            PipelineKind::Compute => D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            PipelineKind::Graphics | PipelineKind::Mesh => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        };
+        let table = Table::build(device, &views, &layout.ranges, state)?;
         let samplers = if sampled.is_empty() {
             None
         } else {
@@ -737,6 +741,15 @@ impl RootBuffer {
 impl ShaderWork {
     pub(super) fn refresh(&self) -> bool {
         self.address_reads().all(|read| read.refresh().is_ok())
+            && self
+                .table
+                .texture_reads
+                .iter()
+                .all(|read| read.refresh().is_ok())
+    }
+
+    pub(super) fn texture_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.table.texture_reads.iter().map(|read| read.range())
     }
 
     pub(super) fn shadow_uses(&self) -> impl Iterator<Item = &super::writeback::ShadowUse> {
@@ -764,6 +777,9 @@ impl ShaderWork {
     }
 
     pub(super) fn bind(&self, list: &ID3D12GraphicsCommandList) {
+        for read in &self.table.texture_reads {
+            read.record_copy(list);
+        }
         let root = self
             .program
             .guest
