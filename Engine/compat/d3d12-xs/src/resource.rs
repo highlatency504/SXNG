@@ -428,17 +428,9 @@ pub(super) unsafe fn copy_destination<'a>(
     offset: u64,
     bytes: u64,
 ) -> Option<&'a ID3D12Resource> {
-    let buffer = unsafe { buffer_for_copy(object, parent, offset, bytes) }?;
-    match &buffer.backing {
-        Backing::Committed(host)
-            if matches!(
-                buffer.heap.Type,
-                D3D12_HEAP_TYPE_READBACK | D3D12_HEAP_TYPE_DEFAULT
-            ) =>
-        {
-            Some(host)
-        }
-        _ => None,
+    match unsafe { buffer_copy_backing(object, parent, offset, bytes, true) }? {
+        Backing::Committed(host) => Some(host),
+        Backing::Address(_) => None,
     }
 }
 
@@ -453,19 +445,27 @@ pub(super) unsafe fn copy_source<'a>(
     offset: u64,
     bytes: u64,
 ) -> Option<CopySource<'a>> {
-    let buffer = unsafe { buffer_for_copy(object, parent, offset, bytes) }?;
-    match &buffer.backing {
-        Backing::Committed(host)
-            if matches!(
-                buffer.heap.Type,
-                D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_DEFAULT
-            ) =>
-        {
-            Some(CopySource::Native(host))
-        }
+    match unsafe { buffer_copy_backing(object, parent, offset, bytes, false) }? {
+        Backing::Committed(host) => Some(CopySource::Native(host)),
         Backing::Address(buffer) => Some(CopySource::Address(buffer.base() + offset as usize)),
-        _ => None,
     }
+}
+
+pub(super) unsafe fn buffer_copy_backing<'a>(
+    object: *const c_void,
+    parent: *mut Device,
+    offset: u64,
+    bytes: u64,
+    destination: bool,
+) -> Option<&'a Backing> {
+    let buffer = unsafe { buffer_for_copy(object, parent, offset, bytes) }?;
+    let staging = if destination {
+        D3D12_HEAP_TYPE_READBACK
+    } else {
+        D3D12_HEAP_TYPE_UPLOAD
+    };
+    (buffer.heap.Type == D3D12_HEAP_TYPE_DEFAULT || buffer.heap.Type == staging)
+        .then_some(&buffer.backing)
 }
 
 unsafe extern "system" fn query(

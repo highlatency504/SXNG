@@ -9,7 +9,7 @@ use std::{
 
 use sxng_command_state::{
     Access, AccessMode, AllocatorId, Barrier, ByteRange, Capabilities, CompletionPoint,
-    DeviceState, ListId, MemoryClass, PlannedReadback, PublicationOutcome, QueueKind,
+    DeviceState, ListId, MemoryClass, Operation, PlannedReadback, PublicationOutcome, QueueKind,
     ReadbackBarrier, ReadbackCopy, ReadbackStatus, ReadbackTicket, ResourceDesc, ResourceId,
     ResourceKind, State, Subresources, UavOrdering,
 };
@@ -96,6 +96,10 @@ impl AddressBuffer {
         self.base
     }
 
+    pub(super) fn existing_shadow(&self) -> Result<Option<Arc<Shadow>>, i32> {
+        Ok(self.shadow.lock().map_err(|_| E_FAIL)?.clone())
+    }
+
     pub(super) fn shadow(&self, device: &Device) -> Result<Arc<Shadow>, i32> {
         if !device.supports_enhanced_barriers() {
             return Err(E_NOTIMPL);
@@ -154,48 +158,77 @@ impl Shadow {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShadowAccess {
+    ShaderRead,
+    ShaderReadWrite,
+    CopySource,
+    CopyDestination,
+}
+
+impl ShadowAccess {
+    fn native(self) -> D3D12_BARRIER_ACCESS {
+        match self {
+            Self::ShaderRead => D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            Self::ShaderReadWrite => D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            Self::CopySource => D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            Self::CopyDestination => D3D12_BARRIER_ACCESS_COPY_DEST,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct ShadowUse {
     pub shadow: Arc<Shadow>,
     pub range: ByteRange,
-    pub writes: bool,
+    access: ShadowAccess,
 }
 
 impl ShadowUse {
-    pub(super) fn new(shadow: Arc<Shadow>, offset: u64, bytes: u64, writes: bool) -> Option<Self> {
+    pub(super) fn new(
+        shadow: Arc<Shadow>,
+        offset: u64,
+        bytes: u64,
+        access: ShadowAccess,
+    ) -> Option<Self> {
         if offset.checked_add(bytes)? > shadow.bytes {
             return None;
         }
         Some(Self {
             shadow,
             range: ByteRange::new(offset, bytes).ok()?,
-            writes,
+            access,
         })
     }
 
     fn access(&self) -> Access {
         let id = self.shadow.id;
-        let access = if self.writes {
-            Access::uav(
+        let access = match self.access {
+            ShadowAccess::ShaderReadWrite => Access::uav(
                 id,
                 Subresources::All,
                 AccessMode::ReadWrite,
                 UavOrdering::Required,
-            )
-        } else {
-            Access::read(id, Subresources::All, State::NON_PIXEL_SHADER)
+            ),
+            ShadowAccess::ShaderRead => {
+                Access::read(id, Subresources::All, State::NON_PIXEL_SHADER)
+            }
+            ShadowAccess::CopySource => Access::read(id, Subresources::All, State::COPY_SOURCE),
+            ShadowAccess::CopyDestination => Access::write(id, Subresources::All, State::COPY_DEST),
         };
         access.with_buffer_range(self.range)
     }
 }
 
-pub(super) fn record_dispatch(
+pub(super) fn record_accesses(
     tracker: &mut DeviceState<Flight>,
     list: ListId,
     native: &ID3D12GraphicsCommandList7,
-    groups: [u32; 3],
+    kind: D3D12_COMMAND_LIST_TYPE,
+    operation: Operation,
     uses: &[ShadowUse],
 ) -> Result<(), i32> {
-    if groups.contains(&0) || uses.is_empty() {
+    if uses.is_empty() {
         return Ok(());
     }
     let mut resources = BTreeMap::<ResourceId, (&Shadow, D3D12_BARRIER_ACCESS)>::new();
@@ -204,11 +237,7 @@ pub(super) fn record_dispatch(
         .try_reserve_exact(uses.len())
         .map_err(|_| E_OUTOFMEMORY)?;
     for usage in uses {
-        let access = if usage.writes {
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-        } else {
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-        };
+        let access = usage.access.native();
         resources
             .entry(usage.shadow.id)
             .and_modify(|entry| entry.1 |= access)
@@ -221,18 +250,28 @@ pub(super) fn record_dispatch(
         .map_err(|_| E_OUTOFMEMORY)?;
     barriers.extend(resources.keys().map(|&id| Barrier::EnhancedBuffer(id)));
     tracker
-        .record_dispatch_with_barriers(list, groups, &barriers, &accesses)
+        .record_accesses_with_barriers(list, operation, &barriers, &accesses)
         .map_err(submission::hresult)?;
+    let mut before_sync = D3D12_BARRIER_SYNC_COPY;
+    let mut before_access = D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
+    if kind != D3D12_COMMAND_LIST_TYPE_COPY {
+        before_sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        before_access |=
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    }
+    let after_sync = if operation == Operation::Copy {
+        D3D12_BARRIER_SYNC_COPY
+    } else {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY
+    };
     for (shadow, after) in resources.values() {
         buffer_barrier(
             native,
             &shadow.native,
-            D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            D3D12_BARRIER_ACCESS_COPY_DEST
-                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            *after,
+            before_sync,
+            before_access,
+            after_sync,
+            *after | D3D12_BARRIER_ACCESS_COPY_SOURCE,
         );
     }
     Ok(())
@@ -398,8 +437,25 @@ pub(super) fn plan<'a>(
             writes: Vec::new(),
             reused: Vec::new(),
         });
-        plan.uploads.push(usage.range);
-        if usage.writes {
+        if usage.access != ShadowAccess::CopyDestination {
+            if plan
+                .writes
+                .iter()
+                .any(|&written| written.overlaps(usage.range))
+            {
+                let mut unsupplied = vec![usage.range];
+                for &written in &plan.writes {
+                    subtract(&mut unsupplied, written);
+                }
+                plan.uploads.extend(unsupplied);
+            } else {
+                plan.uploads.push(usage.range);
+            }
+        }
+        if matches!(
+            usage.access,
+            ShadowAccess::CopyDestination | ShadowAccess::ShaderReadWrite
+        ) {
             plan.writes.push(usage.range);
         }
     }
@@ -416,6 +472,7 @@ pub(super) fn plan<'a>(
                     && plan
                         .uploads
                         .iter()
+                        .chain(&plan.writes)
                         .any(|&range| overlaps(&guest, &plan.shadow.guest_range(range)))
             }) {
                 return Err(E_INVALIDARG);
@@ -438,15 +495,22 @@ pub(super) fn plan<'a>(
     for plan in &mut plans {
         let mut blocked_ranges = Vec::new();
         for active in pending {
-            if !plan
+            let overlaps_upload = plan
                 .uploads
                 .iter()
-                .any(|&range| overlaps(&plan.shadow.guest_range(range), &active.guest))
-            {
+                .any(|&range| overlaps(&plan.shadow.guest_range(range), &active.guest));
+            let overlaps_write = plan
+                .writes
+                .iter()
+                .any(|&range| overlaps(&plan.shadow.guest_range(range), &active.guest));
+            if !overlaps_upload && !overlaps_write {
                 continue;
             }
             if plan.shadow.id != active.resource {
                 return Err(E_INVALIDARG);
+            }
+            if !overlaps_upload {
+                continue;
             }
             let offset = active
                 .guest

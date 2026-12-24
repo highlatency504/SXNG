@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use sxng_command_state::ListId;
+use sxng_command_state::{ListId, Operation};
 use windows::{
     Win32::Foundation::RECT,
     Win32::Graphics::Direct3D12::{
@@ -90,6 +90,7 @@ struct Recording {
     address_reads: Vec<AddressRead>,
     bindings: Bindings,
     dispatches: Vec<Arc<Dispatch>>,
+    shadow_uses: Vec<writeback::ShadowUse>,
     targets: Vec<ID3D12DescriptorHeap>,
     pending_cache_sync: bool,
     closed: bool,
@@ -102,6 +103,7 @@ pub(super) struct SubmissionList {
     pub native: ID3D12GraphicsCommandList,
     reads: Vec<AddressRead>,
     dispatches: Vec<Arc<Dispatch>>,
+    shadow_uses: Vec<writeback::ShadowUse>,
     _allocator: RetainedAllocator,
     _targets: Vec<ID3D12DescriptorHeap>,
 }
@@ -113,9 +115,7 @@ impl SubmissionList {
     }
 
     pub(super) fn shadow_uses(&self) -> impl Iterator<Item = &writeback::ShadowUse> {
-        self.dispatches
-            .iter()
-            .flat_map(|dispatch| dispatch.shadow_uses())
+        self.shadow_uses.iter()
     }
 
     pub(super) fn staged_reads(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
@@ -276,7 +276,9 @@ pub(super) unsafe extern "system" fn create_x(
     drop(commands);
     let barriers = if matches!(
         desc.kind,
-        D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+            | D3D12_COMMAND_LIST_TYPE_COMPUTE
+            | D3D12_COMMAND_LIST_TYPE_COPY
     ) && device.supports_enhanced_barriers()
     {
         host.cast().ok()
@@ -298,6 +300,7 @@ pub(super) unsafe extern "system" fn create_x(
             address_reads: Vec::new(),
             bindings: Bindings::default(),
             dispatches: Vec::new(),
+            shadow_uses: Vec::new(),
             targets: Vec::new(),
             pending_cache_sync: false,
             closed: false,
@@ -428,6 +431,7 @@ unsafe extern "system" fn reset(
     recording.address_reads.clear();
     recording.bindings = Bindings::default();
     recording.dispatches.clear();
+    recording.shadow_uses.clear();
     recording.targets.clear();
     recording.pending_cache_sync = false;
     recording.closed = false;
@@ -470,6 +474,7 @@ pub(super) unsafe fn native_for_execution(
         native: list.host.clone(),
         reads: recording.address_reads.clone(),
         dispatches: recording.dispatches.clone(),
+        shadow_uses: recording.shadow_uses.clone(),
         _allocator: recording.allocator.snapshot(),
         _targets: recording.targets.clone(),
     })
@@ -530,22 +535,126 @@ impl List {
         );
         recording.dispatches.try_reserve(1).ok()?;
         recording.allocator.hold_dispatch(dispatch.clone()).ok()?;
-        if !dispatch.shadow_uses().is_empty() {
-            let id = self.id?;
-            let barriers = self.barriers.as_ref()?;
-            let device = unsafe { &*self.parent.as_ptr() };
-            let mut runtime = device.commands.lock().ok()?;
-            writeback::record_dispatch(
-                &mut runtime.tracker,
-                id,
-                barriers,
-                [x, y, z],
-                dispatch.shadow_uses(),
-            )
-            .ok()?;
-        }
+        self.record_shadow_accesses(&mut recording, Operation::Dispatch, dispatch.shadow_uses())?;
         dispatch.record(&self.host, x, y, z);
         recording.dispatches.push(dispatch);
+        recording.pending_cache_sync = false;
+        Some(())
+    }
+
+    fn record_shadow_accesses(
+        &self,
+        recording: &mut Recording,
+        operation: Operation,
+        uses: &[writeback::ShadowUse],
+    ) -> Option<()> {
+        if uses.is_empty() {
+            return Some(());
+        }
+        recording.shadow_uses.try_reserve(uses.len()).ok()?;
+        let device = unsafe { &*self.parent.as_ptr() };
+        let mut runtime = device.commands.lock().ok()?;
+        writeback::record_accesses(
+            &mut runtime.tracker,
+            self.id?,
+            self.barriers.as_ref()?,
+            self.guest.kind,
+            operation,
+            uses,
+        )
+        .ok()?;
+        recording.shadow_uses.extend_from_slice(uses);
+        Some(())
+    }
+
+    fn record_buffer_copy(
+        &self,
+        destination: &resource::Backing,
+        destination_offset: u64,
+        source: &resource::Backing,
+        source_offset: u64,
+        bytes: u64,
+    ) -> Option<()> {
+        use resource::Backing;
+        use writeback::{ShadowAccess, ShadowUse};
+
+        let mut recording = self.recording.lock().ok()?;
+        if recording.closed {
+            return None;
+        }
+        if bytes == 0 {
+            return Some(());
+        }
+        let device = unsafe { &*self.parent.as_ptr() };
+        let destination_shadow = match destination {
+            Backing::Committed(_) => None,
+            Backing::Address(address) => {
+                self.barriers.as_ref()?;
+                Some(ShadowUse::new(
+                    address.shadow(device).ok()?,
+                    destination_offset,
+                    bytes,
+                    ShadowAccess::CopyDestination,
+                )?)
+            }
+        };
+        let (source_native, native_source_offset, source_shadow, staging) = match source {
+            Backing::Committed(host) => (host.clone(), source_offset, None, None),
+            Backing::Address(address) => {
+                if let Some(shadow) = address.existing_shadow().ok()? {
+                    let usage =
+                        ShadowUse::new(shadow, source_offset, bytes, ShadowAccess::CopySource)?;
+                    (
+                        usage.shadow.native.clone(),
+                        source_offset,
+                        Some(usage),
+                        None,
+                    )
+                } else {
+                    let staging = AddressRead::new(
+                        device,
+                        address.base() + source_offset as usize,
+                        bytes as usize,
+                    )
+                    .ok()?;
+                    (staging.resource.clone(), 0, None, Some(staging))
+                }
+            }
+        };
+        let destination_native = match (destination, destination_shadow.as_ref()) {
+            (Backing::Committed(host), _) => host,
+            (_, Some(usage)) => &usage.shadow.native,
+            _ => return None,
+        };
+        if destination_native.as_raw() == source_native.as_raw()
+            && !source_shadow
+                .as_ref()
+                .zip(destination_shadow.as_ref())
+                .is_some_and(|(source, destination)| !source.range.overlaps(destination.range))
+        {
+            return None;
+        }
+        recording.allocator.hold_upload(destination_native).ok()?;
+        recording.allocator.hold_upload(&source_native).ok()?;
+        recording
+            .address_reads
+            .try_reserve(usize::from(staging.is_some()))
+            .ok()?;
+        let uses: Vec<_> = source_shadow
+            .into_iter()
+            .chain(destination_shadow.iter().cloned())
+            .collect();
+        self.record_shadow_accesses(&mut recording, Operation::Copy, &uses)?;
+        unsafe {
+            self.host.CopyBufferRegion(
+                destination_native,
+                destination_offset,
+                &source_native,
+                native_source_offset,
+                bytes,
+            );
+        }
+        recording.address_reads.extend(staging);
         recording.pending_cache_sync = false;
         Some(())
     }
@@ -754,42 +863,26 @@ unsafe extern "system" fn copy_buffer_region(
         unsupported_slot::<COMMAND_LIST, 15>();
     }
     let parent = list.parent.as_ptr();
-    let destination =
-        unsafe { resource::copy_destination(destination, parent, destination_offset, bytes) };
-    let source = unsafe { resource::copy_source(source, parent, source_offset, bytes) };
+    let destination = unsafe {
+        resource::buffer_copy_backing(destination, parent, destination_offset, bytes, true)
+    };
+    let source =
+        unsafe { resource::buffer_copy_backing(source, parent, source_offset, bytes, false) };
     let (Some(destination), Some(source)) = (destination, source) else {
         unsupported_slot::<COMMAND_LIST, 15>();
     };
-    let Ok(mut recording) = list.recording.lock() else {
-        unsupported_slot::<COMMAND_LIST, 15>();
-    };
-    if recording.closed {
-        drop(recording);
-        unsupported_slot::<COMMAND_LIST, 15>();
-    }
-    if bytes == 0 {
-        return;
-    }
-    let device = unsafe { &*parent };
-    let Some((source, source_offset)) = recording.copy_source(device, source, source_offset, bytes)
-    else {
-        drop(recording);
-        unsupported_slot::<COMMAND_LIST, 15>();
-    };
-    if recording.allocator.hold_upload(destination).is_err() {
-        drop(recording);
-        unsupported_slot::<COMMAND_LIST, 15>();
-    }
-    unsafe {
-        list.host.CopyBufferRegion(
+    if list
+        .record_buffer_copy(
             destination,
             destination_offset,
-            &source,
+            source,
             source_offset,
             bytes,
         )
-    };
-    recording.pending_cache_sync = false;
+        .is_none()
+    {
+        unsupported_slot::<COMMAND_LIST, 15>();
+    }
 }
 
 #[repr(C)]

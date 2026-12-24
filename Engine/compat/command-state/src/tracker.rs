@@ -597,13 +597,7 @@ impl<P> DeviceState<P> {
         operation: Operation,
         accesses: &[Access],
     ) -> Result<(), Error> {
-        let kind = self.open_list(list)?.kind;
-        self.validate_accesses(kind, operation, accesses)?;
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(accesses.len())
-            .map_err(|_| Error::AllocationFailed)?;
-        copy.extend_from_slice(accesses);
-        self.append(list, Recorded::Accesses(copy), false)
+        self.record_accesses_with_barriers(list, operation, &[], accesses)
     }
 
     pub fn record_dispatch(
@@ -631,6 +625,18 @@ impl<P> DeviceState<P> {
             self.lists.get_mut(&list).unwrap().cache_pending = false;
             return Ok(());
         }
+        self.record_accesses_with_barriers(list, Operation::Dispatch, barriers, accesses)
+    }
+
+    pub fn record_accesses_with_barriers(
+        &mut self,
+        list: ListId,
+        operation: Operation,
+        barriers: &[Barrier],
+        accesses: &[Access],
+    ) -> Result<(), Error> {
+        let kind = self.open_list(list)?.kind;
+        self.validate_accesses(kind, operation, accesses)?;
         self.validate_barriers(kind, barriers)?;
         let mut copied_barriers = Vec::new();
         copied_barriers
