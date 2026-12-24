@@ -32,7 +32,10 @@
     <h2>
       {t("No se pudo leer el ejecutable", "The executable could not be read")}
     </h2>
-    <p class="selectable muted">{failure}</p>
+    <p>{app.describe(failure)}</p>
+    {#if app.describe(failure) !== failure}
+      <p class="selectable muted">{failure}</p>
+    {/if}
     <button class="button ghost" disabled={pending} onclick={inspect}
       ><Icon name="refresh" size={16} />{t("Reintentar", "Retry")}</button
     >
@@ -120,7 +123,7 @@
     margin: 0.7rem 0 1.2rem;
     overflow-wrap: anywhere;
   }
-  @media (max-width: 860px) {
+  @container page (max-width: 57rem) {
     .figures {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }

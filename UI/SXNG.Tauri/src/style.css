@@ -157,6 +157,7 @@ kbd {
   font: inherit;
   font-size: 0.78rem;
   text-align: center;
+  white-space: nowrap;
   color: var(--text-2);
 }
 ::-webkit-scrollbar {
@@ -268,6 +269,32 @@ kbd {
   padding-inline: 1.6rem;
   font-size: 1.05rem;
 }
+input[type="checkbox"] {
+  display: grid;
+  place-items: center;
+  width: 1.3rem;
+  height: 1.3rem;
+  flex-shrink: 0;
+  margin: 0;
+  appearance: none;
+  border: 1px solid var(--line-3);
+  border-radius: 0.35rem;
+  background: var(--ink-0);
+  cursor: pointer;
+}
+input[type="checkbox"]:checked {
+  border-color: transparent;
+  background: var(--accent);
+}
+input[type="checkbox"]:checked::after {
+  content: "";
+  width: 0.36rem;
+  height: 0.68rem;
+  margin-top: -0.12rem;
+  border: solid var(--accent-ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
 .icon-button {
   display: grid;
   place-items: center;
@@ -343,7 +370,8 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1.5rem;
+  flex-wrap: wrap;
+  gap: 0.7rem 1.5rem;
   min-height: 4rem;
   padding: 0.8rem 0;
 }
@@ -351,6 +379,7 @@ kbd {
   border-top: 1px solid var(--line);
 }
 .row > div:first-child {
+  flex: 1 1 15rem;
   min-width: 0;
 }
 .row strong {

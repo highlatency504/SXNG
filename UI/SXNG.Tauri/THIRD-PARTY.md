@@ -8,6 +8,7 @@ The launcher is independently implemented under the project's MIT license. The p
 | [tauri-build](https://crates.io/crates/tauri-build) | 2.8.1 | Apache-2.0 OR MIT |
 | [Tauri dialog](https://crates.io/crates/tauri-plugin-dialog) | 2.9.0 | Apache-2.0 OR MIT |
 | [Tauri opener](https://crates.io/crates/tauri-plugin-opener) | 2.7.3 | Apache-2.0 OR MIT |
+| [Tauri single instance](https://crates.io/crates/tauri-plugin-single-instance) | 2.5.5 | Apache-2.0 OR MIT |
 | [Tauri JavaScript API](https://www.npmjs.com/package/@tauri-apps/api) | 2.13.0 | Apache-2.0 OR MIT |
 | [Tauri CLI](https://www.npmjs.com/package/@tauri-apps/cli) | 2.13.1 | Apache-2.0 OR MIT |
 | [Tauri dialog JavaScript API](https://www.npmjs.com/package/@tauri-apps/plugin-dialog) | 2.9.0 | MIT OR Apache-2.0 |

@@ -243,6 +243,7 @@
   .window {
     display: flex;
     align-self: flex-start;
+    flex-shrink: 0;
     margin-left: 0.5rem;
   }
   .window button {
@@ -261,6 +262,11 @@
   .window .close:hover {
     background: #d63a32;
     color: #fff;
+  }
+  @container (max-width: 94rem) {
+    .engine + .search kbd {
+      display: none;
+    }
   }
   @container (max-width: 80rem) {
     .search {
@@ -283,6 +289,25 @@
     }
     .brand {
       margin-right: 1.7rem;
+    }
+  }
+  @container (max-width: 54rem) {
+    .tab {
+      padding: 0 0.7rem;
+    }
+    .tab.current span {
+      display: none;
+    }
+  }
+  @container (max-width: 48rem) {
+    .tab {
+      padding: 0 0.45rem;
+    }
+    .brand {
+      margin-right: 1rem;
+    }
+    .engine {
+      padding: 0 0.5rem;
     }
   }
 </style>

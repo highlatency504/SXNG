@@ -141,14 +141,14 @@
     font-size: 1.5rem;
     line-height: 2.2rem;
   }
-  .content :global(.panel) {
+  .content :global(.panel:has(> .row)) {
     padding-block: 0.4rem;
   }
   .content :global(.group) {
     margin-top: 0.7rem;
     font-size: 1.08rem;
   }
-  @media (max-width: 60rem) {
+  @container page (max-width: 64rem) {
     .settings {
       grid-template-columns: minmax(0, 1fr);
       gap: 1.4rem;

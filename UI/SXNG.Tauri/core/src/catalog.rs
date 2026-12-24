@@ -30,6 +30,8 @@ pub struct GameInstallation {
     pub imported_at: String,
     #[serde(default)]
     pub is_favorite: bool,
+    #[serde(default)]
+    pub is_trusted: bool,
     pub artwork: Option<Artwork>,
 }
 
@@ -140,6 +142,7 @@ impl Library {
                 candidate.id = current.id;
                 candidate.imported_at = current.imported_at.clone();
                 candidate.is_favorite = current.is_favorite;
+                candidate.is_trusted = current.is_trusted;
                 *current = candidate.clone();
             } else {
                 if let Some(index) = removed.iter().position(|entry| {
@@ -171,13 +174,25 @@ impl Library {
     }
 
     pub fn set_favorite(&self, id: Uuid, favorite: bool) -> Result<Vec<GameInstallation>> {
+        self.update(id, |game| game.is_favorite = favorite)
+    }
+
+    pub fn set_trusted(&self, id: Uuid, trusted: bool) -> Result<Vec<GameInstallation>> {
+        self.update(id, |game| game.is_trusted = trusted)
+    }
+
+    fn update(
+        &self,
+        id: Uuid,
+        change: impl FnOnce(&mut GameInstallation),
+    ) -> Result<Vec<GameInstallation>> {
         let _gate = lock(&self.root, LOCK)?;
         let mut games = self.list()?;
         let game = games
             .iter_mut()
             .find(|game| game.id == id)
             .ok_or_else(|| LauncherError("The installation is no longer in the library.".into()))?;
-        game.is_favorite = favorite;
+        change(game);
         self.save(&games)?;
         Ok(games)
     }

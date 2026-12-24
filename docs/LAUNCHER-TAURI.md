@@ -20,18 +20,20 @@ The [synthetic lab kit](https://github.com/highlatency504/SXNG/tree/lab/kits/lau
 
 ## Interface
 
+Opening the launcher again brings the open window to the front. A process started with `SXNG_DATA_DIRECTORY` always opens its own window, because it uses a separate library.
+
 The window has no system frame. The launcher draws its own title area, which drags the window, toggles maximize on double click and holds the minimize, maximize and close controls. Closing during an active session asks for confirmation before the session is cancelled.
 
 | Page | Content |
 | --- | --- |
-| Home | Featured title beside its landscape artwork, recent titles, the last seven days and the latest sessions |
+| Home | Featured title beside its landscape artwork, played titles, titles not played yet, the last seven days and the latest sessions |
 | Library | Grid or list, filters for favorites, not played and unavailable titles, name search and four sort orders |
 | Title | Launch, play totals and three tabs: summary, assigned profiles with title overrides, and executable inspection |
 | Activity | Weekly chart, retained totals and a session history filtered by result |
 | System | Engine runner state, graphics adapters, processor, memory, storage and a copyable report |
 | Settings | Seven sections with their own navigation: general, appearance, library, controls, engine, shortcuts and about |
 
-Sizes derive from the root font size, which grows with the window so the layout keeps its proportions on large displays. Controller mode opens full screen, raises that size further, shows button hints, hides the desktop window controls and keeps the focus on a usable control after every page change. The top bar holds the wordmark, the five sections, search, controller mode and the window controls. On narrow windows only the current section keeps its label. It reports the engine only when the runner is unavailable. Titles without declared artwork use a generated placeholder with stable colors. Animations follow the launcher setting and the Windows reduced motion preference.
+Sizes derive from the root font size, which grows with the window so the layout keeps its proportions on large displays. Layout changes depend on the page width measured in that size, so they also follow the interface size setting. The smallest window is 760 by 560. Controller mode opens full screen, raises that size further, shows button hints, hides the desktop window controls and keeps the focus on a usable control after every page change. The top bar holds the wordmark, the five sections, search, controller mode and the window controls. On narrow windows only the current section keeps its label, and the smallest ones show icons only. It reports the engine only when the runner is unavailable. Titles without declared artwork use a generated placeholder with stable colors. Animations follow the launcher setting and the Windows reduced motion preference.
 
 | Input | Action |
 | --- | --- |
@@ -44,7 +46,7 @@ Sizes derive from the root font size, which grows with the window so the layout 
 | LB, RB | Previous or next page |
 | LT, RT | Previous or next settings section or title tab |
 
-A failed session shows the message from the runner report, with the raw text below it. Reaching the session deadline is reported as a time limit and links to the title configuration.
+A failed session shows a sentence in the interface language that depends on the phase in the runner report, with the exit code and the raw text below it. Reaching the session deadline is reported as a time limit and links to the title configuration.
 
 Controller input uses the WebView Gamepad API and is ignored while the launcher window is not focused, so a running title does not move the launcher.
 
@@ -73,7 +75,7 @@ Writers use the existing exclusive `game-library.lock` and replace the JSON docu
 
 Removing a title deletes only its catalog entry. Game files, saves, cache and profile stay in place. The removed GUID, executable path and first import date are kept in `launcher-removed.json` (schema 1); importing the same executable again restores that identity and therefore its profile, saves and play totals. The favorite flag is not restored. A title with a running session cannot be removed.
 
-The launcher reads and writes the existing `launcher-settings.json` fields for language, glass surfaces, animations, startup page and maximized startup. It adds `LibraryView` (`grid` or `list`), `LibrarySort` (`recent`, `title`, `added` or `playtime`), `ControllerOnConnect`, `ButtonPrompts` (`auto`, `xbox`, `playstation` or `nintendo`), `InterfaceScale` (80 to 130), `AmbientArtwork` and `MinimizeOnLaunch`. Unknown values fall back to their defaults. The WinUI launcher rewrites the document without the added fields, which then return to their defaults.
+The launcher reads and writes the existing `launcher-settings.json` fields for language, glass surfaces, animations, startup page and maximized startup. It adds `LibraryView` (`grid` or `list`), `LibrarySort` (`recent`, `title`, `added` or `playtime`), `ControllerOnConnect`, `ButtonPrompts` (`auto`, `xbox`, `playstation` or `nintendo`), `InterfaceScale` (80 to 130), `AmbientArtwork` and `MinimizeOnLaunch`. Unknown values fall back to their defaults. A document that cannot be read moves to `launcher-settings.rejected.json`, the launcher opens with its defaults and says so. The WinUI launcher rewrites the document without the added fields, which then return to their defaults.
 
 Importing a folder that contains titles remembers it in `launcher-folders.json` (schema 1, up to 32 folders). The library settings list those folders, forget them without touching their titles, and scan them on request or when the launcher starts. A scan adds new installations and refreshes known ones, but leaves out the ones removed from the catalog; only an explicit import restores those. Folders on a disconnected drive are reported and kept.
 
@@ -86,7 +88,7 @@ The value used for a title is resolved in this order:
 1. The override saved for that title, for engine settings only.
 2. The preset assigned to the title.
 3. The default preset.
-4. The engine configuration, for values that remain unset.
+4. The engine configuration, for values that remain unset. The session limit is the exception described in [installation profiles](#installation-profiles).
 
 A preset can be exported to a JSON file and imported as a new preset. The file holds a format name, a version, the preset name and its settings, without paths, titles or identifiers. An import is limited to 64 KB and is rejected as a whole when its format, version, fields or ranges are not valid. The native backend opens both file dialogs, so the interface never supplies a path.
 
@@ -108,7 +110,7 @@ Each session captures the control preset of its title at start. While it holds t
 
 ## Installation profiles
 
-The library detail view opens a dedicated configuration page for the selected installation, with its assigned presets and its own overrides. Overrides are keyed by the catalog GUID in `launcher-title-profiles.json`; installations of the same title remain independent. Schema 1 stores optional `cacheMode` and `sessionTimeoutMs` overrides. An omitted or null value inherits the engine configuration. Writes use an exclusive profile lock and atomic document replacement. An unknown schema or invalid value is reported and preserved.
+The library detail view opens a dedicated configuration page for the selected installation, with its assigned presets and its own overrides. Overrides are keyed by the catalog GUID in `launcher-title-profiles.json`; installations of the same title remain independent. Schema 1 stores optional `cacheMode` and `sessionTimeoutMs` overrides. An omitted or null value inherits the assigned preset. A session started from the launcher has no time limit unless a preset or a title sets one from 1 to 600 seconds, so the launcher always passes the limit and sends 0 for none. That value takes precedence over the engine's own `settings.json`. Writes use an exclusive profile lock and atomic document replacement. An unknown schema or invalid value is reported and preserved.
 
 The runner is invoked with validated `--set` arguments built from the title overrides and the engine preset. Profiles are captured at session start; subsequent edits apply to later sessions. The launcher can ask the runner to resolve the effective settings through `session` without executing the guest. The result includes its values, origin and fallbacks. A resolved preview may create installation data; the engine's own `settings.json`, saves and cache remain under the engine's ownership. Terminal run reports retain effective configuration when the runner provides it.
 
@@ -131,7 +133,7 @@ Xbox Series S and X identify the guest console profiles. Plan three graphics pre
 
 The normal runner location is `sxng-runner.exe` next to the executable. Developers can override it with `SXNG_RUNNER_PATH`. Each command receives a catalog installation identifier rather than an arbitrary command line. The runner receives the selected absolute executable path, a separate data directory argument and its persisted installation GUID.
 
-The read-only inspect operation accepts report schema 1. Inspection does not establish commercial compatibility. Launch requires explicit confirmation for trusted local synthetic executables. The runner owns execution and its guest resources. The launcher owns the runner process, captures bounded stdout/stderr, validates the report schema and waits for process exit. Cancellation terminates the runner and waits for its exit. During normal launcher shutdown an active worker is cancelled and joined. The runner belongs to a Windows job owned by the launcher, so an abnormal launcher exit also ends the runner and its guest and releases the installation.
+The read-only inspect operation accepts report schema 1. Inspection does not establish commercial compatibility. Launch requires explicit confirmation for trusted local synthetic executables. The confirmation can be remembered per title as `IsTrusted` in the catalog, is changed from the title configuration and ends when the title is removed. The backend refuses a start that is neither confirmed nor trusted. The runner owns execution and its guest resources. The launcher owns the runner process, captures bounded stdout/stderr, validates the report schema and waits for process exit. Cancellation terminates the runner and waits for its exit. During normal launcher shutdown an active worker is cancelled and joined. The runner belongs to a Windows job owned by the launcher, so an abnormal launcher exit also ends the runner and its guest and releases the installation.
 
 Each start creates a unique session identifier and sends ordered running, cancelling and terminal events over a Tauri IPC channel. A snapshot permits initial loading and recovery. Exit code zero is completed; a nonzero guest exit, process failure or invalid report is failed; a cancelled launch is cancelled. The history contains the installation ID, session ID, title, start/end timestamps, terminal phase, guest exit code and diagnostic if available. A launcher-level lock serializes active sessions sharing a data directory. Terminal records are written atomically to `launcher-sessions.json`, with the most recent 100 records retained. The renderer does not receive a general-purpose shell or filesystem capability. Its window permissions are limited to closing, minimizing, restoring, focusing, maximizing, full screen, dragging and drop events. The `open_folder` command accepts a folder kind and a catalog identifier, never a path from the renderer.
 

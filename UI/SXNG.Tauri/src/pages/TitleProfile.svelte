@@ -4,7 +4,8 @@
   import EngineFields from "../components/EngineFields.svelte";
   import Icon from "../components/Icon.svelte";
   import Setting from "../components/Setting.svelte";
-  import { cacheLabel, seconds } from "../engine";
+  import Toggle from "../components/Toggle.svelte";
+  import { cacheLabel, limitLabel } from "../engine";
   import {
     controlPresets,
     enginePresets,
@@ -35,7 +36,7 @@
   $effect(() => {
     api
       .profile(game.Id)
-      .then((value) => (profile = value), (reason) => (failure = String(reason)));
+      .then((value) => (profile = value), (reason) => (failure = app.describe(reason)));
     untrack(() => {
       void enginePresets.load();
       void controlPresets.load();
@@ -51,7 +52,7 @@
       saved = true;
     } catch (reason) {
       profile = { ...previous };
-      failure = String(reason);
+      failure = app.describe(reason);
     }
   }
   async function assign<T>(library: PresetLibrary<T>, id: string) {
@@ -72,7 +73,7 @@
     try {
       effective = await api.resolveProfile(game.Id);
     } catch (reason) {
-      failure = String(reason);
+      failure = app.describe(reason);
     } finally {
       pending = false;
     }
@@ -132,8 +133,8 @@
     "controls",
     t("Controles", "Controls"),
     t(
-      "Mando, teclado y ratón. Se guarda ya; se aplicará al juego cuando el motor lea la entrada.",
-      "Controller, keyboard and mouse. Saved now; applies to the game once the engine reads input.",
+      "Mando, teclado y ratón. Los cambios se aplican la próxima vez que lo inicies.",
+      "Controller, keyboard and mouse. Changes apply the next time you start it.",
     ),
   )}
   {@render choice(
@@ -172,8 +173,20 @@
   </div>
   <EngineFields
     value={profile}
-    {base}
+    base={base ?? null}
     onchange={(change) => void save(change)}
+  />
+</section>
+
+<section class="panel">
+  <Toggle
+    label={t("Preguntar antes de iniciar", "Ask before starting")}
+    help={t(
+      "Recuerda que el programa se ejecuta con los permisos de tu cuenta.",
+      "Reminds you that the program runs with your account permissions.",
+    )}
+    checked={!game.IsTrusted}
+    onchange={(value) => app.setTrusted(game, !value)}
   />
 </section>
 
@@ -203,7 +216,7 @@
     <Setting
       label={t("Límite de sesión", "Session limit")}
       help={origin(effective.sessionTimeoutMs)}
-      ><span>{seconds(effective.sessionTimeoutMs.value)} s</span></Setting
+      ><span>{limitLabel(effective.sessionTimeoutMs.value)}</span></Setting
     >
     <Setting
       label={t("Caché de conversiones", "Conversion cache")}

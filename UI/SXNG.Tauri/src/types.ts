@@ -7,6 +7,7 @@ export interface Game {
   ArtworkPath: string | null;
   ImportedAt: string;
   IsFavorite: boolean;
+  IsTrusted: boolean;
   Artwork: { TilePath: string | null; LandscapePath: string | null } | null;
 }
 export interface Preferences {
@@ -32,6 +33,7 @@ export interface LibraryState {
 }
 export interface Bootstrap extends LibraryState {
   preferences: Preferences;
+  preferencesError: string | null;
   runnerAvailable: boolean;
   version: string;
   dataDirectory: string;

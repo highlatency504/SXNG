@@ -1,5 +1,6 @@
 import { api } from "./bridge";
 import { failure } from "./failure";
+import { describe } from "./messages";
 import type { IconName } from "./icons";
 import { host } from "./window";
 import type {
@@ -173,11 +174,14 @@ class Launcher {
   dismiss(id: number) {
     this.toasts = this.toasts.filter((toast) => toast.id !== id);
   }
+  describe(reason: unknown) {
+    return describe(reason, this.preferences.Language);
+  }
   report(reason: unknown, text = this.t("Algo ha fallado", "Something failed")) {
     this.toast({
       tone: "error",
       text,
-      detail: reason instanceof Error ? reason.message : String(reason),
+      detail: this.describe(reason),
     });
   }
 
@@ -207,9 +211,17 @@ class Launcher {
         this.route = { page: "library" };
       await this.refreshSessions();
       this.ready = true;
+      if (result.preferencesError)
+        this.report(
+          result.preferencesError,
+          this.t(
+            "Los ajustes estaban dañados y se han restablecido",
+            "The settings were damaged and have been reset",
+          ),
+        );
       void this.#loadFolders();
     } catch (reason) {
-      this.failure = reason instanceof Error ? reason.message : String(reason);
+      this.failure = this.describe(reason);
     }
   }
 
@@ -284,7 +296,7 @@ class Launcher {
       this.activity = result.activity;
       this.storageError = result.storageError;
     } catch (reason) {
-      this.storageError = String(reason);
+      this.storageError = this.describe(reason);
     }
   }
 
@@ -328,16 +340,18 @@ class Launcher {
   }
   explain(session: Session) {
     const reason = failure(session);
-    return reason?.deadline
-      ? this.t(
-          "La sesión alcanzó su límite de tiempo.",
-          "The session reached its time limit.",
-        )
-      : reason?.message;
+    if (reason?.deadline)
+      return this.t(
+        "La sesión alcanzó su límite de tiempo.",
+        "The session reached its time limit.",
+      );
+    return reason?.reason ? this.t(...reason.reason) : reason?.message;
   }
 
   requestLaunch(game: Game) {
-    if (this.canLaunch(game)) this.launching = game;
+    if (!this.canLaunch(game)) return;
+    if (game.IsTrusted) this.launch(game);
+    else this.launching = game;
   }
   canLaunch(game: Game) {
     return (
@@ -416,11 +430,13 @@ class Launcher {
       ],
     };
   }
-  launch(game: Game) {
+  launch(game: Game, trust = false) {
+    const confirmed = this.launching === game;
     this.launching = null;
     void this.task(
       async () => {
-        const session = await api.start(game.Id, (update) =>
+        if (trust) this.games = await api.trust(game.Id, true);
+        const session = await api.start(game.Id, confirmed, (update) =>
           this.#update(update),
         );
         this.#update(session);
@@ -509,6 +525,11 @@ class Launcher {
       },
       this.t("No se pudo leer la instalación", "The installation is unreadable"),
     );
+  }
+  setTrusted(game: Game, enabled: boolean) {
+    void this.task(async () => {
+      this.games = await api.trust(game.Id, enabled);
+    });
   }
   toggleFavorite(game: Game) {
     void this.task(async () => {
