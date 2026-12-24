@@ -36,8 +36,10 @@ struct GraphicsWriteSpan {
 #[link(name = "xmem", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SxngCaptureGraphicsWriteRange(address: usize, bytes: usize, out: *mut u64) -> i32;
+    fn SxngCaptureGraphicsValue(address: usize, bytes: usize, out: *mut u64) -> i32;
     fn SxngCancelGraphicsWriteRange(token: u64) -> i32;
     fn SxngValidateGraphicsWriteCapture(token: u64) -> i32;
+    fn SxngPublishGraphicsValue(token: u64, value: u64) -> i32;
     fn SxngPublishGraphicsWriteRange(
         token: u64,
         spans: *const GraphicsWriteSpan,
@@ -49,8 +51,20 @@ struct Capture(Option<u64>);
 
 impl Capture {
     fn new(address: usize, bytes: usize) -> Result<Self, i32> {
+        Self::with(address, bytes, SxngCaptureGraphicsWriteRange)
+    }
+
+    fn value(address: usize, bytes: usize) -> Result<Self, i32> {
+        Self::with(address, bytes, SxngCaptureGraphicsValue)
+    }
+
+    fn with(
+        address: usize,
+        bytes: usize,
+        capture: unsafe extern "system" fn(usize, usize, *mut u64) -> i32,
+    ) -> Result<Self, i32> {
         let mut token = 0;
-        let status = unsafe { SxngCaptureGraphicsWriteRange(address, bytes, &mut token) };
+        let status = unsafe { capture(address, bytes, &mut token) };
         if status != S_OK {
             return Err(status);
         }
@@ -65,6 +79,12 @@ impl Capture {
             data,
         };
         let status = unsafe { SxngPublishGraphicsWriteRange(token, &span, 1) };
+        if status == S_OK { Ok(()) } else { Err(status) }
+    }
+
+    fn publish_value(&mut self, value: u64) -> Result<(), i32> {
+        let token = self.0.take().ok_or(E_INVALIDARG)?;
+        let status = unsafe { SxngPublishGraphicsValue(token, value) };
         if status == S_OK { Ok(()) } else { Err(status) }
     }
 }
@@ -422,10 +442,34 @@ fn tracked_buffer(bytes: u64, memory: MemoryClass) -> ResourceDesc {
 }
 
 pub(super) struct PendingWrite {
-    pub resource: ResourceId,
+    resource: Option<ResourceId>,
     pub guest: Range<usize>,
     pub point: CompletionPoint,
     token: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ValueWrite {
+    address: usize,
+    bytes: usize,
+    value: u64,
+}
+
+impl ValueWrite {
+    pub(super) fn new(address: usize, bytes: usize, value: u64) -> Option<Self> {
+        (matches!(bytes, 4 | 8)
+            && address.is_multiple_of(bytes)
+            && resource::graphics_readable_range(address, bytes))
+        .then_some(Self {
+            address,
+            bytes,
+            value,
+        })
+    }
+
+    fn range(&self) -> Range<usize> {
+        self.address..self.address + self.bytes
+    }
 }
 
 pub(super) fn can_publish(point: CompletionPoint, pending: &[PendingWrite]) -> bool {
@@ -499,8 +543,16 @@ fn subtract(ranges: &mut Vec<ByteRange>, blocked: ByteRange) {
 pub(super) fn plan<'a>(
     uses: impl Iterator<Item = &'a ShadowUse>,
     staged_reads: impl Iterator<Item = Range<usize>>,
+    values: &[ValueWrite],
     pending: &[PendingWrite],
 ) -> Result<Vec<ShadowPlan>, i32> {
+    if values.iter().any(|write| {
+        pending
+            .iter()
+            .any(|active| active.resource.is_some() && overlaps(&write.range(), &active.guest))
+    }) {
+        return Err(E_INVALIDARG);
+    }
     let mut plans = BTreeMap::<ResourceId, ShadowPlan>::new();
     for usage in uses {
         let plan = plans.entry(usage.shadow.id).or_insert_with(|| ShadowPlan {
@@ -518,6 +570,12 @@ pub(super) fn plan<'a>(
     for plan in &mut plans {
         normalize(&mut plan.uploads);
         normalize(&mut plan.writes);
+        if plan.uploads.iter().any(|&range| {
+            let guest = plan.shadow.guest_range(range);
+            values.iter().any(|write| overlaps(&guest, &write.range()))
+        }) {
+            return Err(E_INVALIDARG);
+        }
     }
     for (index, plan) in plans.iter().enumerate() {
         for &written in &plan.writes {
@@ -542,6 +600,7 @@ pub(super) fn plan<'a>(
                     .iter()
                     .any(|&range| overlaps(&plan.shadow.guest_range(range), &staged))
             })
+            || values.iter().any(|write| overlaps(&write.range(), &staged))
         {
             return Err(E_INVALIDARG);
         }
@@ -556,7 +615,7 @@ pub(super) fn plan<'a>(
             {
                 continue;
             }
-            if plan.shadow.id != active.resource {
+            if Some(plan.shadow.id) != active.resource {
                 return Err(E_INVALIDARG);
             }
             let offset = active
@@ -657,6 +716,7 @@ impl NativeList {
 pub(super) struct Transfers {
     uploads: Vec<Upload>,
     downloads: Vec<Download>,
+    values: Vec<(ValueWrite, Capture)>,
     prelude: Option<NativeList>,
     prelude_ids: Option<(AllocatorId, ListId)>,
     tail: Option<NativeList>,
@@ -670,8 +730,18 @@ impl Transfers {
         native_kind: D3D12_COMMAND_LIST_TYPE,
         kind: QueueKind,
         plans: Vec<ShadowPlan>,
+        values: Vec<ValueWrite>,
     ) -> Result<Self, i32> {
         let mut transfers = Self::default();
+        transfers
+            .values
+            .try_reserve_exact(values.len())
+            .map_err(|_| E_OUTOFMEMORY)?;
+        for value in values {
+            transfers
+                .values
+                .push((value, Capture::value(value.address, value.bytes)?));
+        }
         if let Err(error) = transfers.prepare_inner(tracker, host, native_kind, kind, plans) {
             transfers.release(tracker);
             return Err(error);
@@ -792,7 +862,7 @@ impl Transfers {
     }
 
     pub(super) fn write_count(&self) -> usize {
-        self.downloads.len()
+        self.downloads.len() + self.values.len()
     }
 
     pub(super) fn refresh(&self) -> Result<(), i32> {
@@ -880,10 +950,16 @@ impl Transfers {
 
     pub(super) fn append_pending(&self, point: CompletionPoint, pending: &mut Vec<PendingWrite>) {
         pending.extend(self.downloads.iter().map(|download| PendingWrite {
-            resource: download.shadow.id,
+            resource: Some(download.shadow.id),
             guest: download.shadow.guest_range(download.range),
             point,
             token: download.capture.0.unwrap(),
+        }));
+        pending.extend(self.values.iter().map(|(value, capture)| PendingWrite {
+            resource: None,
+            guest: value.range(),
+            point,
+            token: capture.0.unwrap(),
         }));
     }
 
@@ -898,7 +974,12 @@ impl Transfers {
                 outcome = PublicationOutcome::Failed;
             }
         }
-        let result = if self.downloads.is_empty() {
+        for (value, capture) in &mut self.values {
+            if capture.publish_value(value.value).is_err() {
+                outcome = PublicationOutcome::Failed;
+            }
+        }
+        let result = if self.write_count() == 0 {
             Ok(())
         } else {
             tracker

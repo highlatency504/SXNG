@@ -1,6 +1,7 @@
 mod draw;
 pub(super) mod indirect;
 mod queries;
+mod values;
 
 use std::{
     cell::UnsafeCell,
@@ -94,6 +95,7 @@ struct List {
 struct Recording {
     allocator: AllocatorRef,
     address_reads: Vec<AddressRead>,
+    value_writes: Vec<writeback::ValueWrite>,
     bindings: Bindings,
     graphics_bindings: Bindings,
     raster: draw::Raster,
@@ -113,6 +115,7 @@ pub(super) struct SubmissionList {
     pub native: ID3D12GraphicsCommandList,
     reads: Vec<AddressRead>,
     shader_work: Vec<Arc<ShaderWork>>,
+    pub(super) value_writes: Vec<writeback::ValueWrite>,
     _allocator: RetainedAllocator,
     _targets: Vec<ID3D12DescriptorHeap>,
     _queries: queries::RetainedQueries,
@@ -220,6 +223,8 @@ static VTABLE: Vtable<160> = {
     slots[51] = clear_depth as *const ();
     slots[52] = clear_render as *const ();
     slots[indirect::EXECUTE_SLOT] = indirect::execute as *const ();
+    slots[values::WRITE32] = values::write32 as *const ();
+    slots[values::WRITE64] = values::write64 as *const ();
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
@@ -339,6 +344,7 @@ pub(super) unsafe extern "system" fn create_x(
         recording: Mutex::new(Recording {
             allocator,
             address_reads: Vec::new(),
+            value_writes: Vec::new(),
             bindings: Bindings::default(),
             graphics_bindings: Bindings::default(),
             raster: draw::Raster::default(),
@@ -477,6 +483,7 @@ unsafe extern "system" fn reset(
     drop(commands);
     recording.allocator = next;
     recording.address_reads.clear();
+    recording.value_writes.clear();
     recording.bindings = Bindings::default();
     recording.graphics_bindings = Bindings::default();
     recording.raster = draw::Raster::default();
@@ -590,6 +597,7 @@ pub(super) unsafe fn native_for_execution(
         native: list.host.clone(),
         reads: recording.address_reads.clone(),
         shader_work: recording.shader_work.clone(),
+        value_writes: recording.value_writes.clone(),
         _allocator: recording.allocator.snapshot(),
         _targets: recording.targets.clone(),
         _queries: recording.queries.snapshot(),

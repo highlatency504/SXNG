@@ -1115,6 +1115,10 @@ impl<P> PreparedSubmission<'_, P> {
         if self.readbacks.is_empty() {
             return Err(Error::InvalidPublication);
         }
+        self.require_host_publication()
+    }
+
+    pub fn require_host_publication(&mut self) -> Result<(), Error> {
         if !self.publication_required {
             self.device
                 .queues
