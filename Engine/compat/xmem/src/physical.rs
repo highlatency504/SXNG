@@ -1,15 +1,15 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::c_void,
     os::windows::io::{FromRawHandle, OwnedHandle},
     ptr, slice,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        E_FAIL, E_INVALIDARG, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-        ERROR_NOT_SUPPORTED, GetLastError, INVALID_HANDLE_VALUE, S_OK,
+        E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GetLastError, INVALID_HANDLE_VALUE, S_OK,
     },
     System::{
         Diagnostics::Debug::ReadProcessMemory,
@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 
 use super::{
     XBOX_PHYSICAL_PAGE_BYTES,
-    mapping::{Mappings, SectionPage},
+    mapping::{CapturedRange, Mappings, Section, SectionPage, SectionUsage, Usage as MappingUsage},
 };
 
 const FRAMES_PER_PAGE: usize = XBOX_PHYSICAL_PAGE_BYTES >> 12;
@@ -31,10 +31,9 @@ const WORD_BITS: usize = u64::BITS as usize;
 
 struct Batch {
     first_frame: usize,
-    page_count: usize,
     released: Vec<u64>,
     remaining: usize,
-    section: Arc<OwnedHandle>,
+    section: Arc<Section>,
 }
 
 impl Batch {
@@ -62,16 +61,18 @@ impl Batch {
         }
         Ok(Self {
             first_frame: 0,
-            page_count: count,
             released,
             remaining: count,
-            section: Arc::new(unsafe { OwnedHandle::from_raw_handle(section) }),
+            section: Arc::new(Section {
+                handle: unsafe { OwnedHandle::from_raw_handle(section) },
+                pages: count,
+            }),
         })
     }
 
     fn release(&mut self, frame: usize) {
         let index = (frame - self.first_frame) / FRAMES_PER_PAGE;
-        if index >= self.page_count {
+        if index >= self.section.pages {
             return;
         }
         let word = &mut self.released[index / WORD_BITS];
@@ -82,17 +83,20 @@ impl Batch {
         }
     }
 
-    fn page(&self, frame: usize) -> Option<SectionPage> {
+    fn page_offset(&self, frame: usize) -> Option<usize> {
         let index = (frame - self.first_frame) / FRAMES_PER_PAGE;
-        if index >= self.page_count
+        if index >= self.section.pages
             || self.released[index / WORD_BITS] & (1 << (index % WORD_BITS)) != 0
         {
             return None;
         }
-        Some(SectionPage {
-            section: Arc::clone(&self.section),
-            index,
-        })
+        Some(index)
+    }
+
+    fn retired_pages(&self, start: usize, end: usize) -> usize {
+        (start..end)
+            .filter(|&index| self.released[index / WORD_BITS] & (1 << (index % WORD_BITS)) != 0)
+            .count()
     }
 }
 
@@ -100,12 +104,18 @@ struct Registry {
     next_frame: usize,
     batches: Vec<Batch>,
     mappings: Mappings,
+    next_write: u64,
+    writes: HashMap<u64, CapturedRange>,
 }
 
-static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
-    next_frame: FIRST_FRAME,
-    batches: Vec::new(),
-    mappings: Mappings::new(),
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
+    Mutex::new(Registry {
+        next_frame: FIRST_FRAME,
+        batches: Vec::new(),
+        mappings: Mappings::new(),
+        next_write: 1,
+        writes: HashMap::new(),
+    })
 });
 
 fn registry() -> MutexGuard<'static, Registry> {
@@ -114,20 +124,68 @@ fn registry() -> MutexGuard<'static, Registry> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) fn register_reservation(base: usize, size: usize) {
-    registry().mappings.reserve(base, size);
+pub(super) struct Usage {
+    pub live_pages: usize,
+    pub held_pages: usize,
+    pub backing_sections: usize,
+    pub backing_bytes: usize,
+    pub mappings: MappingUsage,
+}
+
+pub(super) fn usage(check_readiness: bool) -> Usage {
+    let mut registry = registry();
+    let mut sections = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    let mut live_pages = 0;
+    for (index, batch) in registry.batches.iter().enumerate() {
+        live_pages += batch.remaining;
+        let key = Arc::as_ptr(&batch.section).addr();
+        sections.insert(key, SectionUsage::new(batch.section.pages));
+        owners.insert(key, index);
+    }
+    let mappings = registry.mappings.usage(&mut sections, check_readiness);
+    let mut held_pages = live_pages;
+    for (key, section) in &mut sections {
+        section.mapped.sort_unstable();
+        let mut previous_end = 0;
+        for &(start, end) in &section.mapped {
+            let start = start.max(previous_end);
+            if start >= end {
+                continue;
+            }
+            held_pages += match owners.get(key) {
+                Some(&index) => registry.batches[index].retired_pages(start, end),
+                None => end - start,
+            };
+            previous_end = end;
+        }
+    }
+    Usage {
+        live_pages,
+        held_pages,
+        backing_sections: sections.len(),
+        backing_bytes: sections
+            .values()
+            .map(|section| section.pages)
+            .sum::<usize>()
+            * XBOX_PHYSICAL_PAGE_BYTES,
+        mappings,
+    }
+}
+
+pub(super) fn register_reservation(base: usize, size: usize) -> Result<(), u32> {
+    registry().mappings.reserve(base, size)
 }
 
 pub(super) fn contains_reservation(base: usize, size: usize) -> bool {
-    registry().mappings.contains(base, size)
+    registry().mappings.validate(base, size, false)
 }
 
 #[unsafe(export_name = "SxngValidateGraphicsRange")]
 extern "system" fn validate_graphics_range(address: usize, bytes: usize, mapped_only: i32) -> i32 {
-    let registry = registry();
-    if bytes == 0
-        || !registry.mappings.contains(address, bytes)
-        || (mapped_only != 0 && !registry.mappings.mapped(address, bytes))
+    if !registry()
+        .mappings
+        .validate(address, bytes, mapped_only != 0)
     {
         return E_INVALIDARG;
     }
@@ -140,8 +198,8 @@ unsafe extern "system" fn read_graphics_range(
     bytes: usize,
     out: *mut c_void,
 ) -> i32 {
-    let registry = registry();
-    if out.is_null() || bytes == 0 || !registry.mappings.mapped(address, bytes) {
+    let mut registry = registry();
+    if out.is_null() || !registry.mappings.validate(address, bytes, true) {
         return E_INVALIDARG;
     }
     let mut read = 0;
@@ -161,10 +219,165 @@ unsafe extern "system" fn read_graphics_range(
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GraphicsWriteSpan {
+    offset: usize,
+    bytes: usize,
+    data: *const c_void,
+}
+
+#[unsafe(export_name = "SxngCaptureGraphicsWriteRange")]
+unsafe extern "system" fn capture_graphics_write(
+    address: usize,
+    bytes: usize,
+    out: *mut u64,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return E_INVALIDARG;
+    }
+    let mut registry = registry();
+    let capture = match registry.mappings.capture(address, bytes) {
+        Ok(capture) => capture,
+        Err(ERROR_NOT_ENOUGH_MEMORY) => return E_OUTOFMEMORY,
+        Err(_) => return E_INVALIDARG,
+    };
+    if !registry.capture_live(&capture) {
+        return E_INVALIDARG;
+    }
+    let token = registry.next_write;
+    let Some(next) = token.checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    if registry.writes.try_reserve(1).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    registry.writes.insert(token, capture);
+    registry.next_write = next;
+    unsafe { out.write(token) };
+    S_OK
+}
+
+#[unsafe(export_name = "SxngCancelGraphicsWriteRange")]
+extern "system" fn cancel_graphics_write(token: u64) -> i32 {
+    if registry().writes.remove(&token).is_some() {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
+}
+
+#[unsafe(export_name = "SxngPublishGraphicsWriteRange")]
+unsafe extern "system" fn publish_graphics_write(
+    token: u64,
+    spans: *const GraphicsWriteSpan,
+    count: usize,
+) -> i32 {
+    let Some(capture) = registry().writes.remove(&token) else {
+        return E_INVALIDARG;
+    };
+    if spans.is_null()
+        || !spans.is_aligned()
+        || count == 0
+        || count > capture.bytes
+        || count > isize::MAX as usize / size_of::<GraphicsWriteSpan>()
+    {
+        return E_INVALIDARG;
+    }
+    let mut owned_spans = Vec::<GraphicsWriteSpan>::new();
+    if owned_spans.try_reserve_exact(count).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    let descriptor_bytes = count * size_of::<GraphicsWriteSpan>();
+    let mut read = 0;
+    let status = unsafe {
+        ReadProcessMemory(
+            INVALID_HANDLE_VALUE,
+            spans.cast(),
+            owned_spans.as_mut_ptr().cast(),
+            descriptor_bytes,
+            &mut read,
+        )
+    };
+    if status == 0 || read != descriptor_bytes {
+        return E_FAIL;
+    }
+    unsafe { owned_spans.set_len(count) };
+    let spans = &owned_spans;
+    let mut previous_end = 0;
+    let mut total = 0;
+    for span in spans {
+        let Some(end) = span.offset.checked_add(span.bytes) else {
+            return E_INVALIDARG;
+        };
+        if span.bytes == 0
+            || span.offset < previous_end
+            || end > capture.bytes
+            || span.data.is_null()
+            || span.data.addr().checked_add(span.bytes).is_none()
+        {
+            return E_INVALIDARG;
+        }
+        previous_end = end;
+        total += span.bytes;
+    }
+    let mut staged = Vec::<u8>::new();
+    if staged.try_reserve_exact(total).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    let mut cursor = 0;
+    for group in
+        spans.chunk_by(|previous, next| previous.data.addr() + previous.bytes == next.data.addr())
+    {
+        let bytes = group.iter().map(|span| span.bytes).sum::<usize>();
+        let mut read = 0;
+        let status = unsafe {
+            ReadProcessMemory(
+                INVALID_HANDLE_VALUE,
+                group[0].data,
+                staged.as_mut_ptr().add(cursor).cast(),
+                bytes,
+                &mut read,
+            )
+        };
+        if status == 0 || read != bytes {
+            return E_FAIL;
+        }
+        cursor += bytes;
+    }
+    unsafe { staged.set_len(total) };
+
+    let mut registry = registry();
+    if !registry.mappings.matches_capture(&capture) || !registry.capture_live(&capture) {
+        return E_INVALIDARG;
+    }
+    let mut cursor = 0;
+    for span in spans {
+        unsafe {
+            ptr::copy_nonoverlapping(
+                staged.as_ptr().add(cursor),
+                ptr::with_exposed_provenance_mut::<u8>(capture.address + span.offset),
+                span.bytes,
+            )
+        };
+        cursor += span.bytes;
+    }
+    S_OK
+}
+
 impl Registry {
+    fn capture_live(&self, capture: &CapturedRange) -> bool {
+        capture.views.iter().all(|view| {
+            self.batches
+                .iter()
+                .find(|batch| Arc::as_ptr(&batch.section).addr() == view.section)
+                .is_some_and(|batch| batch.retired_pages(view.first_page, view.end_page) == 0)
+        })
+    }
+
     fn insert(&mut self, mut batch: Batch) -> Result<usize, u32> {
         let first = self.next_frame;
-        let end = first + batch.page_count * FRAMES_PER_PAGE;
+        let end = first + batch.section.pages * FRAMES_PER_PAGE;
         if end > FRAME_LIMIT {
             return Err(ERROR_NOT_ENOUGH_MEMORY);
         }
@@ -191,11 +404,12 @@ impl Registry {
         let batch = &mut self.batches[index];
         batch.release(frame);
         if batch.remaining == 0 {
-            self.batches.remove(index);
+            let retired = self.batches.remove(index);
+            self.mappings.retire_stale_section(&retired.section);
         }
     }
 
-    fn page(&self, frame: usize) -> Result<SectionPage, u32> {
+    fn page_reference(&self, frame: usize) -> Result<(&Arc<Section>, usize), u32> {
         if !frame.is_multiple_of(FRAMES_PER_PAGE) {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -204,9 +418,58 @@ impl Registry {
             .partition_point(|batch| batch.first_frame <= frame)
             .checked_sub(1)
             .ok_or(ERROR_INVALID_PARAMETER)?;
-        self.batches[index]
-            .page(frame)
-            .ok_or(ERROR_INVALID_PARAMETER)
+        let batch = &self.batches[index];
+        let offset = batch.page_offset(frame).ok_or(ERROR_INVALID_PARAMETER)?;
+        Ok((&batch.section, offset))
+    }
+
+    fn page(&self, frame: usize) -> Result<SectionPage, u32> {
+        let (section, index) = self.page_reference(frame)?;
+        Ok(SectionPage {
+            section: Arc::clone(section),
+            index,
+        })
+    }
+
+    fn equivalent_contiguous(
+        &self,
+        start: usize,
+        count: usize,
+        frames: Option<&[usize]>,
+    ) -> Result<bool, u32> {
+        for index in 0..count {
+            let desired = frames
+                .map(|frames| self.page_reference(frames[index]))
+                .transpose()?;
+            if !self
+                .mappings
+                .equivalent(start + index * XBOX_PHYSICAL_PAGE_BYTES, desired)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn contiguous_request(
+        &mut self,
+        start: usize,
+        count: usize,
+        frames: Option<&[usize]>,
+    ) -> Result<(), u32> {
+        if self.equivalent_contiguous(start, count, frames)? {
+            let end = start + count * XBOX_PHYSICAL_PAGE_BYTES;
+            if !self.mappings.validate_span(start, end) {
+                return Err(ERROR_INVALID_ADDRESS);
+            }
+            if self.equivalent_contiguous(start, count, frames)? {
+                return Ok(());
+            }
+        }
+        self.mapped_request((0..count).map(|index| {
+            let address = start + index * XBOX_PHYSICAL_PAGE_BYTES;
+            (address, frames.map(|frames| frames[index]))
+        }))
     }
 
     fn mapped_request(
@@ -288,11 +551,7 @@ pub(super) unsafe fn map(
         return Err(ERROR_INVALID_PARAMETER);
     }
     let frames = unsafe { requested_frames(count, pages) }?;
-    let request = (0..count).map(|index| {
-        let base = address.addr() + index * XBOX_PHYSICAL_PAGE_BYTES;
-        (base, frames.map(|frames| frames[index]))
-    });
-    registry().mapped_request(request)
+    registry().contiguous_request(address.addr(), count, frames)
 }
 
 pub(super) unsafe fn map_scatter(

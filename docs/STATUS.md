@@ -6,6 +6,7 @@ SXNG is in early development. Consult the [roadmap](ROADMAP.md) and open issues 
 | --- | --- |
 | Launcher | Local catalog import, persistence, PE inspection and controller navigation. |
 | Engine | PE32+ validation, supervised native EXE protocol, native DLL guest ABI and session services. |
+| Sessions | Per-installation spaces, title build tracking, typed effective configuration, service catalog and a versioned conversion cache. |
 | Memory | CPU allocation, address-space configuration, physical page identifiers and CPU aliasing in the supported subset. |
 | Graphics | Experimental D3D12.X device, command operations, descriptor heaps, buffer copies, compute and XG texture layout. |
 | Storage | DirectStorage factory and read-only file ownership; request queues remain in development. |
