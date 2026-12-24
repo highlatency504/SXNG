@@ -13,6 +13,8 @@
 
 Zero requested mips selects the full chain. Dimensions, formats, flags, alignment and sample counts are validated. Linear row pitch aligns to 256 bytes. Copies preserve padding, inactive planes and unrelated subresources. The CPU backend uses GFX10.3 Navi21 with one pipe and 256-byte interleave. Supported non-XOR modes are 1, 2, 5, 6, 9 and 10; supported thick modes are 5 and 9. Modes 24 and 27 currently provide geometry queries only, with single sampling and non-BC formats.
 
+The 2D layout APIs accept guest placement hints in bits `0x00300000`. These bits leave the swizzle and the byte footprint unchanged. The native layout still uses the render-target and depth-stencil flags when selecting a mode. Other unknown resource flags return `E_NOTIMPL`.
+
 ## Format metadata
 
 The format classifier uses the named DXGI constants exposed by the Windows bindings. Uncompressed formats derive element size from component widths, while BC1 and BC4 use 8-byte blocks and BC2, BC3, BC5, BC6H and BC7 use 16-byte blocks. BC blocks cover 4 × 4 texels. Formats 5–8 (96 bits per texel), subsampled formats and video formats remain outside the supported layout subset. See the [DXGI format specification](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format) and [Direct3D block compression](https://learn.microsoft.com/en-us/windows/win32/direct3d11/texture-block-compression-in-direct3d-11).
