@@ -171,6 +171,14 @@ name = "sxng-shader-ir"
 version = "0.1.0"
 
 [[package]]
+name = "sxng-shader-translator"
+version = "0.1.0"
+dependencies = [
+ "sxng-shader-compiler",
+ "sxng-shader-ir",
+]
+
+[[package]]
 name = "sxng-xapu"
 version = "0.1.0"
 dependencies = [
