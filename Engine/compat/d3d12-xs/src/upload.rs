@@ -58,7 +58,13 @@ impl AddressRead {
     }
 }
 
-fn upload_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, i32> {
+pub(super) fn read_graphics(address: usize, target: &mut [u8]) -> Result<(), i32> {
+    let status =
+        unsafe { SxngReadGraphicsRange(address, target.len(), target.as_mut_ptr().cast()) };
+    if status == S_OK { Ok(()) } else { Err(status) }
+}
+
+pub(super) fn upload_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, i32> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: bytes,

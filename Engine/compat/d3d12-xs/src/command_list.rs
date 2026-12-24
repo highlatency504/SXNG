@@ -139,6 +139,11 @@ impl SubmissionList {
                     .flat_map(|dispatch| dispatch.address_reads()),
             )
             .map(AddressRead::range)
+            .chain(
+                self.shader_work
+                    .iter()
+                    .flat_map(|work| work.texture_ranges()),
+            )
     }
 }
 
@@ -1122,6 +1127,34 @@ impl Drop for CopyEnd {
     fn drop(&mut self) {
         unsafe { ManuallyDrop::drop(&mut self.location.pResource) };
     }
+}
+
+pub(super) fn upload_texture(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    state: D3D12_RESOURCE_STATES,
+    upload: &ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+
+    let transition = |before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+        let desc = GuestTransition {
+            object: ptr::null(),
+            subresource: 0,
+            before: before.0,
+            after: after.0,
+        };
+        let barrier = TranslatedBarrier::Transition(desc, texture).native();
+        unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+        let resource = unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) }.pResource;
+        drop(ManuallyDrop::into_inner(resource));
+    };
+    let source = CopyEnd::buffer(upload, footprint.Offset, footprint);
+    let destination = CopyEnd::texture(texture, 0, source.extent, source.format, false);
+    transition(state, D3D12_RESOURCE_STATE_COPY_DEST);
+    unsafe { list.CopyTextureRegion(&destination.location, 0, 0, 0, &source.location, None) };
+    transition(D3D12_RESOURCE_STATE_COPY_DEST, state);
 }
 
 fn copied_extent(

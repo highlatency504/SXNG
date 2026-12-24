@@ -78,6 +78,17 @@ pub(super) fn footprint(desc: &D3D12_RESOURCE_DESC) -> Option<D3D12_RESOURCE_ALL
             Alignment: desc.Alignment.max(BUFFER_ALIGNMENT),
         });
     }
+    let layout = texture_storage(desc)?;
+    let alignment = layout.Alignment.max(desc.Alignment);
+    Some(D3D12_RESOURCE_ALLOCATION_INFO {
+        SizeInBytes: layout.SizeInBytes.checked_next_multiple_of(alignment)?,
+        Alignment: alignment,
+    })
+}
+
+pub(super) fn texture_storage(
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<D3D12_RESOURCE_ALLOCATION_INFO> {
     let mut layout = D3D12_RESOURCE_ALLOCATION_INFO::default();
     if unsafe { SxngTextureStorage((desc as *const D3D12_RESOURCE_DESC).cast(), &mut layout) }
         != S_OK
@@ -86,9 +97,5 @@ pub(super) fn footprint(desc: &D3D12_RESOURCE_DESC) -> Option<D3D12_RESOURCE_ALL
     {
         return None;
     }
-    let alignment = layout.Alignment.max(desc.Alignment);
-    Some(D3D12_RESOURCE_ALLOCATION_INFO {
-        SizeInBytes: layout.SizeInBytes.checked_next_multiple_of(alignment)?,
-        Alignment: alignment,
-    })
+    Some(layout)
 }
