@@ -244,6 +244,7 @@ impl Forms {
         for (index, input) in environment.scalars.iter().enumerate() {
             forms.registers[index] = match *input {
                 None => Form::Undefined,
+                Some(ScalarInput::Unavailable) => Form::Opaque,
                 Some(ScalarInput::Constant(word)) => Form::constant(word),
                 Some(ScalarInput::PointerLow { region, .. }) => Form::PointerLow(region),
                 Some(ScalarInput::PointerHigh { region }) => {

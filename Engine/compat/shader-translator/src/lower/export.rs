@@ -80,13 +80,10 @@ impl Lowerer<'_> {
             .environment
             .inputs
             .iter()
-            .position(|input| input.attribute == Some(index))
+            .position(|input| input.attribute == Some(index) && input.covers(channel))
             .ok_or(missing)?;
         let input = &self.environment.inputs[element].element;
-        let column = channel
-            .checked_sub(first_column(input))
-            .filter(|&column| column < input.columns)
-            .ok_or(missing)?;
+        let column = channel - first_column(input);
         if input.interpolation != expected {
             return Err(ErrorKind::UnsupportedInterpolation);
         }
