@@ -195,7 +195,7 @@ impl Drop for Decoder {
 
 fn plugin_path() -> Result<PathBuf, DecoderError> {
     let mut module = ptr::null_mut();
-    let address = create_decoder as *const () as *const u16;
+    let address = CodecProvider::load as *const () as *const u16;
     if unsafe { GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, address, &mut module) } == 0 {
         return Err(DecoderError::Unavailable);
     }
@@ -230,32 +230,42 @@ fn provider() -> Result<Arc<Api>, DecoderError> {
     Ok(api)
 }
 
-pub(crate) fn available() -> bool {
-    provider().is_ok()
+#[derive(Clone)]
+pub(crate) struct CodecProvider {
+    api: Arc<Api>,
 }
 
-pub(crate) fn create_decoder(format: StreamFormat) -> Result<Box<dyn PcmDecoder>, DecoderError> {
-    if !matches!(format.sample_rate, 24_000 | 32_000 | 44_100 | 48_000)
-        || !(1..=2).contains(&format.channels)
-    {
-        return Err(DecoderError::InvalidData);
+impl CodecProvider {
+    pub(crate) fn load() -> Result<Self, DecoderError> {
+        Ok(Self { api: provider()? })
     }
-    let api = provider()?;
-    let mut handle = ptr::null_mut();
-    let status =
-        unsafe { (api.create)(format.sample_rate, u32::from(format.channels), &mut handle) };
-    if let Err(error) = checked_status(status) {
-        if !handle.is_null() {
-            unsafe { (api.destroy)(handle) };
+
+    pub(crate) fn create_decoder(
+        &self,
+        format: StreamFormat,
+    ) -> Result<Box<dyn PcmDecoder>, DecoderError> {
+        if !matches!(format.sample_rate, 24_000 | 32_000 | 44_100 | 48_000)
+            || !(1..=2).contains(&format.channels)
+        {
+            return Err(DecoderError::InvalidData);
         }
-        return Err(error);
+        let api = Arc::clone(&self.api);
+        let mut handle = ptr::null_mut();
+        let status =
+            unsafe { (api.create)(format.sample_rate, u32::from(format.channels), &mut handle) };
+        if let Err(error) = checked_status(status) {
+            if !handle.is_null() {
+                unsafe { (api.destroy)(handle) };
+            }
+            return Err(error);
+        }
+        if handle.is_null() {
+            return Err(DecoderError::Failure);
+        }
+        Ok(Box::new(Decoder {
+            api,
+            handle: handle as usize,
+            channels: usize::from(format.channels),
+        }))
     }
-    if handle.is_null() {
-        return Err(DecoderError::Failure);
-    }
-    Ok(Box::new(Decoder {
-        api,
-        handle: handle as usize,
-        channels: usize::from(format.channels),
-    }))
 }
