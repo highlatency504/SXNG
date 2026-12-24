@@ -53,6 +53,9 @@ jobs:
       - name: Verify end-to-end guest sessions
         if: ${{ hashFiles('sxng/Engine/src/guest/modules.rs') != '' }}
         run: python -B sxng-lab/kits/end-to-end/check.py sxng/Engine/target/x86_64-pc-windows-msvc/debug/sxng-runner.exe
+      - name: Verify DirectStorage queues and CPU transfers
+        if: ${{ hashFiles('sxng/Engine/compat/xcrdapi/src/queue.rs') != '' }}
+        run: python -B sxng-lab/kits/storage/check.py sxng/Engine/target/x86_64-pc-windows-msvc/debug
       - name: Verify sessions and cache
         if: ${{ hashFiles('sxng/Engine/src/session.rs') != '' }}
         working-directory: sxng

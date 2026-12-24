@@ -19,6 +19,7 @@ From the product root, run `./dev.ps1 verify -Area Engine -Profile Release -Suit
 - Run `python -B experiments/cache_concurrency.py` to reproduce the cache concurrency test.
 - The [D3D12 backend](kits/d3d12-backend/) and [64 KiB pages](kits/physical-pages/) kits exercise isolated engine capabilities using synthetic data.
 - `kits/session-state` runs synthetic guests against temporary installations and builds `cache.rs` and `space.rs` against the product engine. It covers simultaneous processes, interrupted writers, damaged entries and rejected publication.
+- The [storage kit](kits/storage/) checks DirectStorage queues, decompression, cancellation and budgets with generated files.
 - `kits/compat-abi` contains the synthetic ABI and subsystem regression tests used by the Graphics suite.
 
 Use a separate temporary directory for each test run and remove it after recording the result. Reuse build intermediates for each kit. Keep external binaries, runtime data, detailed test reports, captures and caches outside Git.
