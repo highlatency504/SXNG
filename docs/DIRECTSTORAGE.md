@@ -9,9 +9,11 @@
 | File | None | Overlapped reads directly into the destination in blocks of up to 4 MiB. |
 | File | Zlib | Reads through the staging budget, inflates in a private window and copies to the destination. |
 | Memory | None or zlib | Copied or inflated on the CPU. Requires a realtime memory queue. |
-| Any | BCPack, swizzle or physical pages | Fails with `E_NOTIMPL`. |
+| Any | BCPack or swizzle | Fails with `E_NOTIMPL`. |
 
-A request also fails with `E_INVALIDARG` when a reserved bit is set, its source type differs from the queue, a size is zero, uncompressed sizes differ, a compressed file offset is not aligned to 16 bytes, memory ranges overlap or resident buffers exceed 1 GiB. `IntermediateSize` is ignored without BCPack. Bytes after the end of a compressed stream are ignored; a stream that is truncated, damaged or does not fill the destination exactly fails with `ERROR_INVALID_DATA`.
+A destination or memory source can be an address or a list of [physical pages](XMEM.md#retained-physical-pages).
+
+A request also fails with `E_INVALIDARG` when a reserved bit is set, its source type differs from the queue, a size is zero, uncompressed sizes differ, a compressed file offset is not aligned to 16 bytes, address ranges overlap or resident buffers exceed 1 GiB. `IntermediateSize` is ignored without BCPack. Bytes after the end of a compressed stream are ignored; a stream that is truncated, damaged or does not fill the destination exactly fails with `ERROR_INVALID_DATA`.
 
 Enqueue methods return no result, so an invalid request occupies its queue position and fails there.
 
@@ -25,7 +27,20 @@ Enqueue methods return no result, so an invalid request occupies its queue posit
 - Every failure increments the error record, stores the first failure in full and sets the manual-reset error event. `RetrieveErrorRecord` clears both. A failed `EnqueueSetEvent` is reported as a signal command with a null fence.
 - `Close` submits remaining entries and blocks until they retire; later enqueues are discarded. The final `Release` closes the queue. File `Close` blocks until submitted reads finish, and requests submitted afterwards fail with `ERROR_INVALID_HANDLE`.
 
-The guest keeps source and destination ranges, and any request name, valid until the request completes. The kernel checks every access to these ranges, so an inaccessible page fails the request with `ERROR_NOACCESS`. Part of the destination may already be written. Fences are retained and event handles are duplicated while they are queued.
+The guest keeps source and destination addresses, and any request name, valid until the request completes. The kernel checks every access to these ranges, so an inaccessible page fails the request with `ERROR_NOACCESS`. Part of the destination may already be written. Fences are retained and event handles are duplicated while they are queued.
+
+## Physical pages
+
+`DestinationIsPhysicalPages` and `SourceIsPhysicalPages` select an array of 64 KiB page numbers and a 16-bit offset into the first page. The array holds as many entries as the offset and size need. Physical sources apply to memory requests; a file request that sets the flag is invalid.
+
+- The enqueue call reads the array and retains its pages. The guest can then reuse the array and retire or remap the pages; the request still writes to the original backing.
+- A null, unaligned or unreadable array and an unknown or retired page fail the request with `E_INVALIDARG`.
+- Pages may be scattered and need no guest mapping. Existing mappings of the same pages observe the bytes.
+- The adapter releases the pages after the request retires. Cancelled and discarded requests release them too.
+- Overlap between page lists, or between a page list and an address, is not detected and leaves unspecified bytes.
+- An error record reports the address of the array.
+
+The array lifetime is not part of the public reference. Reading it during enqueue is valid for both possible rules.
 
 ## Scheduling
 
@@ -47,20 +62,21 @@ Method order for queues and status arrays, the 128 and 8192 capacity limits and 
 
 ## GPU destinations
 
-This contract is the input for GPU and physical-page destinations.
+This contract is the input for GPU destinations.
 
-1. A destination is a CPU-writable virtual range. The adapter only writes to it: inflation keeps its history in the worker window, so write-combined mappings need no extra staging.
-2. Physical pages arrive as 64 KiB page numbers with an offset into the first page. The memory module resolves them and keeps their backing alive from submission to retirement.
+1. A destination is CPU-writable memory. The adapter only writes to it: inflation keeps its history in the worker window, so write-combined mappings need no extra staging.
+2. The graphics adapter captures guest memory when command lists are submitted. GPU work submitted after the storage fence completes reads the new bytes. Work submitted earlier with a queued wait on that fence reads the previous bytes until the adapter defers its capture.
 3. Transformations apply in the order inflate, BCPack, swizzle. `IntermediateSize` is the BCPack stream size when both decompressors are used.
 4. The owner of GPU residency must receive the written address range after the last byte is stored and before the queue retires the request. A later fence signal then makes the range usable by GPU work that waits on it.
 5. A failed or cancelled request publishes its whole destination range as undefined.
 
 ## Verification
 
-Build the engine, then run the synthetic storage kit from the laboratory checkout:
+Build the engine, then run the synthetic kits from the laboratory checkout:
 
 ```powershell
 python -B kits/storage/check.py <engine target directory>
+python -B kits/service-integration/check_storage_memory.py <engine target directory>
 ```
 
-The kit covers expected bytes, damaged streams, validation, ordering, cancellation, retries, closing, staging pressure, priorities and parallel producers. The [Graphics suite](VERIFICATION.md) covers factory identity and file ownership.
+The storage kit covers expected bytes, damaged streams, validation, ordering, cancellation, retries, closing, staging pressure, priorities and parallel producers. The service integration kit covers guest allocations, mapped views and physical pages, and includes a separate GPU check. The [Graphics suite](VERIFICATION.md) covers factory identity and file ownership.

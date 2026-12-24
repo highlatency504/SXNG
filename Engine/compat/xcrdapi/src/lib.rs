@@ -8,6 +8,7 @@ mod fence;
 mod memory;
 mod metrics;
 mod object;
+mod pages;
 mod queue;
 mod queue_object;
 mod request;

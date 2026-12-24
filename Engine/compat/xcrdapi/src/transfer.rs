@@ -40,6 +40,12 @@ pub(super) struct Worker {
     _accounted: Held,
 }
 
+#[derive(Clone, Copy)]
+struct Transfer<'a> {
+    request: &'a ReadRequest,
+    destination: *mut u8,
+}
+
 enum Stop {
     Canceled,
     Failed(i32),
@@ -66,25 +72,39 @@ impl Worker {
             count(&METRICS.decompression_requests);
             METRICS.decompressions.hold(1)
         });
-        let result = match &request.source {
-            Source::File { offset, .. } => file
-                .ok_or(Stop::Failed(from_win32(ERROR_INVALID_HANDLE)))
-                .and_then(|file| self.read_file(request, file.handle(), *offset)),
-            Source::Memory(source) => self.read_memory(request, *source),
-        };
-        match result {
+        match self.run(request, file) {
             Ok(()) | Err(Stop::Canceled) => S_OK,
             Err(Stop::Failed(error)) => error,
         }
     }
 
-    fn read_file(&mut self, request: &ReadRequest, file: &File, offset: u64) -> Result<(), Stop> {
+    fn run(&mut self, request: &ReadRequest, file: Option<&FileUse>) -> Result<(), Stop> {
+        if request.is_canceled() {
+            return Err(Stop::Canceled);
+        }
+        let transfer = Transfer {
+            request,
+            destination: request.destination.resolve().map_err(Stop::Failed)? as *mut u8,
+        };
+        match &request.source {
+            Source::File { offset, .. } => {
+                let file = file.ok_or(Stop::Failed(from_win32(ERROR_INVALID_HANDLE)))?;
+                self.read_file(transfer, file.handle(), *offset)
+            }
+            Source::Memory(source) => {
+                let source = source.resolve().map_err(Stop::Failed)?;
+                self.read_memory(transfer, source as *const u8)
+            }
+        }
+    }
+
+    fn read_file(&mut self, transfer: Transfer, file: &File, offset: u64) -> Result<(), Stop> {
+        let request = transfer.request;
         let total = request.source_size as usize;
         if !request.options.zlib() {
-            let destination = request.destination as *mut u8;
             for start in (0..total).step_by(MAX_BLOCK_BYTES) {
                 let length = MAX_BLOCK_BYTES.min(total - start);
-                let target = unsafe { destination.add(start) };
+                let target = unsafe { transfer.destination.add(start) };
                 self.read_block(request, file, offset + start as u64, target, length)?;
             }
             return Ok(());
@@ -102,13 +122,13 @@ impl Worker {
             let target = staging.as_mut_ptr();
             self.read_block(request, file, offset + start as u64, target, length)?;
             let last = start + length == total;
-            progress = self.inflate(request, progress, &staging[..length], last)?;
+            progress = self.inflate(transfer, progress, &staging[..length], last)?;
         }
         finish_inflate(progress)
     }
 
-    fn read_memory(&mut self, request: &ReadRequest, source: usize) -> Result<(), Stop> {
-        let source = source as *const u8;
+    fn read_memory(&mut self, transfer: Transfer, source: *const u8) -> Result<(), Stop> {
+        let request = transfer.request;
         let total = request.source_size as usize;
         if !request.options.zlib() {
             for start in (0..total).step_by(MEMORY_BLOCK_BYTES) {
@@ -116,24 +136,24 @@ impl Worker {
                     return Err(Stop::Canceled);
                 }
                 let length = MEMORY_BLOCK_BYTES.min(total - start);
-                let target = request.destination as *mut u8;
-                unsafe { memory::copy(source.add(start), target.add(start), length) }
-                    .map_err(inaccessible)?;
+                let target = unsafe { transfer.destination.add(start) };
+                unsafe { memory::copy(source.add(start), target, length) }.map_err(inaccessible)?;
             }
             return Ok(());
         }
         let mut input = mem::take(&mut self.input);
-        let result = self.inflate_memory(request, source, &mut input);
+        let result = self.inflate_memory(transfer, source, &mut input);
         self.input = input;
         result
     }
 
     fn inflate_memory(
         &mut self,
-        request: &ReadRequest,
+        transfer: Transfer,
         source: *const u8,
         input: &mut [u8],
     ) -> Result<(), Stop> {
+        let request = transfer.request;
         let total = request.source_size as usize;
         let mut progress = self.begin_inflate();
         for start in (0..total).step_by(INPUT_BYTES) {
@@ -144,7 +164,7 @@ impl Worker {
             unsafe { memory::copy(source.add(start), block.as_mut_ptr(), block.len()) }
                 .map_err(inaccessible)?;
             let last = start + block.len() == total;
-            progress = self.inflate(request, progress, block, last)?;
+            progress = self.inflate(transfer, progress, block, last)?;
             if matches!(progress, Inflate::Done) {
                 break;
             }
@@ -162,7 +182,7 @@ impl Worker {
 
     fn inflate(
         &mut self,
-        request: &ReadRequest,
+        transfer: Transfer,
         progress: Inflate,
         mut input: &[u8],
         last: bool,
@@ -183,12 +203,12 @@ impl Worker {
             input = &input[consumed..];
             match status {
                 TINFLStatus::HasMoreOutput => {
-                    published = publish(request, published, &self.window[..buffered])?;
+                    published = publish(transfer, published, &self.window[..buffered])?;
                     buffered = 0;
                 }
                 TINFLStatus::Done => {
-                    published = publish(request, published, &self.window[..buffered])?;
-                    return if published == request.destination_size as usize {
+                    published = publish(transfer, published, &self.window[..buffered])?;
+                    return if published == transfer.request.destination_size as usize {
                         Ok(Inflate::Done)
                     } else {
                         Err(corrupt_stream())
@@ -276,13 +296,13 @@ fn finish_inflate(progress: Inflate) -> Result<(), Stop> {
     }
 }
 
-fn publish(request: &ReadRequest, published: usize, block: &[u8]) -> Result<usize, Stop> {
+fn publish(transfer: Transfer, published: usize, block: &[u8]) -> Result<usize, Stop> {
     let end = published + block.len();
-    if end > request.destination_size as usize {
+    if end > transfer.request.destination_size as usize {
         return Err(corrupt_stream());
     }
     if !block.is_empty() {
-        let target = unsafe { (request.destination as *mut u8).add(published) };
+        let target = unsafe { transfer.destination.add(published) };
         unsafe { memory::copy(block.as_ptr(), target, block.len()) }.map_err(inaccessible)?;
     }
     Ok(end)
