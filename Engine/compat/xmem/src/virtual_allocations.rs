@@ -68,15 +68,18 @@ pub(super) fn register(
     Ok(())
 }
 
-pub(super) struct ValueCapture {
+pub(super) struct PrivateCapture {
     address: usize,
     bytes: usize,
     base: usize,
     generation: u64,
 }
 
-impl ValueCapture {
+impl PrivateCapture {
     pub(super) fn new(address: usize, bytes: usize) -> Result<Self, i32> {
+        if bytes == 0 {
+            return Err(E_INVALIDARG);
+        }
         let region = Region::query(address).map_err(|_| E_INVALIDARG)?;
         let allocations = ALLOCATIONS
             .lock()
@@ -115,6 +118,27 @@ impl ValueCapture {
 
     pub(super) fn read(&self) -> Result<u64, i32> {
         self.with_live(|| host::read_process_value(self.address, self.bytes))
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(super) fn validate(&self) -> Result<(), i32> {
+        self.with_live(|| host::validate_private_range(self.address, self.bytes, self.base))
+    }
+
+    pub(super) fn publish_spans<'a>(
+        &self,
+        spans: impl Iterator<Item = (usize, &'a [u8])>,
+    ) -> Result<(), i32> {
+        self.with_live(|| {
+            host::validate_private_range(self.address, self.bytes, self.base)?;
+            for (offset, data) in spans {
+                host::write_private_range(self.address + offset, self.base, data)?;
+            }
+            Ok(())
+        })
     }
 
     fn with_live<T>(&self, action: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {

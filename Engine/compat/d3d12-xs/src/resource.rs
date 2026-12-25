@@ -44,6 +44,7 @@ const XBOX_BUFFER_FLAGS: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 | 0x
 unsafe extern "system" {
     fn SxngValidateGraphicsRange(address: usize, bytes: usize, mapped_only: i32) -> i32;
     fn SxngValidateGraphicsReadRange(address: usize, bytes: usize) -> i32;
+    fn SxngValidateGraphicsMapRange(address: usize, bytes: usize) -> i32;
 }
 
 #[derive(Clone)]
@@ -571,9 +572,8 @@ pub(super) unsafe extern "system" fn create_at_address(
     {
         return E_INVALIDARG;
     }
-    let result = unsafe { SxngValidateGraphicsRange(address, desc.Width as usize, 0) };
-    if result != S_OK {
-        return result;
+    if !graphics_readable_range(address, desc.Width as usize) {
+        return E_INVALIDARG;
     }
     let heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
     let backing = Backing::Address(Arc::new(AddressBuffer::new(address, desc.Width)));
@@ -859,7 +859,7 @@ unsafe extern "system" fn map(
                     (range.Begin, range.End - range.Begin)
                 });
             if bytes != 0 {
-                let result = unsafe { SxngValidateGraphicsRange(address.base() + start, bytes, 1) };
+                let result = unsafe { SxngValidateGraphicsMapRange(address.base() + start, bytes) };
                 if result != S_OK {
                     return result;
                 }

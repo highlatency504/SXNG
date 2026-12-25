@@ -185,6 +185,38 @@ pub(super) fn write_private_value(
     allocation_base: usize,
     value: u64,
 ) -> Result<(), i32> {
+    let value = value.to_le_bytes();
+    write_private_range(address, allocation_base, &value[..bytes])
+}
+
+pub(super) fn write_private_range(
+    address: usize,
+    allocation_base: usize,
+    data: &[u8],
+) -> Result<(), i32> {
+    validate_private_range(address, data.len(), allocation_base)?;
+    let mut written = 0;
+    let status = unsafe {
+        WriteProcessMemory(
+            INVALID_HANDLE_VALUE,
+            ptr::with_exposed_provenance_mut(address),
+            data.as_ptr().cast(),
+            data.len(),
+            &mut written,
+        )
+    };
+    if status != 0 && written == data.len() {
+        Ok(())
+    } else {
+        Err(E_FAIL)
+    }
+}
+
+pub(super) fn validate_private_range(
+    address: usize,
+    bytes: usize,
+    allocation_base: usize,
+) -> Result<(), i32> {
     let info = memory_information(address).ok_or(E_INVALIDARG)?;
     let end = info
         .BaseAddress
@@ -199,22 +231,7 @@ pub(super) fn write_private_value(
     {
         return Err(E_INVALIDARG);
     }
-    let value = value.to_le_bytes();
-    let mut written = 0;
-    let status = unsafe {
-        WriteProcessMemory(
-            INVALID_HANDLE_VALUE,
-            ptr::with_exposed_provenance_mut(address),
-            value.as_ptr().cast(),
-            bytes,
-            &mut written,
-        )
-    };
-    if status != 0 && written == bytes {
-        Ok(())
-    } else {
-        Err(E_FAIL)
-    }
+    Ok(())
 }
 
 pub(super) fn is_committed_view(mut address: usize, end: usize, base: usize) -> bool {

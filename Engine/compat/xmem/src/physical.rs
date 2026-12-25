@@ -208,6 +208,16 @@ extern "system" fn validate_graphics_read_range(address: usize, bytes: usize) ->
     }
 }
 
+#[unsafe(export_name = "SxngValidateGraphicsMapRange")]
+extern "system" fn validate_graphics_map_range(address: usize, bytes: usize) -> i32 {
+    if validate_graphics_range(address, bytes, 1) == S_OK {
+        return S_OK;
+    }
+    virtual_allocations::PrivateCapture::new(address, bytes)
+        .and_then(|capture| capture.validate())
+        .map_or_else(|error| error, |()| S_OK)
+}
+
 #[unsafe(export_name = "SxngReadGraphicsRange")]
 unsafe extern "system" fn read_graphics_range(
     address: usize,
@@ -238,7 +248,8 @@ struct GraphicsWriteSpan {
 
 enum GraphicsWriteCapture {
     Mapped(CapturedRange),
-    PrivateValue(virtual_allocations::ValueCapture),
+    PrivateRange(virtual_allocations::PrivateCapture),
+    PrivateValue(virtual_allocations::PrivateCapture),
 }
 
 impl Registry {
@@ -277,9 +288,17 @@ unsafe extern "system" fn capture_graphics_write(
         return E_INVALIDARG;
     }
     let mut registry = registry();
-    let token = registry
-        .capture_mapped_write(address, bytes)
-        .and_then(|capture| registry.track_write(GraphicsWriteCapture::Mapped(capture)));
+    let capture = match registry.capture_mapped_write(address, bytes) {
+        Ok(capture) => GraphicsWriteCapture::Mapped(capture),
+        Err(E_INVALIDARG) => match virtual_allocations::PrivateCapture::new(address, bytes)
+            .and_then(|capture| capture.validate().map(|()| capture))
+        {
+            Ok(capture) => GraphicsWriteCapture::PrivateRange(capture),
+            Err(error) => return error,
+        },
+        Err(error) => return error,
+    };
+    let token = registry.track_write(capture);
     match token {
         Ok(token) => unsafe { out.write(token) },
         Err(error) => return error,
@@ -303,7 +322,7 @@ unsafe extern "system" fn capture_graphics_value(
     let mut registry = registry();
     let capture = match registry.capture_mapped_write(address, bytes) {
         Ok(capture) => GraphicsWriteCapture::Mapped(capture),
-        Err(E_INVALIDARG) => match virtual_allocations::ValueCapture::new(address, bytes) {
+        Err(E_INVALIDARG) => match virtual_allocations::PrivateCapture::new(address, bytes) {
             Ok(capture) => GraphicsWriteCapture::PrivateValue(capture),
             Err(error) => return error,
         },
@@ -328,13 +347,16 @@ extern "system" fn cancel_graphics_write(token: u64) -> i32 {
 #[unsafe(export_name = "SxngValidateGraphicsWriteCapture")]
 extern "system" fn validate_graphics_write_capture(token: u64) -> i32 {
     let registry = &mut *registry();
-    let Some(GraphicsWriteCapture::Mapped(capture)) = registry.writes.get(&token) else {
-        return E_INVALIDARG;
-    };
-    if registry.capture_live(capture) && registry.mappings.matches_capture(capture) {
-        S_OK
-    } else {
-        E_INVALIDARG
+    match registry.writes.get(&token) {
+        Some(GraphicsWriteCapture::Mapped(capture))
+            if registry.capture_live(capture) && registry.mappings.matches_capture(capture) =>
+        {
+            S_OK
+        }
+        Some(GraphicsWriteCapture::PrivateRange(capture)) => {
+            capture.validate().map_or_else(|error| error, |()| S_OK)
+        }
+        _ => E_INVALIDARG,
     }
 }
 
@@ -373,6 +395,7 @@ extern "system" fn publish_graphics_value(token: u64, value: u64) -> i32 {
             drop(registry);
             return capture.publish(value).map_or_else(|error| error, |()| S_OK);
         }
+        GraphicsWriteCapture::PrivateRange(_) => return E_INVALIDARG,
     };
     if !registry.mappings.matches_capture(&capture) || !registry.capture_live(&capture) {
         return E_INVALIDARG;
@@ -399,13 +422,18 @@ unsafe extern "system" fn publish_graphics_write(
     spans: *const GraphicsWriteSpan,
     count: usize,
 ) -> i32 {
-    let Some(GraphicsWriteCapture::Mapped(capture)) = registry().writes.remove(&token) else {
+    let Some(capture) = registry().writes.remove(&token) else {
         return E_INVALIDARG;
+    };
+    let capacity = match &capture {
+        GraphicsWriteCapture::Mapped(mapped) => mapped.bytes,
+        GraphicsWriteCapture::PrivateRange(private) => private.bytes(),
+        GraphicsWriteCapture::PrivateValue(_) => return E_INVALIDARG,
     };
     if spans.is_null()
         || !spans.is_aligned()
         || count == 0
-        || count > capture.bytes
+        || count > capacity
         || count > isize::MAX as usize / size_of::<GraphicsWriteSpan>()
     {
         return E_INVALIDARG;
@@ -438,7 +466,7 @@ unsafe extern "system" fn publish_graphics_write(
         };
         if span.bytes == 0
             || span.offset < previous_end
-            || end > capture.bytes
+            || end > capacity
             || span.data.is_null()
             || span.data.addr().checked_add(span.bytes).is_none()
         {
@@ -473,6 +501,21 @@ unsafe extern "system" fn publish_graphics_write(
     }
     unsafe { staged.set_len(total) };
 
+    let capture = match capture {
+        GraphicsWriteCapture::Mapped(mapped) => mapped,
+        GraphicsWriteCapture::PrivateRange(private) => {
+            let mut cursor = 0;
+            let writes = spans.iter().map(|span| {
+                let data = &staged[cursor..cursor + span.bytes];
+                cursor += span.bytes;
+                (span.offset, data)
+            });
+            return private
+                .publish_spans(writes)
+                .map_or_else(|error| error, |()| S_OK);
+        }
+        GraphicsWriteCapture::PrivateValue(_) => return E_INVALIDARG,
+    };
     let mut registry = registry();
     if !registry.mappings.matches_capture(&capture) || !registry.capture_live(&capture) {
         return E_INVALIDARG;
