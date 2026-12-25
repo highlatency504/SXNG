@@ -75,6 +75,10 @@ class GraphicsWriteSpan(ctypes.Structure):
     _fields_ = [("offset", SIZE_T), ("bytes", SIZE_T), ("data", ctypes.c_void_p)]
 
 
+class AliasRange(ctypes.Structure):
+    _fields_ = [("destination", SIZE_T), ("source", SIZE_T), ("pages", SIZE_T)]
+
+
 HOST = ctypes.WinDLL("kernelbase", use_last_error=True)
 HOST.UnmapViewOfFile2.argtypes = [ctypes.c_void_p, MappedViewAddress, wintypes.DWORD]
 HOST.UnmapViewOfFile2.restype = wintypes.BOOL
@@ -199,6 +203,32 @@ class XmemCheck(unittest.TestCase):
             free(address, attributes)
         free(address, attributes)
         self.assertEqual(ctypes.get_last_error(), INVALID_ADDRESS)
+
+    def test_graphics_alias_batch_shares_backing_and_validates_before_applying(self):
+        alias = bind("SxngAliasGraphicsPages", ctypes.c_int32, ctypes.POINTER(AliasRange), SIZE_T)
+        source = reserve_graphics(3)
+        destination = reserve_graphics(3)
+        frames = physical_frames(3)
+        self.addCleanup(release_frames, frames)
+        for base in (source, destination):
+            self.addCleanup(release_placeholder, base, 3)
+            self.addCleanup(map_frames, base, 3)
+        self.assertEqual(map_frames(source, 2, (SIZE_T * 2)(*frames[:2])), source)
+        ctypes.memmove(source, b"zero", 4)
+        ctypes.memmove(source + PAGE_BYTES, b"page", 4)
+        invalid = (AliasRange * 2)(AliasRange(destination, source, 1),
+                                  AliasRange(destination + PAGE_BYTES, source + 2 * PAGE_BYTES, 1))
+        self.assertEqual(alias(invalid, len(invalid)), INVALID_ARGUMENT)
+        self.assertNotEqual(validate_range(destination, 2 * PAGE_BYTES, mapped=True), 0)
+        request = AliasRange(destination + PAGE_BYTES, source, 2)
+        self.assertEqual(alias(ctypes.byref(request), 1), 0)
+        self.assertNotEqual(validate_range(destination, PAGE_BYTES, mapped=True), 0)
+        self.assertEqual(ctypes.string_at(destination + PAGE_BYTES, 4), b"zero")
+        self.assertEqual(ctypes.string_at(destination + 2 * PAGE_BYTES, 4), b"page")
+        ctypes.memmove(destination + 2 * PAGE_BYTES + 18, b"alias", 5)
+        self.assertEqual(ctypes.string_at(source + PAGE_BYTES + 18, 5), b"alias")
+        self.assertEqual(map_frames(source, 2), source)
+        self.assertEqual(ctypes.string_at(destination + 2 * PAGE_BYTES + 18, 5), b"alias")
 
     def test_unsupported_allocation_flags_and_invalid_size(self):
         alloc = bind("XMemAllocDefault", ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64)
