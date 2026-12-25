@@ -18,7 +18,26 @@ const SUPPORTED_FLAGS: [i32; 6] = [
     DEPTH_STENCIL,
     DEPTH_STENCIL | DENY_SHADER_RESOURCE,
 ];
-const INITIAL_STATES: [i32; 10] = [0, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x400, 0x800, 0xac3];
+const INITIAL_STATES: [i32; 13] = [
+    0, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0xc0, 0x400, 0x800, 0xac3, 0x1000, 0x2000,
+];
+
+pub(super) fn state_for_layout(layout: D3D12_BARRIER_LAYOUT) -> Option<D3D12_RESOURCE_STATES> {
+    Some(match layout {
+        D3D12_BARRIER_LAYOUT_COMMON => D3D12_RESOURCE_STATE_COMMON,
+        D3D12_BARRIER_LAYOUT_GENERIC_READ => D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET => D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE => D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ => D3D12_RESOURCE_STATE_DEPTH_READ,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE => D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST => D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE => D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+        D3D12_BARRIER_LAYOUT_RESOLVE_DEST => D3D12_RESOURCE_STATE_RESOLVE_DEST,
+        _ => return None,
+    })
+}
 
 pub(super) fn state_allowed(flags: D3D12_RESOURCE_FLAGS, state: i32) -> bool {
     let flags = flags.0;
@@ -29,6 +48,7 @@ pub(super) fn state_allowed(flags: D3D12_RESOURCE_FLAGS, state: i32) -> bool {
         0x8 => flags & UNORDERED != 0,
         0x4 => flags & RENDER_TARGET != 0,
         0x10 | 0x20 => flags & DEPTH_STENCIL != 0,
+        0x1000 | 0x2000 => flags & DEPTH_STENCIL == 0,
         _ => false,
     }
 }
@@ -47,7 +67,7 @@ pub(super) fn validate(
     if heap != D3D12_HEAP_TYPE_DEFAULT
         || !SUPPORTED_FLAGS.contains(&desc.Flags.0)
         || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
-        || desc.SampleDesc.Count != 1
+        || !matches!(desc.SampleDesc.Count, 1 | 2 | 4 | 8)
         || desc.SampleDesc.Quality != 0
         || !INITIAL_STATES.contains(&state)
         || plane_count(device, desc.Format) != Some(planes(desc))
@@ -60,6 +80,11 @@ pub(super) fn validate(
         || desc.Height == 0
         || desc.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || desc.DepthOrArraySize == 0
+        || (desc.SampleDesc.Count > 1
+            && (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || desc.MipLevels != 1
+                || desc.Flags.0 & UNORDERED != 0
+                || desc.Flags.0 & (RENDER_TARGET | DEPTH_STENCIL) == 0))
         || !state_allowed(desc.Flags, state)
         || clear.is_some_and(|clear| !valid_clear(desc, clear))
     {

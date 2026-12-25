@@ -4,6 +4,9 @@ pub(crate) enum Command {
     Inspect {
         image: PathBuf,
     },
+    Link {
+        image: PathBuf,
+    },
     Session {
         image: PathBuf,
         installation: Installation,
@@ -42,6 +45,7 @@ impl Command {
         let options = Options::parse(arguments)?;
         match operation.to_str()? {
             "inspect" if options.is_empty() => Some(Self::Inspect { image }),
+            "link" if options.is_empty() => Some(Self::Link { image }),
             "session" if options.state_dir.is_none() && !options.trace => Some(Self::Session {
                 image,
                 installation: options.installation()?,

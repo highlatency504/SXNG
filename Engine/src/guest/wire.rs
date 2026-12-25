@@ -142,7 +142,7 @@ fn reply(output: &mut impl Write, status: Status, payload: &[u8]) -> Result<(), 
 }
 
 fn pipe_error(error: io::Error) -> RunError {
-    RunError::Protocol(format!("guest pipe: {error}"))
+    RunError::Disconnected(error)
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {

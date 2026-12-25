@@ -4,8 +4,8 @@
 
 | Function | Contract |
 | --- | --- |
-| XMemAllocDefault, XMemFreeDefault | CPU allocation and deallocation. Attribute bits 24-28 encode alignment exponent 0 or 2-16. Minimum alignment is 16 bytes. |
-| XMemAlloc, XMemFree | Default allocation path when `__XMemAllocationHooks__` is absent. A custom hook path returns ERROR_NOT_SUPPORTED. |
+| XMemAllocDefault, XMemFreeDefault | CPU allocation and deallocation and the supported default graphics address allocation. |
+| XMemAlloc, XMemFree | Dispatch to the allocation and release callbacks exported by the guest executable, or use the default path when no pair is installed. |
 | XMemVirtualAlloc | CPU virtual allocation and graphics reservations within configured address constraints. |
 | XMemVirtualQuery | 64-byte query structure for the current process with guest flags and label zero. |
 | XMemIsToolsMemAvailable | Returns false. |
@@ -14,19 +14,27 @@
 | XMemGetWorkingSetStatistics, XMemTransferMemory | Logical title allocation accounting and budget transfer when a session budget is configured. Otherwise both return ERROR_NOT_SUPPORTED and preserve caller buffers. |
 | SxngConfigureXMemBudget | Host-only configuration of standard and graphics memory limits. |
 | SxngQueryXMemStatistics | Host-only allocation, backing and readiness telemetry. |
-| SxngCaptureGraphicsWriteRange, SxngPublishGraphicsWriteRange, SxngCancelGraphicsWriteRange | Host-only single-use writeback tickets tied to mapped view generations and live physical pages. |
+| SxngCaptureGraphicsWriteRange, SxngValidateGraphicsWriteCapture, SxngPublishGraphicsWriteRange, SxngCancelGraphicsWriteRange | Host-only single-use writeback tickets tied to mapped view generations and live physical pages. |
+| SxngCaptureGraphicsValue, SxngReadCapturedGraphicsValue, SxngPublishGraphicsValue | Host-only access to aligned 32-bit or 64-bit values in captured graphics memory. |
+
+## Allocation callbacks
+
+The main executable may export `__XMemAllocationHooks__` as a readable, aligned pair of allocation and release pointers. The adapter checks both targets for executable protection before calling them. An export containing two null pointers uses the default path. A malformed pair is rejected. The guest updates the table only when allocation callbacks and their users are quiescent. Default allocation and free entry points stay available to callbacks.
+
+The default allocator accepts the graphics allocator class 128 with the write-combined memory attribute and a 64 KiB or 2 MiB page class. Alignment exponents from 2 through 16 use the selected page class alignment. The host allocation uses the configured graphics address space and is registered for graphics reads. Default free releases only allocations owned by the default allocator. A display resource that consumes memory through the guest callbacks owns that address and the captured release callback until final guest resource release.
+
 
 ## CPU allocation and graphics reservations
 
 The CPU registry records each pointer and its allocation layout. Publication occurs only after metadata allocation succeeds. The mutex serializes registry ownership; frees claim an entry before releasing the corresponding storage. Hook presence is cached for the lifetime of the adapter.
 
-Graphics allocations use Windows placeholders and address constraints. For a supported graphics request without a fixed base, MEM_COMMIT may require adding MEM_RESERVE. Fixed ranges must fall within a registered replaceable reservation. Allocations are released using VirtualFree after dependent views are removed.
+Graphics allocations use Windows placeholders and address constraints. For a supported graphics request without a fixed base, MEM_COMMIT may require adding MEM_RESERVE. Fixed ranges must fall within a registered replaceable reservation. Allocations are released using VirtualFree after dependent views are removed. Committed allocations marked for shared CPU and GPU access can also back read-only graphics views. The adapter checks the recorded allocation base, size and current Windows region identity. It reads through Windows so a decommit or inaccessible page becomes a failed read instead of a fault in the caller. Physical-page write capture still requires a mapped physical view.
 
 The private virtual allocation registry captures the owning range and its native allocation signature before returning an address. Statistics reconcile live ownership and committed bytes using [QueryVirtualMemoryInformation](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-queryvirtualmemoryinformation). Released ranges and detectably replaced allocations leave the registry. Ordinary private reservations and graphics placeholders have distinct signatures that the adapter compares on the running host. Registration fails if the host cannot establish that distinction.
 
 ## Physical pages and aliasing
 
-A page identifier is a frame number increasing in steps of 16 for 64 KiB pages. Batches use host sections with deferred backing via SEC_RESERVE for supported flags. Allocation registers a batch before publishing identifiers; failures preserve input/output data. A bitmap tracks retired pages. Duplicate free requests are tolerated. An existing view retains its backing after its identifier is retired.
+A page identifier is a frame number increasing in steps of 16 for 64 KiB pages. Batches use host sections with deferred backing via SEC_RESERVE for flags zero, 0x280 and 0x380. Allocation of a graphics pool reserves identifiers and section address capacity. Mapping a subset commits the selected pages, including offsets above 4 GiB. Allocation registers a batch before publishing identifiers; failures preserve input/output data. A bitmap tracks retired pages. Duplicate free requests are tolerated. An existing view retains its backing after its identifier is retired.
 
 Arrays passed to map and scatter calls must remain readable and aligned for the call. A null page array unmaps. In a scatter operation, a zero identifier also unmaps that destination. Mappings validate identifiers and destinations before modification, retain existing equivalent views and coalesce up to 64 contiguous pages from one section. Each view retains an independent backing reference. On host failure the adapter removes newly installed views and attempts to restore affected neighbors.
 
@@ -48,17 +56,30 @@ typedef struct SxngGraphicsWriteSpan {
 } SxngGraphicsWriteSpan;
 
 HRESULT SxngCaptureGraphicsWriteRange(size_t address, size_t bytes, uint64_t *token);
+HRESULT SxngValidateGraphicsWriteCapture(uint64_t token);
 HRESULT SxngPublishGraphicsWriteRange(uint64_t token, const SxngGraphicsWriteSpan *spans, size_t count);
 HRESULT SxngCancelGraphicsWriteRange(uint64_t token);
 ```
 
 Capture requires the entire nonempty range to be mapped, readable and writable, with live physical page identifiers. Each installed view has a unique generation, including reinstalls during recovery. The token records the exact view generations and backing page intervals. An equivalent mapping request that retains the same native view does not change its generation.
 
+Validation checks that a captured range still has the same installed view generations and live backing pages. It does not consume the token. The graphics adapter uses it before reusing pending GPU-written bytes in a subsequent submission. Publication checks the mapping again and consumes the token. A successful validation therefore establishes the mapping identity at the time of the check; it does not pin the mapping against later changes.
+
 The graphics backend captures before submitting GPU work, obtains the completed CPU-readable payload after the corresponding queue fence, and then publishes. Each nonempty span specifies an offset relative to the captured address, and spans must be sorted by offset and disjoint within the captured byte range. The source descriptors and payload must be valid and stable for the call. Publication stages source bytes before acquiring the registry mutex, then checks the entire capture again. If a mapping was reinstalled or removed, a covered physical identifier retired, or a covered page became inaccessible, publication fails before writing any destination bytes. The adapter writes only the listed spans, preserving unused row padding and other disjoint bytes. Existing physical aliases still share the resulting bytes.
 
 Tokens are process-local and single-use. Any publication attempt consumes its token, including failures. Cancel releases an outstanding token without writing; a failed submission or abandoned readback must cancel its ticket. Malformed spans, unknown tokens and stale captures return E_INVALIDARG. Host source read failure returns E_FAIL and allocation failure returns E_OUTOFMEMORY. These failures preserve destination bytes under the adapter's synchronization contract. Capture failures preserve the token output.
 
 Adapter-managed mappings and retirement are serialized with publication. Callers must also synchronize native memory operations and CPU writes outside the adapter. Capture records tracked generations and host-observable memory region state; it cannot detect an externally replaced pagefile mapping with identical region characteristics that was never observed between replacement operations.
+
+## Captured graphics values
+
+```c
+HRESULT SxngCaptureGraphicsValue(size_t address, size_t bytes, uint64_t *token);
+HRESULT SxngReadCapturedGraphicsValue(uint64_t token, uint64_t *value);
+HRESULT SxngPublishGraphicsValue(uint64_t token, uint64_t value);
+```
+
+A value capture covers one naturally aligned 32-bit or 64-bit value in mapped physical memory or a registered private graphics allocation. A read checks that the original backing is still live and zero-extends 32-bit values. The host can read the same capture repeatedly until publication consumes it or `SxngCancelGraphicsWriteRange` releases it. Invalid tokens, stale backing and invalid outputs return `E_INVALIDARG`. An inaccessible range can also fail through the Windows memory read. All failures preserve the value output.
 
 ## Logical title budget
 

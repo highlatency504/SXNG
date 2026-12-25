@@ -2,24 +2,33 @@ use super::{
     descriptor::{DEPTH_STENCILS, RENDER_TARGETS},
     device::Device,
     object::{DEVICE, unsupported_slot},
+    placed_texture,
     resource::{self, Backing},
     texture,
     upload::AddressRead,
+    writeback::ShadowUse,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::c_void,
     sync::{
         Mutex,
         atomic::{AtomicU32, Ordering},
     },
 };
-use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT};
+use windows::Win32::Graphics::{
+    Direct3D12::*,
+    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT},
+};
 
 const TAG: u32 = u32::from_le_bytes(*b"vVIE");
 const CONSTANT: u32 = u32::from_le_bytes(*b"sCBV");
+const PLACED_BUFFER_SRV: u32 = u32::from_le_bytes(*b"pSRV");
 const BUFFER_VIEW: u32 = 1;
+const ACCELERATION_STRUCTURE_VIEW: u32 = 11;
 const TEXTURE2D_VIEW: u32 = 4;
+const TEXTURE2D_MS_VIEW: u32 = D3D12_SRV_DIMENSION_TEXTURE2DMS.0 as u32;
+const TEXTURE2D_MS_ARRAY_VIEW: u32 = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY.0 as u32;
 type Words = [u32; 10];
 type TargetWords = [u32; 6];
 type Record = [u32; 8];
@@ -69,6 +78,7 @@ struct Source {
 struct Registry {
     buffers: HashMap<u32, (Source, Shapes)>,
     native: BTreeMap<u64, u32>,
+    addresses: BTreeSet<(u64, u32)>,
     null: Shapes,
 }
 
@@ -92,11 +102,16 @@ impl ViewBook {
             desc: *desc,
             heap,
         };
-        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-            && let Backing::Committed(host) = backing
-        {
-            book.native
-                .insert(unsafe { host.GetGPUVirtualAddress() }, id);
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            match backing {
+                Backing::Committed(host) => {
+                    book.native
+                        .insert(unsafe { host.GetGPUVirtualAddress() }, id);
+                }
+                Backing::Address(address) => {
+                    book.addresses.insert((address.base() as u64, id));
+                }
+            }
         }
         book.buffers.insert(id, (source, Shapes::default()));
         Some(id)
@@ -106,10 +121,28 @@ impl ViewBook {
         let mut book = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((source, _)) = book.buffers.remove(&id)
             && source.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-            && let Backing::Committed(host) = source.backing
         {
-            book.native.remove(&unsafe { host.GetGPUVirtualAddress() });
+            match source.backing {
+                Backing::Committed(host) => {
+                    book.native.remove(&unsafe { host.GetGPUVirtualAddress() });
+                }
+                Backing::Address(address) => {
+                    book.addresses.remove(&(address.base() as u64, id));
+                }
+            }
         }
+    }
+
+    fn address_source(&self, address: u64, bytes: u64) -> Option<(Source, u64)> {
+        let book = self.0.lock().ok()?;
+        book.addresses
+            .range(..=(address, u32::MAX))
+            .rev()
+            .find_map(|&(base, id)| {
+                let (source, _) = book.buffers.get(&id)?;
+                let offset = address - base;
+                (offset.checked_add(bytes)? <= source.desc.Width).then(|| (source.clone(), offset))
+            })
     }
 
     fn record(&self, id: u32, shape: Shape) -> Option<Record> {
@@ -140,12 +173,49 @@ impl ViewBook {
         Some((source, *shapes.entries.get(index as usize)?))
     }
 
-    fn constant(&self, address: u64, size: u32) -> Option<ID3D12Resource> {
+    pub(super) fn input_at(
+        &self,
+        address: u64,
+        size: u64,
+    ) -> Option<(Backing, D3D12_RESOURCE_FLAGS, u64)> {
+        let (source, offset) = self.input_source(address, size)?;
+        Some((source.backing, source.desc.Flags, offset))
+    }
+
+    pub(super) fn root_input(
+        &self,
+        address: u64,
+    ) -> Option<(Backing, D3D12_RESOURCE_FLAGS, u64, u64)> {
+        let (source, offset) = self.input_source(address, 1)?;
+        Some((
+            source.backing,
+            source.desc.Flags,
+            offset,
+            source.desc.Width - offset,
+        ))
+    }
+
+    fn input_source(&self, address: u64, size: u64) -> Option<(Source, u64)> {
+        if let Some(source) = self.address_source(address, size) {
+            return Some(source);
+        }
+        let book = self.0.lock().ok()?;
+        let (&start, id) = book.native.range(..=address).next_back()?;
+        let source = &book.buffers.get(id)?.0;
+        let offset = address - start;
+        if source.heap == D3D12_HEAP_TYPE_READBACK || offset.checked_add(size)? > source.desc.Width
+        {
+            return None;
+        }
+        Some((source.clone(), offset))
+    }
+
+    pub(super) fn buffer_at(&self, address: u64, size: u64) -> Option<ID3D12Resource> {
         let book = self.0.lock().ok()?;
         let (&start, id) = book.native.range(..=address).next_back()?;
         let source = &book.buffers.get(id)?.0;
         if source.heap == D3D12_HEAP_TYPE_READBACK
-            || (address - start).checked_add(u64::from(size))? > source.desc.Width
+            || (address - start).checked_add(size)? > source.desc.Width
         {
             return None;
         }
@@ -187,7 +257,7 @@ unsafe fn create_view(
     let words = if desc.is_null() {
         None
     } else {
-        Some(unsafe { read_view_words(desc, counter.is_some()) }?)
+        Some(unsafe { read_view_words(desc, counter.is_some(), id == 0) }?)
     };
     let shape = match counter {
         None => Shape::Shader(words),
@@ -197,7 +267,11 @@ unsafe fn create_view(
     device.descriptors.write_view(handle, record)
 }
 
-unsafe fn read_view_words(desc: *const Words, unordered: bool) -> Option<Words> {
+unsafe fn read_view_words(
+    desc: *const Words,
+    unordered: bool,
+    null_resource: bool,
+) -> Option<Words> {
     let input = desc.cast::<u32>();
     let mut words = [0; 10];
     words[0] = unsafe { input.read_unaligned() };
@@ -206,7 +280,23 @@ unsafe fn read_view_words(desc: *const Words, unordered: bool) -> Option<Words> 
         (BUFFER_VIEW, false) => (4, 9),
         (BUFFER_VIEW, true) => (2, 9),
         (TEXTURE2D_VIEW, false) => (4, 8),
+        (TEXTURE2D_MS_VIEW, false) => (4, 4),
+        (TEXTURE2D_MS_ARRAY_VIEW, false) => (4, 6),
         (TEXTURE2D_VIEW, true) => (2, 4),
+        (ACCELERATION_STRUCTURE_VIEW, false) if null_resource => (4, 6),
+        (dimension, false)
+            if null_resource
+                && null_texture_fields(D3D12_SRV_DIMENSION(dimension as i32)).is_some() =>
+        {
+            (4, 4)
+        }
+        (dimension, true)
+            if null_resource
+                && null_unordered_texture_fields(D3D12_UAV_DIMENSION(dimension as i32))
+                    .is_some() =>
+        {
+            (2, 2)
+        }
         _ => return None,
     };
     if !unordered {
@@ -229,6 +319,74 @@ pub(super) unsafe extern "system" fn create_srv(
     }
 }
 
+pub(super) unsafe extern "system" fn create_placed_srv(
+    parent: *mut Device,
+    resource: *const u32,
+    view: *const u32,
+    handle: usize,
+) {
+    let device = unsafe { &*parent };
+    if resource.is_null() || view.is_null() || !resource.is_aligned() || !view.is_aligned() {
+        unsupported_slot::<DEVICE, 70>()
+    }
+    let data = if unsafe { resource.read() } == BUFFER_VIEW {
+        unsafe { placed_buffer_srv(resource, view) }
+    } else {
+        unsafe { placed_texture::View::from_guest(resource, view) }
+            .filter(|view| view.source(device).is_some())
+            .map(|view| view.record())
+    };
+    if data
+        .and_then(|record| device.descriptors.write_view(handle, record))
+        .is_none()
+    {
+        unsupported_slot::<DEVICE, 70>()
+    }
+}
+
+unsafe fn placed_buffer_srv(resource: *const u32, view: *const u32) -> Option<Record> {
+    if unsafe { resource.read() } != BUFFER_VIEW
+        || unsafe { view.add(1).read() } != BUFFER_VIEW
+        || unsafe { view.add(2).read() } != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    {
+        return None;
+    }
+    let pair = |words: *const u32, index| {
+        u64::from(unsafe { words.add(index).read() })
+            | (u64::from(unsafe { words.add(index + 1).read() }) << 32)
+    };
+    let width = pair(resource, 4);
+    let format = unsafe { view.read() };
+    let first = pair(view, 4);
+    let [count, stride, flags] = std::array::from_fn(|index| unsafe { view.add(6 + index).read() });
+    let base = pair(view, 10);
+    let (offset, bytes, alignment) = srv_span(
+        DXGI_FORMAT(format as i32),
+        first,
+        count,
+        stride,
+        flags as i32,
+    )?;
+    let address = base.checked_add(offset)?;
+    if base == 0
+        || !address.is_multiple_of(alignment)
+        || offset.checked_add(bytes)? > width
+        || !resource::graphics_readable_range(address.try_into().ok()?, bytes.try_into().ok()?)
+    {
+        return None;
+    }
+    Some([
+        PLACED_BUFFER_SRV,
+        address as u32,
+        (address >> 32) as u32,
+        format,
+        count,
+        stride,
+        flags,
+        0,
+    ])
+}
+
 pub(super) unsafe extern "system" fn create_uav(
     parent: *mut Device,
     object: *const c_void,
@@ -248,6 +406,23 @@ const _: () = {
     assert!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == size_of::<Words>());
 };
 
+fn srv_span(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    flags: i32,
+) -> Option<(u64, u64, u64)> {
+    if format == DXGI_FORMAT_R16_UINT {
+        if count == 0 || stride != 0 || flags != 0 {
+            return None;
+        }
+        return Some((first.checked_mul(2)?, u64::from(count) * 2, 2));
+    }
+    let (offset, bytes) = buffer_span(format.0, first, count, stride, flags)?;
+    Some((offset, bytes, 4))
+}
+
 fn buffer_span(format: i32, first: u64, count: u32, stride: u32, flags: i32) -> Option<(u64, u64)> {
     let size = match (format, stride, flags) {
         (39, 0, 1) | (41..=43, 0, 0) => 4,
@@ -263,6 +438,8 @@ fn buffer_span(format: i32, first: u64, count: u32, stride: u32, flags: i32) -> 
 pub(super) struct Table {
     pub heap: Option<ID3D12DescriptorHeap>,
     pub reads: Vec<AddressRead>,
+    pub texture_reads: Vec<placed_texture::Read>,
+    pub shadow_uses: Vec<ShadowUse>,
     resources: Vec<ID3D12Resource>,
 }
 
@@ -271,6 +448,7 @@ impl Table {
         device: &Device,
         records: &[Record],
         kinds: &[D3D12_DESCRIPTOR_RANGE_TYPE],
+        texture_state: D3D12_RESOURCE_STATES,
     ) -> Option<Self> {
         if records.len() != kinds.len() {
             return None;
@@ -279,6 +457,8 @@ impl Table {
             return Some(Self {
                 heap: None,
                 reads: Vec::new(),
+                texture_reads: Vec::new(),
+                shadow_uses: Vec::new(),
                 resources: Vec::new(),
             });
         }
@@ -293,11 +473,13 @@ impl Table {
         let mut table = Self {
             heap: Some(heap),
             reads: Vec::new(),
+            texture_reads: Vec::new(),
+            shadow_uses: Vec::new(),
             resources: Vec::new(),
         };
         let step = unsafe { device.host.GetDescriptorHandleIncrementSize(desc.Type) } as usize;
         for (&record, &kind) in records.iter().zip(kinds) {
-            table.write(device, at, record, kind)?;
+            table.write(device, at, record, kind, texture_state)?;
             at.ptr += step;
         }
         Some(table)
@@ -309,7 +491,25 @@ impl Table {
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
         record: Record,
         kind: D3D12_DESCRIPTOR_RANGE_TYPE,
+        texture_state: D3D12_RESOURCE_STATES,
     ) -> Option<()> {
+        if record[0] == PLACED_BUFFER_SRV {
+            if kind != D3D12_DESCRIPTOR_RANGE_TYPE_SRV {
+                return None;
+            }
+            return self.write_placed_buffer_srv(device, at, record);
+        }
+        if record[0] == placed_texture::TAG {
+            if kind != D3D12_DESCRIPTOR_RANGE_TYPE_SRV {
+                return None;
+            }
+            self.texture_reads.try_reserve(1).ok()?;
+            let read = placed_texture::View::from_record(record)?
+                .prepare(device, at, texture_state)
+                .ok()?;
+            self.texture_reads.push(read);
+            return Some(());
+        }
         if kind == D3D12_DESCRIPTOR_RANGE_TYPE_CBV {
             let [CONSTANT, lo, hi, size, ..] = record else {
                 return None;
@@ -321,7 +521,7 @@ impl Table {
             {
                 return None;
             }
-            let resource = device.views.constant(address, size)?;
+            let resource = device.views.buffer_at(address, u64::from(size))?;
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: address,
                 SizeInBytes: size,
@@ -331,6 +531,82 @@ impl Table {
             return Some(());
         }
         let (source, shape) = device.views.resolve(record)?;
+        if source.is_none()
+            && kind == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+            && let Shape::Shader(Some(words)) = shape
+            && words[1] == ACCELERATION_STRUCTURE_VIEW
+        {
+            if words[0] != 0 || !valid_mapping(words[2]) {
+                return None;
+            }
+            let guest = u64::from(words[4]) | (u64::from(words[5]) << 32);
+            let host = if guest == 0 {
+                0
+            } else {
+                let (host, holds) = super::bvh::structure_view(device, guest)?;
+                self.resources
+                    .extend(holds.iter().map(|block| block.buffer.clone()));
+                host
+            };
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(0),
+                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                Shader4ComponentMapping: words[2],
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                        Location: host,
+                    },
+                },
+            };
+            unsafe { device.host.CreateShaderResourceView(None, Some(&desc), at) };
+            return Some(());
+        }
+        if source.is_none()
+            && kind == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+            && let Shape::Shader(Some(words)) = shape
+            && let Some(fields) = null_texture_fields(D3D12_SRV_DIMENSION(words[1] as i32))
+        {
+            let format = DXGI_FORMAT(words[0] as i32);
+            if !valid_mapping(words[2])
+                || !texture::supports(device, format, D3D12_FORMAT_SUPPORT1_SHADER_LOAD)
+            {
+                return None;
+            }
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION(words[1] as i32),
+                Shader4ComponentMapping: words[2],
+                Anonymous: fields,
+            };
+            unsafe { device.host.CreateShaderResourceView(None, Some(&desc), at) };
+            return Some(());
+        }
+        if source.is_none()
+            && kind == D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+            && let Shape::Unordered(Some(words), 0) = shape
+            && let Some(fields) =
+                null_unordered_texture_fields(D3D12_UAV_DIMENSION(words[1] as i32))
+        {
+            let format = DXGI_FORMAT(words[0] as i32);
+            if !texture::supports(
+                device,
+                format,
+                D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            ) {
+                return None;
+            }
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION(words[1] as i32),
+                Anonymous: fields,
+            };
+            unsafe {
+                device
+                    .host
+                    .CreateUnorderedAccessView(None, None, Some(&desc), at)
+            };
+            return Some(());
+        }
         let is_texture = match (&source, shape) {
             (Some(source), _) => source.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             (None, Shape::Shader(Some(words)) | Shape::Unordered(Some(words), _)) => {
@@ -356,8 +632,8 @@ impl Table {
                     return None;
                 }
                 let buffer = unsafe { &mut desc.Anonymous.Buffer };
-                let (offset, len) = buffer_span(
-                    desc.Format.0,
+                let (offset, len, _) = srv_span(
+                    desc.Format,
                     buffer.FirstElement,
                     buffer.NumElements,
                     buffer.StructureByteStride,
@@ -371,17 +647,10 @@ impl Table {
                         {
                             return None;
                         }
-                        Some(match source.backing {
-                            Backing::Committed(host) => host,
-                            Backing::Address(base) => {
-                                let read = AddressRead::new(
-                                    device,
-                                    base.checked_add(offset as usize)?,
-                                    len as usize,
-                                )
-                                .ok()?;
-                                buffer.FirstElement = 0;
-                                self.reads.push_mut(read).resource.clone()
+                        Some(match &source.backing {
+                            Backing::Committed(host) => host.clone(),
+                            Backing::Address(_) => {
+                                self.address_buffer_srv(device, &source, offset, len, buffer)?
                             }
                         })
                     }
@@ -424,10 +693,14 @@ impl Table {
                         {
                             return None;
                         }
-                        let Backing::Committed(host) = source.backing else {
-                            return None;
-                        };
-                        Some(host)
+                        Some(match source.backing {
+                            Backing::Committed(host) => host,
+                            Backing::Address(address) => {
+                                let shadow = address.shadow(device).ok()?;
+                                let usage = ShadowUse::new(shadow, offset, len, true)?;
+                                self.shadow_uses.push_mut(usage).shadow.native.clone()
+                            }
+                        })
                     }
                 };
                 unsafe {
@@ -445,6 +718,191 @@ impl Table {
         self.resources.extend(native);
         Some(())
     }
+
+    fn write_placed_buffer_srv(
+        &mut self,
+        device: &Device,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+        record: Record,
+    ) -> Option<()> {
+        let [_, lo, hi, format, count, stride, flags, 0] = record else {
+            return None;
+        };
+        let address = u64::from(lo) | (u64::from(hi) << 32);
+        let (_, bytes, alignment) =
+            srv_span(DXGI_FORMAT(format as i32), 0, count, stride, flags as i32)?;
+        if address == 0
+            || !address.is_multiple_of(alignment)
+            || !resource::graphics_readable_range(address.try_into().ok()?, bytes.try_into().ok()?)
+        {
+            return None;
+        }
+        let mut buffer = D3D12_BUFFER_SRV {
+            FirstElement: 0,
+            NumElements: count,
+            StructureByteStride: stride,
+            Flags: D3D12_BUFFER_SRV_FLAGS(flags as i32),
+        };
+        let step = bytes / u64::from(count);
+        let source = device.views.address_source(address, bytes);
+        let backing = match source {
+            Some((source, offset)) if offset.is_multiple_of(step) => {
+                self.address_buffer_srv(device, &source, offset, bytes, &mut buffer)?
+            }
+            _ => self.stage_buffer_srv(device, address, bytes)?,
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(format as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: buffer },
+        };
+        unsafe {
+            device
+                .host
+                .CreateShaderResourceView(&backing, Some(&desc), at)
+        };
+        self.resources.push(backing);
+        Some(())
+    }
+
+    fn address_buffer_srv(
+        &mut self,
+        device: &Device,
+        source: &Source,
+        offset: u64,
+        bytes: u64,
+        desc: &mut D3D12_BUFFER_SRV,
+    ) -> Option<ID3D12Resource> {
+        let Backing::Address(address) = &source.backing else {
+            return None;
+        };
+        if source
+            .desc
+            .Flags
+            .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        {
+            return None;
+        }
+        let shadow = match address.existing_shadow().ok()? {
+            Some(shadow) => Some(shadow),
+            None if source
+                .desc
+                .Flags
+                .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                && device.supports_enhanced_barriers() =>
+            {
+                Some(address.shadow(device).ok()?)
+            }
+            None => None,
+        };
+        if let Some(shadow) = shadow {
+            desc.FirstElement = offset / (bytes / u64::from(desc.NumElements));
+            let usage = ShadowUse::new(shadow, offset, bytes, false)?;
+            return Some(self.shadow_uses.push_mut(usage).shadow.native.clone());
+        }
+        desc.FirstElement = 0;
+        let start = (address.base() as u64).checked_add(offset)?;
+        self.stage_buffer_srv(device, start, bytes)
+    }
+
+    fn stage_buffer_srv(
+        &mut self,
+        device: &Device,
+        address: u64,
+        bytes: u64,
+    ) -> Option<ID3D12Resource> {
+        let read =
+            AddressRead::new(device, address.try_into().ok()?, bytes.try_into().ok()?).ok()?;
+        Some(self.reads.push_mut(read).resource.clone())
+    }
+}
+
+fn null_texture_fields(
+    dimension: D3D12_SRV_DIMENSION,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC_0> {
+    let fields = match dimension {
+        D3D12_SRV_DIMENSION_TEXTURE1D => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture1D: D3D12_TEX1D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                MipLevels: 1,
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                MipLevels: 1,
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2DMS => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DMS: D3D12_TEX2DMS_SRV::default(),
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV {
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURE3D => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURECUBE => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCube: D3D12_TEXCUBE_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                MipLevels: 1,
+                NumCubes: 1,
+                ..Default::default()
+            },
+        },
+        _ => return None,
+    };
+    Some(fields)
+}
+
+fn null_unordered_texture_fields(
+    dimension: D3D12_UAV_DIMENSION,
+) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC_0> {
+    let fields = match dimension {
+        D3D12_UAV_DIMENSION_TEXTURE1D => D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture1D: D3D12_TEX1D_UAV::default(),
+        },
+        D3D12_UAV_DIMENSION_TEXTURE1DARRAY => D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            },
+        },
+        D3D12_UAV_DIMENSION_TEXTURE3D => D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_UAV {
+                WSize: 1,
+                ..Default::default()
+            },
+        },
+        _ => return None,
+    };
+    Some(fields)
 }
 
 fn write_texture(
@@ -480,21 +938,34 @@ fn write_texture(
                             .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
                             .read_unaligned()
                     };
-                    if view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D
-                        || !valid_mapping(view.Shader4ComponentMapping)
-                        || desc.is_some_and(|desc| desc.DepthOrArraySize != 1)
-                    {
+                    if !valid_mapping(view.Shader4ComponentMapping) {
                         return None;
                     }
-                    let range = unsafe { view.Anonymous.Texture2D };
-                    let available = mips.checked_sub(range.MostDetailedMip)?;
-                    if available == 0
-                        || range.MipLevels == 0
-                        || (range.MipLevels != u32::MAX && range.MipLevels > available)
-                        || range.PlaneSlice != 0
-                        || range.ResourceMinLODClamp.is_nan()
-                    {
-                        return None;
+                    let samples = desc.map_or(1, |desc| desc.SampleDesc.Count);
+                    let layers = desc.map_or(1, |desc| u32::from(desc.DepthOrArraySize));
+                    match view.ViewDimension {
+                        D3D12_SRV_DIMENSION_TEXTURE2D if samples == 1 && layers == 1 => {
+                            let range = unsafe { view.Anonymous.Texture2D };
+                            let available = mips.checked_sub(range.MostDetailedMip)?;
+                            if available == 0
+                                || range.MipLevels == 0
+                                || (range.MipLevels != u32::MAX && range.MipLevels > available)
+                                || range.PlaneSlice != 0
+                                || range.ResourceMinLODClamp.is_nan()
+                            {
+                                return None;
+                            }
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURE2DMS if samples > 1 && layers == 1 => {}
+                        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY if samples > 1 => {
+                            let range = unsafe { view.Anonymous.Texture2DMSArray };
+                            if range.ArraySize == 0
+                                || range.FirstArraySlice.checked_add(range.ArraySize)? > layers
+                            {
+                                return None;
+                            }
+                        }
+                        _ => return None,
                     }
                     view.Format = format(view.Format)?;
                     Some(view)
@@ -505,7 +976,12 @@ fn write_texture(
                 Some(view) => view.Format,
                 None => desc?.Format,
             };
-            if !texture::supports(device, format, D3D12_FORMAT_SUPPORT1_SHADER_LOAD) {
+            let support = if desc.is_some_and(|desc| desc.SampleDesc.Count > 1) {
+                D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
+            } else {
+                D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+            };
+            if !texture::supports(device, format, support) {
                 return None;
             }
             unsafe {
@@ -570,7 +1046,7 @@ fn write_texture(
     Some(host)
 }
 
-fn valid_mapping(mapping: u32) -> bool {
+pub(super) fn valid_mapping(mapping: u32) -> bool {
     mapping >> 12 == 1 && (0..4).all(|channel| (mapping >> (channel * 3)) & 7 <= 5)
 }
 
@@ -597,27 +1073,44 @@ struct TargetPlan {
     read_only: u32,
 }
 
+enum TargetDimension {
+    Single,
+    Array,
+    Multisample,
+    MultisampleArray,
+}
+
+fn target_dimension(value: u32, depth: bool) -> Option<TargetDimension> {
+    use TargetDimension::*;
+    if depth {
+        match D3D12_DSV_DIMENSION(value as i32) {
+            D3D12_DSV_DIMENSION_TEXTURE2D => Some(Single),
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => Some(Array),
+            D3D12_DSV_DIMENSION_TEXTURE2DMS => Some(Multisample),
+            D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => Some(MultisampleArray),
+            _ => None,
+        }
+    } else {
+        match D3D12_RTV_DIMENSION(value as i32) {
+            D3D12_RTV_DIMENSION_TEXTURE2D => Some(Single),
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY => Some(Array),
+            D3D12_RTV_DIMENSION_TEXTURE2DMS => Some(Multisample),
+            D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => Some(MultisampleArray),
+            _ => None,
+        }
+    }
+}
+
 unsafe fn read_target_words(desc: *const TargetWords, depth: bool) -> Option<TargetWords> {
     let input = desc.cast::<u32>();
     let mut words = [0; 6];
     words[0] = unsafe { input.read_unaligned() };
     words[1] = unsafe { input.add(1).read_unaligned() };
-    let two_dimensional = if depth {
-        DEPTH_TEXTURE2D
-    } else {
-        RENDER_TEXTURE2D
-    };
-    let array = if depth {
-        DEPTH_TEXTURE2D_ARRAY
-    } else {
-        RENDER_TEXTURE2D_ARRAY
-    };
-    let count = if words[1] == two_dimensional {
-        4
-    } else if words[1] == array {
-        6
-    } else {
-        return None;
+    let count = match target_dimension(words[1], depth)? {
+        TargetDimension::Single => 4,
+        TargetDimension::Array => 6,
+        TargetDimension::Multisample => 2 + usize::from(depth),
+        TargetDimension::MultisampleArray => 4 + usize::from(depth),
     };
     for (index, word) in words.iter_mut().enumerate().take(count).skip(2) {
         *word = unsafe { input.add(index).read_unaligned() };
@@ -663,36 +1156,32 @@ fn plan_target(
                 (0, &words[2..])
             };
             let layers = u32::from(desc.DepthOrArraySize);
-            let array = if depth {
-                DEPTH_TEXTURE2D_ARRAY
-            } else {
-                RENDER_TEXTURE2D_ARRAY
-            };
-            let plane = match (depth, dimension == array) {
-                (false, false) => slice[1],
-                (false, true) => slice[3],
-                (true, _) => 0,
-            };
-            let single = if depth {
-                DEPTH_TEXTURE2D
-            } else {
-                RENDER_TEXTURE2D
-            };
-            let slices_valid = if dimension == array {
-                let (first, count) = (slice[1], slice[2]);
+            let within = |first: u32, count: u32| {
                 count != 0 && first.checked_add(count).is_some_and(|end| end <= layers)
-            } else {
-                dimension == single && layers == 1
             };
-            if !slices_valid
-                || slice[0] >= u32::from(desc.MipLevels)
-                || plane != 0
+            let (mip, valid) = match (
+                desc.SampleDesc.Count > 1,
+                target_dimension(dimension, depth)?,
+            ) {
+                (false, TargetDimension::Single) => {
+                    (slice[0], layers == 1 && (depth || slice[1] == 0))
+                }
+                (false, TargetDimension::Array) => (
+                    slice[0],
+                    within(slice[1], slice[2]) && (depth || slice[3] == 0),
+                ),
+                (true, TargetDimension::Multisample) => (0, layers == 1),
+                (true, TargetDimension::MultisampleArray) => (0, within(slice[0], slice[1])),
+                _ => return None,
+            };
+            if !valid
+                || mip >= u32::from(desc.MipLevels)
                 || flags & !(READ_ONLY_DEPTH | READ_ONLY_STENCIL) != 0
                 || (flags & READ_ONLY_STENCIL != 0 && !texture::has_stencil(format))
             {
                 return None;
             }
-            (format, slice[0], flags)
+            (format, mip, flags)
         }
     };
     let support = if depth {

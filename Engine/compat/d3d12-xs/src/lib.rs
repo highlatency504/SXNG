@@ -1,19 +1,32 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+mod allocation;
 mod allocator;
+mod bvh;
 mod command_list;
 mod compute;
 mod descriptor;
 mod device;
+mod display_budget;
+mod display_memory;
 mod fence;
 mod frame;
+mod graphics;
+mod guest_program;
 mod object;
+mod page_pool;
+mod placed_texture;
+mod presentation;
+mod query_heap;
 mod queue;
 mod resource;
 mod samplers;
+mod signature;
+mod submission;
 mod texture;
 mod upload;
 mod views;
+mod writeback;
 
 use std::{ffi::c_void, ptr, sync::OnceLock};
 
@@ -58,19 +71,12 @@ const _: () = assert!(size_of::<VirtualMemoryConfig>() == 32);
 const _: () = assert!(size_of::<VersionedRootSignature>() == 48);
 const DESKTOP_FLAGS: u32 = 0xfff;
 
-type Serialize = unsafe extern "system" fn(
-    *const VersionedRootSignature,
-    *mut *mut c_void,
-    *mut *mut c_void,
-) -> i32;
-
 type Deserialize =
     unsafe extern "system" fn(*const c_void, usize, *const c_void, *mut *mut c_void) -> i32;
 type RawSymbol = unsafe extern "system" fn() -> isize;
 
 struct HostExports {
     create_device: device::HostCreate,
-    serialize: Serialize,
     deserialize: Deserialize,
 }
 
@@ -85,12 +91,6 @@ fn host_exports() -> Option<&'static HostExports> {
             if library.is_null() {
                 return None;
             }
-            let serialize = unsafe {
-                GetProcAddress(
-                    library,
-                    c"D3D12SerializeVersionedRootSignature".as_ptr().cast(),
-                )
-            };
             let deserialize = unsafe {
                 GetProcAddress(
                     library,
@@ -99,12 +99,11 @@ fn host_exports() -> Option<&'static HostExports> {
             };
             let create_device =
                 unsafe { GetProcAddress(library, c"D3D12CreateDevice".as_ptr().cast()) };
-            match (serialize, deserialize, create_device) {
-                (Some(serialize), Some(deserialize), Some(create_device)) => Some(HostExports {
+            match (deserialize, create_device) {
+                (Some(deserialize), Some(create_device)) => Some(HostExports {
                     create_device: unsafe {
                         std::mem::transmute::<RawSymbol, device::HostCreate>(create_device)
                     },
-                    serialize: unsafe { std::mem::transmute::<RawSymbol, Serialize>(serialize) },
                     deserialize: unsafe {
                         std::mem::transmute::<RawSymbol, Deserialize>(deserialize)
                     },
@@ -153,10 +152,7 @@ unsafe extern "system" fn serialize(
     if !matches!(root.version, 1 | 2) || root.desc.flags & !DESKTOP_FLAGS != 0 {
         return E_NOTIMPL;
     }
-    let Some(host) = host_exports() else {
-        return E_NOTIMPL;
-    };
-    unsafe { (host.serialize)(desc, blob, error) }
+    unsafe { sxng_pipeline::serialize_versioned(desc.cast(), blob, error) }.0
 }
 
 #[unsafe(export_name = "D3D12CreateRootSignatureDeserializer")]
