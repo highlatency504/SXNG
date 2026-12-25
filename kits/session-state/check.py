@@ -293,6 +293,27 @@ class SessionStateCheck(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 6)
         self.accepted("session")
 
+    def test_s14_sessions_without_a_deadline_last_until_the_guest_ends(self):
+        self.seed(FIRST, b"unlimited")
+        settings = self.space() / "settings.json"
+        self.accepted("session")
+        settings.write_text(json.dumps({"schemaVersion": 1, "values": {"sessionTimeoutMs": 0}}), encoding="utf-8")
+        config = self.accepted("run")["session"]["config"]["sessionTimeoutMs"]
+        self.assertEqual((config["value"], config["origin"]), (0, "installation"))
+        self.assertNotIn("fallback", config)
+        env = {**os.environ, "SXNG_LAB_VARIANT": "stall"}
+        with subprocess.Popen(
+            self.command("run", FIRST, "--set", "sessionTimeoutMs=0"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+        ) as holder:
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    holder.wait(timeout=9.5)
+            finally:
+                holder.kill()
+                holder.wait(timeout=15)
+        self.accepted("session")
+
     def test_s12_unusable_cache_does_not_stop_the_session(self):
         self.seed(FIRST, b"cache")
         shutil.rmtree(self.space() / "cache/v1")
