@@ -5,6 +5,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use uuid::Uuid;
+
+const LOCK_ATTEMPTS: u32 = 30;
+const LOCK_INTERVAL: Duration = Duration::from_millis(50);
+const SHARING_VIOLATION: i32 = 32;
 
 #[derive(Debug)]
 pub struct LauncherError(pub String);
@@ -28,11 +33,18 @@ impl From<serde_json::Error> for LauncherError {
 }
 pub type Result<T> = std::result::Result<T, LauncherError>;
 
-pub fn data_directory() -> Result<PathBuf> {
-    let path = std::env::var_os("SXNG_DATA_DIRECTORY")
+fn isolated_data() -> Option<PathBuf> {
+    std::env::var_os("SXNG_DATA_DIRECTORY")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let path = match path {
+        .map(PathBuf::from)
+}
+
+pub fn has_isolated_data() -> bool {
+    isolated_data().is_some()
+}
+
+pub fn data_directory() -> Result<PathBuf> {
+    let path = match isolated_data() {
         Some(path) => path,
         None => PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
             LauncherError("No local application data directory is available.".into())
@@ -40,6 +52,10 @@ pub fn data_directory() -> Result<PathBuf> {
         .join("SXNG"),
     };
     Ok(std::path::absolute(path)?)
+}
+
+pub fn installation_directory(root: &Path, id: Uuid) -> PathBuf {
+    root.join("installations").join(id.to_string())
 }
 
 pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -65,34 +81,34 @@ pub(crate) fn write<T: Serialize>(root: &Path, name: &str, value: &T) -> Result<
     Ok(())
 }
 
-pub(crate) fn lock(root: &Path, name: &str) -> Result<File> {
-    fs::create_dir_all(root)?;
-    let path = root.join(name);
+pub(crate) fn open_exclusive(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(0);
+        options.open(path)
     }
-    for attempt in 0..=30 {
-        #[cfg(windows)]
-        let opened = options.open(&path);
-        #[cfg(not(windows))]
-        let opened = options.open(&path).and_then(|file| {
-            file.try_lock().map_err(io::Error::from)?;
-            Ok(file)
-        });
-        match opened {
-            Ok(file) => return Ok(file),
-            Err(error)
-                if (error.raw_os_error() == Some(32)
-                    || error.kind() == io::ErrorKind::WouldBlock)
-                    && attempt < 30 =>
-            {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(error) => return Err(error.into()),
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+}
+
+pub(crate) fn is_shared(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(SHARING_VIOLATION) || error.kind() == io::ErrorKind::WouldBlock
+}
+
+pub(crate) fn lock(root: &Path, name: &str) -> Result<File> {
+    fs::create_dir_all(root)?;
+    let path = root.join(name);
+    for _ in 0..LOCK_ATTEMPTS {
+        match open_exclusive(&path) {
+            Err(error) if is_shared(&error) => thread::sleep(LOCK_INTERVAL),
+            opened => return Ok(opened?),
         }
     }
     Err(LauncherError("The launcher data is busy.".into()))

@@ -446,6 +446,7 @@ checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "serde",
  "windows-link 0.2.1",
 ]
 
@@ -3018,11 +3019,13 @@ name = "sxng-launcher"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "sxng-launcher-core",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
  "uuid",
 ]
 
@@ -3037,6 +3040,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uuid",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -3352,6 +3356,22 @@ dependencies = [
  "thiserror 2.0.24",
  "url",
  "windows",
+ "zbus",
+]
+
+[[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 

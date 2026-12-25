@@ -1,10 +1,12 @@
+use crate::presets::{PresetSettings, Presets};
 use crate::storage::{LauncherError, Result, lock, read, write};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const DOCUMENT: &str = "launcher-title-profiles.json";
+const UNLIMITED: u64 = 0;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,13 +34,20 @@ pub struct TitleProfile {
 }
 
 impl TitleProfile {
-    fn validate(&self) -> Result<()> {
+    fn or(self, base: Self) -> Self {
+        Self {
+            cache_mode: self.cache_mode.or(base.cache_mode),
+            session_timeout_ms: self.session_timeout_ms.or(base.session_timeout_ms),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
         if self
             .session_timeout_ms
-            .is_some_and(|value| !(1000..=600000).contains(&value))
+            .is_some_and(|value| value != UNLIMITED && !(1000..=600000).contains(&value))
         {
             return Err(LauncherError(
-                "Session timeout must be between 1000 and 600000 milliseconds.".into(),
+                "Session timeout must be 0 or between 1000 and 600000 milliseconds.".into(),
             ));
         }
         Ok(())
@@ -54,6 +63,27 @@ impl TitleProfile {
         }
         arguments
     }
+}
+
+impl PresetSettings for TitleProfile {
+    const DOCUMENT: &'static str = "launcher-engine-presets.json";
+    const LOCK: &'static str = "launcher-engine-presets.lock";
+    const FORMAT: &'static str = "sxng-engine-preset";
+
+    fn validate(&self) -> Result<()> {
+        self.check()
+    }
+}
+
+pub fn launch_profile(root: &Path, id: Uuid) -> Result<TitleProfile> {
+    let base = Presets::<TitleProfile>::new(root)
+        .load()?
+        .for_installation(id);
+    let unset = TitleProfile {
+        cache_mode: None,
+        session_timeout_ms: Some(UNLIMITED),
+    };
+    Ok(TitleProfiles::new(root).get(id)?.or(base).or(unset))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,7 +110,7 @@ impl TitleProfiles {
         if id.is_nil() {
             return Err(LauncherError("Invalid installation identity.".into()));
         }
-        profile.validate()?;
+        profile.check()?;
         let _gate = lock(&self.root, "launcher-title-profiles.lock")?;
         let mut document = self.load()?;
         if profile == TitleProfile::default() {
@@ -104,7 +134,7 @@ impl TitleProfiles {
             if id.is_nil() {
                 return Err(LauncherError("Invalid installation identity.".into()));
             }
-            profile.validate()?;
+            profile.check()?;
         }
         Ok(document)
     }

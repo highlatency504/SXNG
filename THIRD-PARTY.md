@@ -31,24 +31,7 @@ The [AMD Address Library](Engine/compat/xg-xs/vendor/addrlib/PROVENANCE.md) is i
 
 ## Windows launcher
 
-| Direct package | Use and terms |
-| --- | --- |
-| [Microsoft.WindowsAppSDK 2.7.2](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2) | WinUI and runtime. See package license.txt and NOTICE.txt, including redistribution requirements for self-contained runtime DLLs. |
-| [Microsoft.Windows.SDK.BuildTools 10.0.28000.3231](https://www.nuget.org/packages/Microsoft.Windows.SDK.BuildTools/10.0.28000.3231) | Build tools, subject to [SDK terms](https://aka.ms/WinSDKLicenseURL). |
-| [Microsoft.Windows.SDK.BuildTools.WinUIAnalyzer 0.8.0](https://www.nuget.org/packages/Microsoft.Windows.SDK.BuildTools.WinUIAnalyzer/0.8.0) | MIT build-time analyzer with PrivateAssets=all. |
-
-The restored development graph also includes the following components.
-
-| Dependency | Terms and scope |
-| --- | --- |
-| Microsoft.WindowsAppSDK.AI, Base, DWrite, Foundation, InteractiveExperiences, ML, Runtime, Search, Widgets and WinUI 2.7.2 | Review the individual SDK component notices and terms, including ML and WinUI. |
-| Microsoft.Web.WebView2 1.0.3719.77 | BSD-3-Clause; LICENSE.txt and NOTICE.txt. |
-| Microsoft.Windows.AI.MachineLearning 2.5.103 | Windows ML Runtime terms and ThirdPartyNotices.txt. |
-| System.Numerics.Tensors 9.0.0 | MIT, LICENSE.TXT and THIRD-PARTY-NOTICES.TXT. |
-| Microsoft.Windows.SDK.NET.Ref 10.0.26100.57 | Microsoft.Windows.SDK.NET.dll and WinRT.Runtime.dll are listed in the [SDK redistributables](https://learn.microsoft.com/en-us/legal/windows-sdk/redist#microsoftwindowssdknetref). |
-| Microsoft.Windows.SDK.BuildTools.MSIX 1.7.251221100 | MSIX build tools, sdk_license.txt and NOTICE.txt. |
-
-Use the restored project.assets.json, executable dependency manifest and actual output manifest to determine package redistribution obligations. See [Windows App SDK deployment](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/self-contained-deploy/deploy-self-contained-apps). The complete runtime notice collection is a release deliverable.
+The [launcher inventory](UI/SXNG.Tauri/THIRD-PARTY.md) lists its Rust and npm components, fonts and icons with their locked versions and licenses. The complete runtime notice collection is a release deliverable.
 
 ## Artwork
 

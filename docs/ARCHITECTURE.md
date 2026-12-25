@@ -22,7 +22,6 @@ flowchart TD
 | `UI/SXNG.Tauri/src` | Library and session presentation, user preferences and navigation. |
 | `UI/SXNG.Tauri/core` | Local catalog, preferences and runner supervision. |
 | `UI/SXNG.Tauri/src-tauri` | Local native window and typed IPC. |
-| `UI/SXNG.Library` and `UI/SXNG.Launcher` | Existing WinUI client and catalog backend during integration. |
 | `Engine/src` | Read-only PE parsing and reusable engine contracts. |
 | `sxng-runner` | Native guest loading, protocol negotiation, diagnostics and resource teardown. |
 | `Engine/compat` | Guest ABI validation, translation and ownership of host resources. |
