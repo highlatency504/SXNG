@@ -752,13 +752,13 @@ class XboxDeviceCheck(unittest.TestCase):
             _fields_ = [("destination", U64), ("count", U32), ("ranges", c.POINTER(MappingRange))]
 
         memory.XMEM = self.modules[0]
-        source, destination = (memory.reserve_graphics(3) for _ in range(2))
-        frames = memory.physical_frames(3)
+        source, destination = (memory.reserve_graphics(6) for _ in range(2))
+        frames = memory.physical_frames(6)
         self.addCleanup(memory.release_frames, frames)
         for base in (source, destination):
-            self.addCleanup(memory.release_placeholder, base, 3)
-            self.addCleanup(memory.map_frames, base, 3)
-        self.assertEqual(memory.map_frames(source, 3, frames), source)
+            self.addCleanup(memory.release_placeholder, base, 6)
+            self.addCleanup(memory.map_frames, base, 6)
+        self.assertEqual(memory.map_frames(source, 6, frames), source)
         c.memmove(source + PAGE_BYTES, b"left", 4)
         c.memmove(source + 2 * PAGE_BYTES, b"right", 5)
 
@@ -792,7 +792,7 @@ class XboxDeviceCheck(unittest.TestCase):
         self.assertEqual(method(done, 9, HR, U64, PTR)(done, 1, event), OK)
         self.assertEqual(method(queue, 17, HR, PTR, U64)(queue, gate, 1), OK)
         try:
-            copy(queue, 1, c.byref(batch), source, 3, 0)
+            copy(queue, 1, c.byref(batch), source, 6, 0)
             ranges[0].first = 0
             execute(queue, 1, command_array)
             self.assertEqual(method(first, 8, HR)(first), INVALID_ARGUMENT)
@@ -815,6 +815,35 @@ class XboxDeviceCheck(unittest.TestCase):
         for allocator in (first, second):
             self.assertEqual(method(allocator, 8, HR)(allocator), OK)
         self.assertNotEqual(memory.validate_range(destination + 2 * PAGE_BYTES, PAGE_BYTES, mapped=True), 0)
+
+        seed = (memory.SIZE_T * 4)(*frames[2:6])
+        seed_address = destination + 2 * PAGE_BYTES
+        self.assertEqual(memory.map_frames(seed_address, 4, seed), seed_address)
+        c.memmove(source + 3 * PAGE_BYTES, b"single", 6)
+        c.memmove(source + 4 * PAGE_BYTES, b"clear", 5)
+        c.memmove(source + 5 * PAGE_BYTES, b"keep", 4)
+        ranges = (MappingRange * 4)(
+            MappingRange(0, 1, 2),
+            MappingRange(1, 3, 2),
+            MappingRange(2, 0xFFFFFFFF, 1),
+            MappingRange(3, 0xFFFFFFFF, 1),
+        )
+        batch = MappingBatch(destination, len(ranges), ranges)
+        self.assertEqual(method(done, 9, HR, U64, PTR)(done, 2, event), OK)
+        copy(queue, 1, c.byref(batch), source, 6, 0)
+        self.assertEqual(method(queue, 16, HR, PTR, U64)(queue, done, 2), OK)
+        self.assertEqual(wait_event(event, 5000), 0)
+
+        self.assertEqual(c.string_at(destination, 4), b"left")
+        self.assertEqual(c.string_at(destination + PAGE_BYTES, 5), b"right")
+        self.assertEqual(c.string_at(destination + 2 * PAGE_BYTES, 6), b"single")
+        c.memmove(destination + 2 * PAGE_BYTES, b"shared", 6)
+        self.assertEqual(c.string_at(source + 3 * PAGE_BYTES, 6), b"shared")
+        self.assertEqual(c.string_at(destination + 3 * PAGE_BYTES, 6), b"shared")
+        self.assertNotEqual(memory.validate_range(destination + 4 * PAGE_BYTES, PAGE_BYTES, mapped=True), 0)
+        self.assertEqual(memory.validate_range(destination + 4 * PAGE_BYTES, PAGE_BYTES, mapped=False), 0)
+        self.assertEqual(c.string_at(source + 4 * PAGE_BYTES, 5), b"clear")
+        self.assertEqual(c.string_at(destination + 5 * PAGE_BYTES, 4), b"keep")
 
     def test_guest_fence_events_survive_queue_release_and_rewind(self):
         device = self.own(make_device(self.create))
