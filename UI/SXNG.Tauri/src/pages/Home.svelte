@@ -16,7 +16,28 @@
 
   const SHELF = 6;
   const t = app.t;
-  let shelf = $derived(app.sorted("recent").slice(0, SHELF));
+  let shelves = $derived(
+    app.recent.length
+      ? [
+          {
+            title: t("Seguir jugando", "Keep playing"),
+            games: app.recent.slice(0, SHELF),
+          },
+          {
+            title: t("Por estrenar", "Not played yet"),
+            games: app
+              .sorted("added")
+              .filter((game) => !app.played(game))
+              .slice(0, SHELF),
+          },
+        ].filter((shelf) => shelf.games.length)
+      : [
+          {
+            title: t("Tus títulos", "Your titles"),
+            games: app.sorted("added").slice(0, SHELF),
+          },
+        ],
+  );
   let featured = $derived(app.featured);
   let activity = $derived(featured && app.activity[featured.Id]);
   let latest = $derived(app.finished.slice(0, 4));
@@ -77,26 +98,30 @@
     </div>
   </section>
 
-  <section class="shelf">
-    <div class="section-header">
-      <h2>
-        {app.recent.length
-          ? t("Seguir jugando", "Keep playing")
-          : t("Tus títulos", "Your titles")}
-      </h2>
-      <button class="link" onclick={() => app.open("library")}
-        >{t("Ver biblioteca", "View library")}<Icon
-          name="chevron"
-          size={15}
-        /></button
-      >
-    </div>
-    <div class="cards">
-      {#each shelf as game (game.Id)}
-        <GameCard {game} landscape onfocus={() => (app.highlighted = game.Id)} />
-      {/each}
-    </div>
-  </section>
+  {#each shelves as shelf, index (shelf.title)}
+    <section class="shelf">
+      <div class="section-header">
+        <h2>{shelf.title}</h2>
+        {#if index === 0}
+          <button class="link" onclick={() => app.open("library")}
+            >{t("Ver biblioteca", "View library")}<Icon
+              name="chevron"
+              size={15}
+            /></button
+          >
+        {/if}
+      </div>
+      <div class="cards">
+        {#each shelf.games as game (game.Id)}
+          <GameCard
+            {game}
+            landscape
+            onfocus={() => (app.highlighted = game.Id)}
+          />
+        {/each}
+      </div>
+    </section>
+  {/each}
 
   {#if app.finished.length}
     <div class="columns">
@@ -162,6 +187,9 @@
     color: #d3dce1;
   }
   .shelf {
+    margin-top: 2.4rem;
+  }
+  .hero + .shelf {
     margin-top: 3rem;
   }
   .cards {
@@ -192,7 +220,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  @media (max-width: 1240px) {
+  @container page (max-width: 82rem) {
     .cards {
       grid-template-columns: repeat(4, minmax(0, 1fr));
     }
@@ -203,7 +231,7 @@
       grid-template-columns: minmax(0, 1fr);
     }
   }
-  @media (max-width: 860px) {
+  @container page (max-width: 57rem) {
     .cards {
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }

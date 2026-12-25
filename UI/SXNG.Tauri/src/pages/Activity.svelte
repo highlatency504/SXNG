@@ -1,5 +1,7 @@
 <script lang="ts">
   import { app } from "../store.svelte";
+  import { limitLabel } from "../engine";
+  import { exitCode, failure } from "../failure";
   import { day, duration, sessionSeconds, startOfDay, time } from "../format";
   import Artwork from "../components/Artwork.svelte";
   import Icon from "../components/Icon.svelte";
@@ -68,7 +70,9 @@
   >
 </header>
 {#if app.storageError}<div class="notice" role="alert">
-    <Icon name="warning" /><span class="selectable">{app.storageError}</span>
+    <Icon name="warning" /><span class="selectable"
+      >{app.describe(app.storageError)}</span
+    >
   </div>{/if}
 
 <div class="summary">
@@ -119,23 +123,22 @@
           <Icon name="chevron" size={15} />
         </summary>
         <div class="detail">
-          {#if session.detail}<p class="selectable failure">
+          {const cause = $derived(failure(session)?.message)}
+          {#if app.explain(session)}<p class="selectable failure">
               {app.explain(session)}
-            </p>
-            {#if app.explain(session) !== session.detail}<p
-                class="selectable raw"
-              >
-                {session.detail}
-              </p>{/if}{/if}
+            </p>{/if}
+          {#if cause && cause !== app.explain(session)}<p class="selectable raw">
+              {cause}
+            </p>{/if}
           <dl>
             {#if session.guestExitCode !== null}<div>
                 <dt>{t("Código de salida", "Exit code")}</dt>
-                <dd class="selectable">{session.guestExitCode}</dd>
+                <dd class="selectable">{exitCode(session.guestExitCode)}</dd>
               </div>{/if}
             {#if session.effectiveProfile}<div>
                 <dt>{t("Límite de sesión", "Session limit")}</dt>
                 <dd>
-                  {session.effectiveProfile.sessionTimeoutMs.value / 1000} s
+                  {limitLabel(session.effectiveProfile.sessionTimeoutMs.value)}
                 </dd>
               </div>{/if}
             <div>
@@ -284,7 +287,7 @@
     font-size: 0.86rem;
     color: var(--text-3);
   }
-  @media (max-width: 1020px) {
+  @container page (max-width: 68rem) {
     .summary {
       grid-template-columns: minmax(0, 1fr);
     }

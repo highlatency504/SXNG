@@ -6,6 +6,7 @@
   import type { Game } from "../types";
   let { game }: { game: Game } = $props();
   const t = app.t;
+  let trust = $state(false);
 </script>
 
 <Dialog
@@ -23,6 +24,10 @@
         "The engine is experimental and runs the program with your account permissions. Only start local software you trust.",
       )}
     </p>
+    <label>
+      <input type="checkbox" bind:checked={trust} />
+      {t("No volver a preguntar en este título", "Do not ask again for this title")}
+    </label>
     <div class="actions">
       <button class="button ghost" onclick={() => (app.launching = null)}
         >{t("Cancelar", "Cancel")}</button
@@ -31,7 +36,7 @@
         class="button primary"
         data-initial
         disabled={!app.canLaunch(game)}
-        onclick={() => app.launch(game)}
+        onclick={() => app.launch(game, trust)}
         ><Icon name="play" size={16} />{t("Iniciar", "Start")}</button
       >
     </div>
@@ -48,8 +53,15 @@
   .copy {
     padding: 0.4rem 1.6rem 1.5rem;
   }
+  label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 1.4rem;
+    cursor: pointer;
+  }
   p {
-    margin: 0.7rem 0 1.5rem;
+    margin: 0.7rem 0 1rem;
     color: var(--text-2);
     line-height: 1.55;
   }

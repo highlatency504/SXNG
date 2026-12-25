@@ -105,42 +105,44 @@
           >
         {/each}
       </div>
-      <label class="filter">
-        <Icon name="search" size={16} />
-        <input
-          type="search"
-          aria-label={t("Filtrar por nombre", "Filter by name")}
-          placeholder={t("Filtrar por nombre", "Filter by name")}
-          spellcheck="false"
-          bind:value={memory.query}
-        />
-      </label>
-      <select
-        aria-label={t("Ordenar por", "Sort by")}
-        value={app.preferences.LibrarySort}
-        onchange={(event) =>
-          void app.save({
-            LibrarySort: event.currentTarget.value as LibrarySort,
-          })}
-      >
-        <option value="recent">{t("Jugados hace poco", "Recently played")}</option>
-        <option value="title">{t("Nombre", "Name")}</option>
-        <option value="added">{t("Añadidos hace poco", "Recently added")}</option>
-        <option value="playtime">{t("Tiempo de juego", "Play time")}</option>
-      </select>
-      <div class="segmented" role="group" aria-label={t("Vista", "View")}>
-        <button
-          aria-label={t("Cuadrícula", "Grid")}
-          aria-pressed={!list}
-          onclick={() => void app.save({ LibraryView: "grid" })}
-          ><Icon name="grid" size={16} /></button
+      <div class="find">
+        <label class="filter">
+          <Icon name="search" size={16} />
+          <input
+            type="search"
+            aria-label={t("Filtrar por nombre", "Filter by name")}
+            placeholder={t("Filtrar por nombre", "Filter by name")}
+            spellcheck="false"
+            bind:value={memory.query}
+          />
+        </label>
+        <select
+          aria-label={t("Ordenar por", "Sort by")}
+          value={app.preferences.LibrarySort}
+          onchange={(event) =>
+            void app.save({
+              LibrarySort: event.currentTarget.value as LibrarySort,
+            })}
         >
-        <button
-          aria-label={t("Lista", "List")}
-          aria-pressed={list}
-          onclick={() => void app.save({ LibraryView: "list" })}
-          ><Icon name="list" size={16} /></button
-        >
+          <option value="recent">{t("Jugados hace poco", "Recently played")}</option>
+          <option value="title">{t("Nombre", "Name")}</option>
+          <option value="added">{t("Añadidos hace poco", "Recently added")}</option>
+          <option value="playtime">{t("Tiempo de juego", "Play time")}</option>
+        </select>
+        <div class="segmented" role="group" aria-label={t("Vista", "View")}>
+          <button
+            aria-label={t("Cuadrícula", "Grid")}
+            aria-pressed={!list}
+            onclick={() => void app.save({ LibraryView: "grid" })}
+            ><Icon name="grid" size={16} /></button
+          >
+          <button
+            aria-label={t("Lista", "List")}
+            aria-pressed={list}
+            onclick={() => void app.save({ LibraryView: "list" })}
+            ><Icon name="list" size={16} /></button
+          >
+        </div>
       </div>
     </div>
   </div>
@@ -230,6 +232,17 @@
     flex-wrap: wrap;
     gap: 0.7rem;
   }
+  .find {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex: 1 1 31rem;
+    gap: 0.7rem;
+    min-width: 0;
+  }
+  .find > :not(.filter) {
+    flex-shrink: 0;
+  }
   .count {
     color: var(--text-3);
     font-variant-numeric: tabular-nums;
@@ -239,9 +252,9 @@
     align-items: center;
     gap: 0.6rem;
     flex: 1 1 11rem;
+    min-width: 0;
     max-width: 19rem;
     height: 2.5rem;
-    margin-left: auto;
     padding: 0 0.8rem;
     border: 1px solid var(--line-2);
     border-radius: 0.6rem;
@@ -259,9 +272,8 @@
     background: transparent;
     color: var(--text);
   }
-  @container (max-width: 52rem) {
+  @container (max-width: 64rem) {
     .filter {
-      flex-basis: 22rem;
       max-width: none;
     }
   }

@@ -82,7 +82,7 @@
     width: 2vw;
     opacity: 0.22;
   }
-  @media (max-width: 1020px) {
+  @container page (max-width: 68rem) {
     .slashes {
       opacity: 0.35;
     }

@@ -59,12 +59,13 @@ export function day(value: string) {
   const days = daysAgo(value);
   if (days === 0) return app.t("Hoy", "Today");
   if (days === 1) return app.t("Ayer", "Yesterday");
-  return new Date(value).toLocaleDateString(app.preferences.Language, {
+  const label = new Date(value).toLocaleDateString(app.preferences.Language, {
     weekday: days < 7 ? "long" : undefined,
     day: "numeric",
     month: "long",
     year: days > 300 ? "numeric" : undefined,
   });
+  return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
 export function shortDay(value: string) {

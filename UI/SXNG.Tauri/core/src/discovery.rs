@@ -251,6 +251,7 @@ fn candidate(
         artwork_path: None,
         imported_at: Utc::now().to_rfc3339(),
         is_favorite: false,
+        is_trusted: false,
         artwork: Some(
             manifest
                 .map(|entry| artwork(root, entry))

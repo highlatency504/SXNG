@@ -9,6 +9,12 @@ export function cacheLabel(mode: CacheMode) {
   }[mode];
 }
 
+export function limitLabel(milliseconds: number | null | undefined) {
+  return milliseconds
+    ? `${seconds(milliseconds)} s`
+    : app.t("Sin límite", "No limit");
+}
+
 export function seconds(milliseconds: number) {
   return (milliseconds / 1000).toLocaleString(app.preferences.Language, {
     maximumFractionDigits: 3,

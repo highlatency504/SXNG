@@ -29,11 +29,18 @@ impl From<serde_json::Error> for LauncherError {
 }
 pub type Result<T> = std::result::Result<T, LauncherError>;
 
-pub fn data_directory() -> Result<PathBuf> {
-    let path = std::env::var_os("SXNG_DATA_DIRECTORY")
+fn isolated_data() -> Option<PathBuf> {
+    std::env::var_os("SXNG_DATA_DIRECTORY")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let path = match path {
+        .map(PathBuf::from)
+}
+
+pub fn has_isolated_data() -> bool {
+    isolated_data().is_some()
+}
+
+pub fn data_directory() -> Result<PathBuf> {
+    let path = match isolated_data() {
         Some(path) => path,
         None => PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
             LauncherError("No local application data directory is available.".into())

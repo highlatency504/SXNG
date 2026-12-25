@@ -265,7 +265,7 @@
   .panel .actions {
     margin-top: 0.7rem;
   }
-  @media (max-width: 1100px) {
+  @container page (max-width: 73rem) {
     .columns {
       grid-template-columns: minmax(0, 1fr);
     }

@@ -41,7 +41,7 @@ The installation GUID identifies the space. The SHA-256 of the executable identi
 | Key | Type and range | Default | Use |
 | --- | --- | --- | --- |
 | `cacheMode` | `readWrite`, `readOnly` or `off` | `readWrite` | Access to the conversion cache |
-| `sessionTimeoutMs` | Integer from 1,000 to 600,000 | 8,000 | Total deadline of an EXE guest |
+| `sessionTimeoutMs` | Integer from 1,000 to 600,000, or 0 | 8,000 | Total deadline of an EXE guest. With 0 the session lasts until the guest ends |
 
 - `settings.json` contains `schemaVersion` 1 and a `values` object. A value with the wrong type or range keeps the previous layer and records the reason. Unknown keys inside `values` are listed in `ignored`. The last occurrence of a repeated key applies. An unreadable document, another schema version or any other top-level field stops the session, and the file is preserved.
 - On the command line, an unknown key, an invalid value or a repeated key is an argument error, reported before any file is touched.
@@ -95,5 +95,5 @@ sxng-runner link <image>
 | 6 | `input` | Unreadable or invalid input profile, reported before the data directory is touched |
 | 13 | `busy` | The installation already has an open session |
 
-See [verification](VERIFICATION.md#sessions-and-cache) for the acceptance cases. State case S13 covers configuration rejection before first publication and during an update. The cache and space cases also verify managed directory containment, preservation of unrelated staging files and lock ownership during pending preparation.
+See [verification](VERIFICATION.md#sessions-and-cache) for the acceptance cases. State case S13 covers configuration rejection before first publication and during an update, and S14 covers sessions without a deadline. The cache and space cases also verify managed directory containment, preservation of unrelated staging files and lock ownership during pending preparation.
 Product CI runs the State suite against the checked-out lab when the session module is present. Integrate the matching laboratory change first so the product check always exercises its session and cache contracts.

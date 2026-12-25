@@ -1,8 +1,10 @@
 use crate::storage::{Result, lock, read, write};
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::Path;
 
 const DOCUMENT: &str = "launcher-settings.json";
+const REJECTED: &str = "launcher-settings.rejected.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -66,6 +68,19 @@ pub fn load_preferences(root: &Path) -> Result<Preferences> {
     Ok(read::<Preferences>(&root.join(DOCUMENT))?
         .unwrap_or_default()
         .normalized())
+}
+
+pub fn recover_preferences(root: &Path) -> (Preferences, Option<String>) {
+    match load_preferences(root) {
+        Ok(preferences) => (preferences, None),
+        Err(error) => {
+            let reason = match fs::rename(root.join(DOCUMENT), root.join(REJECTED)) {
+                Ok(()) => error.to_string(),
+                Err(blocked) => format!("{error} {blocked}"),
+            };
+            (Preferences::default(), Some(reason))
+        }
+    }
 }
 
 pub fn save_preferences(root: &Path, preferences: Preferences) -> Result<Preferences> {

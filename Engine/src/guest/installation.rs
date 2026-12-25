@@ -84,7 +84,7 @@ impl Prepared {
         self.space.saves()
     }
 
-    pub(crate) fn time_limit(&self) -> Duration {
+    pub(crate) fn time_limit(&self) -> Option<Duration> {
         self.config.session_timeout.value
     }
 

@@ -238,6 +238,7 @@
     background: var(--ink-1);
   }
   main {
+    container: page / inline-size;
     grid-area: top / top / main / main;
     position: relative;
     z-index: 1;

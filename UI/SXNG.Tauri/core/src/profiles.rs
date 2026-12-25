@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const DOCUMENT: &str = "launcher-title-profiles.json";
+const UNLIMITED: u64 = 0;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,10 +44,10 @@ impl TitleProfile {
     fn check(&self) -> Result<()> {
         if self
             .session_timeout_ms
-            .is_some_and(|value| !(1000..=600000).contains(&value))
+            .is_some_and(|value| value != UNLIMITED && !(1000..=600000).contains(&value))
         {
             return Err(LauncherError(
-                "Session timeout must be between 1000 and 600000 milliseconds.".into(),
+                "Session timeout must be 0 or between 1000 and 600000 milliseconds.".into(),
             ));
         }
         Ok(())
@@ -78,7 +79,11 @@ pub fn launch_profile(root: &Path, id: Uuid) -> Result<TitleProfile> {
     let base = Presets::<TitleProfile>::new(root)
         .load()?
         .for_installation(id);
-    Ok(TitleProfiles::new(root).get(id)?.or(base))
+    let unset = TitleProfile {
+        cache_mode: None,
+        session_timeout_ms: Some(UNLIMITED),
+    };
+    Ok(TitleProfiles::new(root).get(id)?.or(base).or(unset))
 }
 
 #[derive(Deserialize, Serialize)]

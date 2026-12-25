@@ -49,6 +49,8 @@ export const api = {
   system: () => invoke<SystemInfo>("system_info"),
   favorite: (id: string, enabled: boolean) =>
     invoke<Game[]>("favorite", { id, enabled }),
+  trust: (id: string, enabled: boolean) =>
+    invoke<Game[]>("trust", { id, enabled }),
   artwork: (id: string, landscape = false) =>
     invoke<string | null>("artwork", { id, landscape }),
   inspect: (id: string) => invoke<Inspection>("inspect_game", { id }),
@@ -57,10 +59,14 @@ export const api = {
     invoke<TitleProfile>("save_title_profile", { id, profile }),
   resolveProfile: (id: string) =>
     invoke<EffectiveProfile>("resolve_title_profile", { id }),
-  start: (id: string, onUpdate: (session: Session) => void) => {
+  start: (
+    id: string,
+    confirmed: boolean,
+    onUpdate: (session: Session) => void,
+  ) => {
     const updates = new Channel<Session>();
     updates.onmessage = onUpdate;
-    return invoke<Session>("start_session", { id, confirmed: true, updates });
+    return invoke<Session>("start_session", { id, confirmed, updates });
   },
   cancel: (id: string) => invoke<void>("cancel_session", { id }),
   sessions: () => invoke<Sessions>("sessions"),
