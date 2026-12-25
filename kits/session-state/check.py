@@ -222,7 +222,7 @@ class SessionStateCheck(unittest.TestCase):
         self.assertEqual((config["cacheMode"]["value"], config["cacheMode"]["origin"]), ("off", "commandLine"))
         self.assertEqual((config["sessionTimeoutMs"]["value"], config["sessionTimeoutMs"]["origin"]), (9000, "commandLine"))
         self.assertEqual(settings.read_bytes(), original)
-        for value in ("8000", 8000.5, -1, 0, 600001, None, True, [8000], 1e300):
+        for value in ("8000", 8000.5, -1, 999, 600001, None, True, [8000], 1e300):
             with self.subTest(value=value):
                 settings.write_text(json.dumps({"schemaVersion": 1, "values": {"sessionTimeoutMs": value}}), encoding="utf-8")
                 config = self.accepted("session")["session"]["config"]["sessionTimeoutMs"]
