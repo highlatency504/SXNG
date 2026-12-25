@@ -1,3 +1,5 @@
+mod deferred;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, Weak},
@@ -32,6 +34,7 @@ use super::{
     fence::FenceValues,
     writeback::{self, PendingWrite, Shadow, Transfers},
 };
+use deferred::Action;
 
 pub(super) fn kind(native: D3D12_COMMAND_LIST_TYPE) -> Option<QueueKind> {
     match native {
@@ -74,13 +77,15 @@ impl Drop for WakeEvent {
 }
 
 struct NativeQueue {
-    _host: ID3D12CommandQueue,
+    host: ID3D12CommandQueue,
     native_kind: D3D12_COMMAND_LIST_TYPE,
     kind: QueueKind,
     completion: ID3D12Fence,
     signal_completion: ID3D12Fence,
     signal_serial: u64,
     signals: VecDeque<PendingSignal>,
+    actions: VecDeque<Action>,
+    presenting: bool,
     submitted: u64,
     observed: u64,
     retired: bool,
@@ -108,6 +113,7 @@ pub(super) struct Runtime {
     ready_flights: Vec<Flight>,
     unobserved_flights: usize,
     retired_allocators: BTreeSet<AllocatorId>,
+    retired_lists: BTreeSet<ListId>,
     failed: Option<i32>,
     stopping: bool,
 }
@@ -135,6 +141,7 @@ impl Commands {
                     ready_flights: Vec::new(),
                     unobserved_flights: 0,
                     retired_allocators: BTreeSet::new(),
+                    retired_lists: BTreeSet::new(),
                     failed: None,
                     stopping: false,
                 }),
@@ -146,7 +153,7 @@ impl Commands {
 
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, Runtime>, i32> {
         let mut state = self.shared.state.lock().map_err(|_| E_FAIL)?;
-        state.poll();
+        state.poll(self.signal_event());
         match state.failed {
             Some(error) => Err(error),
             None => Ok(state),
@@ -158,7 +165,7 @@ impl Commands {
             if let Some(queue) = state.queues.get_mut(&id) {
                 queue.retired = true;
             }
-            state.poll();
+            state.poll(self.signal_event());
         }
         self.shared.wake.wake();
     }
@@ -166,16 +173,31 @@ impl Commands {
     pub(super) fn retired_allocator(&self, id: AllocatorId) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.retired_allocators.insert(id);
-            state.poll();
+            state.poll(self.signal_event());
         }
         self.shared.wake.wake();
     }
 
-    pub(super) fn retired_list(&self, id: ListId) {
+    pub(super) fn retired_lists(&self, lists: impl Iterator<Item = ListId>) {
         if let Ok(mut state) = self.shared.state.lock() {
-            let _ = state.tracker.release_list(id);
-            state.poll();
+            for id in lists {
+                if state.list_queued(id) {
+                    state.retired_lists.insert(id);
+                } else {
+                    let _ = state.tracker.release_list(id);
+                }
+            }
+            state.poll(self.signal_event());
         }
+    }
+
+    pub(super) fn finished_present(&self, id: QueueId) {
+        if let Ok(mut state) = self.shared.state.lock()
+            && let Some(queue) = state.queues.get_mut(&id)
+        {
+            queue.presenting = false;
+        }
+        self.wake();
     }
 
     pub(super) fn start_worker(&self) -> Result<(), i32> {
@@ -216,7 +238,7 @@ impl Drop for Commands {
     fn drop(&mut self) {
         let idle = self.shared.state.lock().is_ok_and(|mut state| {
             state.stopping = true;
-            state.poll();
+            state.poll(self.signal_event());
             !state.pending()
         });
         self.shared.wake.wake();
@@ -236,7 +258,7 @@ impl Shared {
                 let Ok(mut state) = self.state.lock() else {
                     return;
                 };
-                state.poll();
+                state.poll(self.wake.handle());
                 let pending = state.pending();
                 if (state.stopping && !pending)
                     || (state.failed.is_some()
@@ -254,10 +276,11 @@ impl Shared {
 impl Runtime {
     fn pending(&self) -> bool {
         !self.ready_flights.is_empty()
-            || self
-                .queues
-                .values()
-                .any(|queue| queue.observed < queue.submitted || !queue.signals.is_empty())
+            || self.queues.values().any(|queue| {
+                queue.observed < queue.submitted
+                    || !queue.signals.is_empty()
+                    || !queue.actions.is_empty()
+            })
     }
 
     pub(super) fn register_queue(
@@ -274,13 +297,15 @@ impl Runtime {
         self.queues.insert(
             id,
             NativeQueue {
-                _host: native.clone(),
+                host: native.clone(),
                 native_kind: unsafe { native.GetDesc() }.Type,
                 kind,
                 completion,
                 signal_completion,
                 signal_serial: 0,
                 signals: VecDeque::new(),
+                actions: VecDeque::new(),
+                presenting: false,
                 submitted: 0,
                 observed: 0,
                 retired: false,
@@ -295,7 +320,7 @@ impl Runtime {
         Ok(shadow)
     }
 
-    pub(super) fn signal(
+    fn submit_signal(
         &mut self,
         id: QueueId,
         host: &ID3D12CommandQueue,
@@ -318,7 +343,6 @@ impl Runtime {
             self.failed = Some(error.code().0);
             return Err(error.code().0);
         }
-        fence.queued();
         queue.signals.push_back(PendingSignal {
             marker,
             point,
@@ -330,7 +354,7 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn wait(
+    fn submit_wait(
         &mut self,
         id: QueueId,
         host: &ID3D12CommandQueue,
@@ -339,13 +363,6 @@ impl Runtime {
     ) -> Result<(), i32> {
         fence.status()?;
         let completed = unsafe { fence.gpu.GetCompletedValue() };
-        if completed >= value {
-            self.poll();
-            if let Some(error) = self.failed {
-                return Err(error);
-            }
-            fence.status()?;
-        }
         let mut dependency = None;
         let mut producer = None;
         let mut publication_needed = false;
@@ -392,7 +409,7 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn execute(
+    fn submit_lists(
         &mut self,
         id: QueueId,
         host: &ID3D12CommandQueue,
@@ -407,9 +424,19 @@ impl Runtime {
                 return Err(E_INVALIDARG);
             }
         }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(lists.iter().map(|list| list.value_writes.len()).sum())
+            .map_err(|_| E_OUTOFMEMORY)?;
+        values.extend(
+            lists
+                .iter()
+                .flat_map(|list| list.value_writes.iter().cloned()),
+        );
         let plans = writeback::plan(
             lists.iter().flat_map(SubmissionList::shadow_uses),
             lists.iter().flat_map(SubmissionList::staged_reads),
+            &values,
             &self.pending_writes,
         )?;
         let mut transfers = Some(Transfers::prepare(
@@ -418,6 +445,7 @@ impl Runtime {
             native_kind,
             kind,
             plans,
+            values,
         )?);
         let result = self.submit_batch(id, host, lists, event, &mut transfers);
         if let Some(mut unused) = transfers {
@@ -468,8 +496,8 @@ impl Runtime {
             .tracker
             .prepare_with_readbacks(id, &ids, &copies)
             .map_err(hresult)?;
-        if !copies.is_empty() {
-            prepared.require_publication().map_err(hresult)?;
+        if staging.write_count() != 0 {
+            prepared.require_host_publication().map_err(hresult)?;
         }
         staging.record_tail(
             &self.host,
@@ -504,7 +532,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, event: HANDLE) {
         let tracker = &mut self.tracker;
         let mut failure = None;
         for (&id, queue) in &mut self.queues {
@@ -571,8 +599,18 @@ impl Runtime {
                 signal.fence.retire(result);
             }
         }
+        self.advance_queues(event);
+        let queues = &self.queues;
+        let tracker = &mut self.tracker;
+        self.retired_lists.retain(|&id| {
+            deferred::lists(queues).any(|list| list.id == id) || tracker.release_list(id).is_err()
+        });
         self.queues.retain(|&id, queue| {
-            !queue.retired || !queue.signals.is_empty() || tracker.release_queue(id).is_err()
+            !queue.retired
+                || queue.presenting
+                || !queue.signals.is_empty()
+                || !queue.actions.is_empty()
+                || tracker.release_queue(id).is_err()
         });
         self.retired_allocators
             .retain(|&id| tracker.release_allocator(id).is_err());
