@@ -68,7 +68,6 @@ The engine separates guest ABI, session ownership and native host resources. Rea
 | PowerShell 7 | Unified development commands |
 | Node.js 24 and pnpm 10.7.0 | Tauri launcher frontend |
 | WebView2 runtime | Windows launcher window |
-| .NET 10 SDK | Existing WinUI integration checks |
 | Rustup and MSVC x64 C++ Build Tools with Windows SDK | Rust engine and native guest fixtures. The toolchain is pinned in `Engine/rust-toolchain.toml`. |
 | Python 3 | Laboratory tests |
 
@@ -79,25 +78,21 @@ git clone https://github.com/highlatency504/SXNG.git
 Set-Location SXNG
 git rev-parse --show-object-format
 ./dev.ps1 status
-./UI/SXNG.Tauri/dev.ps1 build -Profile Release
+./dev.ps1 build -Area Launcher -Profile Release
 ./UI/SXNG.Tauri/target/x86_64-pc-windows-msvc/release/sxng-launcher.exe
 ```
 
-The first build resolves the pinned Rust and frontend dependencies. Subsequent builds reuse that checkout's intermediate files. The shared `dev.ps1` still supports engine and existing WinUI builds during the launcher integration.
+The first build resolves the pinned Rust and frontend dependencies. Subsequent builds reuse that checkout's intermediate files. The launcher build includes the engine runner and its compatibility modules.
 
 ### Verify and reproduce
-
-```powershell
-./dev.ps1 verify
-```
 
 The separate [lab branch](https://github.com/highlatency504/SXNG/tree/lab) contains the synthetic test sources and reproducible recipes. From the product root, clone it once into the sibling directory if you have no existing lab checkout:
 
 ```powershell
 git clone --branch lab --single-branch https://github.com/highlatency504/SXNG.git ../SXNG-Lab
+./dev.ps1 verify
 ./dev.ps1 verify -Area Engine -Profile Release -Suite Guest
-./dev.ps1 verify -Area Launcher -Suite Library
-./UI/SXNG.Tauri/dev.ps1 verify -LabRoot ../SXNG-Lab
+./dev.ps1 verify -Area Launcher
 ./dev.ps1 verify -Suite Metadata
 ```
 
