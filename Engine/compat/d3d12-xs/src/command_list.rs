@@ -705,13 +705,13 @@ impl Recording {
         kind: D3D12_COMMAND_LIST_TYPE,
         next: &AllocatorRef,
     ) -> Result<(), i32> {
-        let mut commands = if self.native.id.is_some() {
+        let mut runtime = if self.native.id.is_some() {
             Some(device.commands.lock()?)
         } else {
             None
         };
         let tracked = self.native.id.zip(next.id());
-        if let (Some(commands), Some((id, next_id))) = (&mut commands, tracked) {
+        if let (Some(commands), Some((id, next_id))) = (&mut runtime, tracked) {
             commands
                 .tracker
                 .can_reset_list(id, next_id)
@@ -725,6 +725,7 @@ impl Recording {
                 for id in self.segments().filter_map(|segment| segment.id) {
                     commands.retire_list(id);
                 }
+                drop(runtime);
                 self.native = fresh;
                 return Ok(());
             }
@@ -736,7 +737,7 @@ impl Recording {
                 .Reset(next.host(), None::<&ID3D12PipelineState>)
         }
         .map_err(|error| error.code().0)?;
-        if let (Some(commands), Some((id, next_id))) = (&mut commands, tracked) {
+        if let (Some(commands), Some((id, next_id))) = (&mut runtime, tracked) {
             commands
                 .tracker
                 .reset_list(id, next_id)
@@ -745,6 +746,7 @@ impl Recording {
                 commands.retire_list(id);
             }
         }
+        drop(runtime);
         self.native.clear();
         self.native.split_allocator = None;
         self.native.wait_before = None;
