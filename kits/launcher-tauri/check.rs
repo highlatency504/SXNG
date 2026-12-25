@@ -6,10 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 use sxng_launcher_core::{
-    BASE_PRESET, CacheMode, ControlSettings, FolderStore, KeyTarget, Library, PadButton,
-    Preferences, PresetAction, Presets, Runner, Session, SessionPhase, SessionSupervisor,
-    StickCurve, TitleProfile, TitleProfiles, launch_profile, load_preferences, recover_preferences, save_preferences,
-    system_info,
+    BASE_PRESET, Backups, CacheMode, ControlSettings, FolderStore, GameInstallation, KeyTarget,
+    Library, PadButton, Preferences, PresetAction, Presets, Runner, Session, SessionPhase,
+    SessionSupervisor, StickCurve, StorageArea, TitleProfile, TitleProfiles, clear_storage,
+    installation_directory, launch_profile, load_preferences, recover_preferences,
+    save_preferences, storage_usage, system_info,
 };
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -232,6 +233,23 @@ fn existing_preferences_round_trip() {
     assert_eq!(prefs.interface_scale, 100);
     assert!(prefs.ambient_artwork);
     assert!(!prefs.minimize_on_launch);
+    assert_eq!(prefs.accent, "aqua");
+    assert_eq!(prefs.ambient_intensity, 100);
+    assert_eq!(prefs.cover_size, "medium");
+    assert!(!prefs.backup_before_session);
+    for accent in ["blue", "violet", "pink", "orange", "lime", "artwork", "aqua"] {
+        prefs.accent = accent.into();
+        let saved = save_preferences(&fixture.0, prefs.clone()).unwrap();
+        assert_eq!(saved.accent, accent);
+    }
+    for size in ["small", "large", "medium"] {
+        prefs.cover_size = size.into();
+        let saved = save_preferences(&fixture.0, prefs.clone()).unwrap();
+        assert_eq!(saved.cover_size, size);
+    }
+    prefs.accent = "unknown".into();
+    prefs.cover_size = "unknown".into();
+    prefs.ambient_intensity = 0;
     prefs.library_view = "unknown".into();
     prefs.library_sort = "unknown".into();
     prefs.button_prompts = "unknown".into();
@@ -239,6 +257,9 @@ fn existing_preferences_round_trip() {
     let normalized = save_preferences(&fixture.0, prefs).unwrap();
     assert_eq!(normalized.button_prompts, "auto");
     assert_eq!(normalized.interface_scale, 130);
+    assert_eq!(normalized.accent, "aqua");
+    assert_eq!(normalized.cover_size, "medium");
+    assert_eq!(normalized.ambient_intensity, 20);
     assert_eq!(normalized.library_view, "grid");
     assert_eq!(normalized.library_sort, "recent");
 }
@@ -294,12 +315,23 @@ fn removed_installations_recover_their_identity() {
     assert!(library.get(removed.id).is_err());
     assert!(library.remove(removed.id).is_err());
     assert!(first.is_file());
+    let titles = library.removed_titles().unwrap();
+    assert_eq!(titles.len(), 1);
+    assert_eq!(titles[0].id, removed.id);
+    assert_eq!(titles[0].title, removed.title);
+    assert_eq!(titles[0].executable_path, removed.executable_path);
+    assert!(titles[0].available);
     let restored = Library::new(&root).import(&first).unwrap();
     assert_eq!(restored.added, 1);
     assert_eq!(restored.imported[0].id, removed.id);
     assert_eq!(restored.imported[0].imported_at, removed.imported_at);
     assert_eq!(profiles.get(removed.id).unwrap(), profile);
+    assert!(library.removed_titles().unwrap().is_empty());
     let document = fixture.join("data/launcher-removed.json");
+    fs::write(&document, format!(r#"{{"schemaVersion":1,"installations":[{{"id":"{}","executablePath":"Z:\\gone\\Older Title.exe","importedAt":""}}]}}"#, uuid(77))).unwrap();
+    let titles = library.removed_titles().unwrap();
+    assert_eq!(titles[0].title, "Older Title");
+    assert!(!titles[0].available);
     let unsupported = r#"{"schemaVersion":2,"installations":[]}"#;
     fs::write(&document, unsupported).unwrap();
     assert!(library.remove(kept.id).is_err());
@@ -724,6 +756,251 @@ fn sessions_receive_the_control_preset_of_their_title() {
     assert!(supervisor.start(assigned).is_err());
     assert_eq!(fs::read_to_string(&document).unwrap(), unsupported);
     assert_eq!(supervisor.snapshot().len(), 2);
+}
+
+fn uuid(value: u32) -> String {
+    format!("00000000-0000-4000-8000-{value:012}")
+}
+
+fn installed(fixture: &Fixture, name: &str) -> (PathBuf, GameInstallation, PathBuf) {
+    let root = fixture.join("data");
+    let game = Library::new(&root)
+        .import(&fixture.exe(name))
+        .unwrap()
+        .imported
+        .remove(0);
+    let space = installation_directory(&root, game.id);
+    for area in ["saves", "cache", "logs"] {
+        fs::create_dir_all(space.join(area)).unwrap();
+    }
+    fs::write(space.join("session.lock"), "").unwrap();
+    (root, game, space)
+}
+
+fn hold(space: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(space.join("session.lock"))
+        .unwrap()
+}
+
+fn link(path: &Path, target: &Path) {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([path, target].map(|path| path.components().collect::<PathBuf>()))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn storage_is_measured_and_cleared_by_installation() {
+    let fixture = Fixture::new();
+    let (root, game, space) = installed(&fixture, "stored.exe");
+    fs::create_dir_all(space.join("cache/shaders")).unwrap();
+    fs::write(space.join("cache/shaders/one.bin"), [0; 700]).unwrap();
+    fs::write(space.join("cache/two.bin"), [0; 300]).unwrap();
+    fs::write(space.join("logs/session.log"), [0; 40]).unwrap();
+    fs::write(space.join("saves/slot.bin"), [0; 5]).unwrap();
+    let outside = fixture.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("kept.bin"), [0; 9000]).unwrap();
+    link(&space.join("cache/linked"), &outside);
+    let unknown = root.join("installations").join(uuid(42));
+    fs::create_dir_all(unknown.join("cache")).unwrap();
+    fs::write(unknown.join("cache/three.bin"), [0; 11]).unwrap();
+    fs::create_dir_all(root.join("installations/notes")).unwrap();
+
+    let usage = storage_usage(&root).unwrap();
+    assert!(usage.free_bytes.unwrap() <= usage.total_bytes.unwrap());
+    assert_eq!(usage.installations.len(), 2);
+    let find = |id: &str| {
+        storage_usage(&root)
+            .unwrap()
+            .installations
+            .into_iter()
+            .find(|entry| entry.id.to_string() == id)
+            .unwrap()
+    };
+    let own = game.id.to_string();
+    let entry = find(&own);
+    assert_eq!(entry.title.as_deref(), Some(game.title.as_str()));
+    assert_eq!((entry.saves, entry.cache, entry.logs), (5, 1000, 40));
+    assert!(entry.backups.is_empty());
+    assert_eq!(find(&uuid(42)).title, None);
+
+    let session = hold(&space);
+    let refused = clear_storage(&root, game.id, StorageArea::Cache).unwrap_err();
+    assert_eq!(refused.to_string(), "The installation has a running session.");
+    assert_eq!(find(&own).cache, 1000);
+    drop(session);
+    clear_storage(&root, game.id, StorageArea::Cache).unwrap();
+    let entry = find(&own);
+    assert_eq!((entry.saves, entry.cache, entry.logs), (5, 0, 40));
+    assert!(space.join("cache").is_dir());
+    assert!(!space.join("cache/linked").exists());
+    assert!(outside.join("kept.bin").is_file());
+    clear_storage(&root, game.id, StorageArea::Logs).unwrap();
+    assert_eq!(find(&own).logs, 0);
+    assert_eq!(find(&uuid(42)).cache, 11);
+    clear_storage(&root, uuid(99).parse().unwrap(), StorageArea::Cache).unwrap();
+    assert!(!root.join("installations").join(uuid(99)).exists());
+
+    fs::remove_dir(space.join("logs")).unwrap();
+    link(&space.join("logs"), &outside);
+    assert_eq!(find(&own).logs, 0);
+    assert!(clear_storage(&root, game.id, StorageArea::Logs).is_err());
+    assert!(outside.join("kept.bin").is_file());
+
+    Library::new(&root).remove(game.id).unwrap();
+    assert_eq!(find(&own).title.as_deref(), Some(game.title.as_str()));
+}
+
+#[test]
+fn save_copies_restore_earlier_states() {
+    let fixture = Fixture::new();
+    let (root, game, space) = installed(&fixture, "copied.exe");
+    let backups = Backups::new(&root, game.id);
+    let slot = space.join("saves/profile/slot.bin");
+    let folder = root.join("backups").join(game.id.to_string());
+    assert_eq!(
+        backups.create().unwrap_err().to_string(),
+        "There are no saves to copy."
+    );
+    backups.protect().unwrap();
+    assert!(backups.list().unwrap().is_empty());
+
+    fs::create_dir_all(space.join("saves/empty")).unwrap();
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::write(&slot, "first").unwrap();
+    let first = backups.create().unwrap();
+    assert_eq!((first.automatic, first.files, first.bytes), (false, 1, 5));
+    backups.protect().unwrap();
+    assert_eq!(backups.list().unwrap(), std::slice::from_ref(&first));
+
+    fs::write(&slot, "second state").unwrap();
+    fs::write(space.join("saves/extra.bin"), "x").unwrap();
+    let session = hold(&space);
+    for refused in [backups.create().map(|_| ()), backups.protect(), backups.restore(first.id)] {
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "The installation has a running session."
+        );
+    }
+    drop(session);
+    backups.restore(first.id).unwrap();
+    assert_eq!(fs::read_to_string(&slot).unwrap(), "first");
+    assert!(!space.join("saves/extra.bin").exists());
+    assert!(space.join("saves/empty").is_dir());
+    assert!(!space.join("saves.restoring").exists());
+    assert!(!space.join("saves.replaced").exists());
+    let listed = backups.list().unwrap();
+    assert_eq!(listed.len(), 2);
+    let outside = fixture.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let odd = folder.join(first.id.to_string()).join("saves");
+    fs::rename(&odd, folder.join("moved")).unwrap();
+    link(&odd, &outside);
+    backups.protect().unwrap();
+    assert_eq!(backups.list().unwrap().len(), 3);
+    assert!(backups.restore(first.id).is_err());
+    fs::remove_dir(&odd).unwrap();
+    fs::rename(folder.join("moved"), &odd).unwrap();
+    assert!(listed[0].automatic);
+    assert_eq!(listed[0].files, 2);
+    backups.restore(listed[0].id).unwrap();
+    assert_eq!(fs::read_to_string(&slot).unwrap(), "second state");
+    assert_eq!(backups.list().unwrap().len(), 3);
+
+    for index in 0..7 {
+        fs::write(&slot, "later".repeat(index + 3)).unwrap();
+        backups.protect().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let listed = backups.list().unwrap();
+    assert_eq!(listed.iter().filter(|copy| copy.automatic).count(), 5);
+    assert!(listed.contains(&first));
+    assert_eq!(listed[0].bytes, 45 + 1);
+    assert_eq!(storage_usage(&root).unwrap().installations[0].backups, listed);
+
+    fs::write(folder.join(listed[1].id.to_string()).join("backup.json"), "{").unwrap();
+    fs::create_dir(folder.join("partial")).unwrap();
+    assert_eq!(backups.list().unwrap().len(), listed.len() - 1);
+    assert_eq!(
+        backups.restore(listed[1].id).unwrap_err().to_string(),
+        "The copy no longer exists."
+    );
+    backups.remove(first.id).unwrap();
+    assert!(backups.remove(first.id).is_err());
+    assert!(!folder.join(first.id.to_string()).exists());
+
+    fs::remove_dir_all(&space).unwrap();
+    backups.restore(listed[0].id).unwrap();
+    assert_eq!(fs::read_to_string(&slot).unwrap().len(), 45);
+    link(&space.join("saves/linked"), &outside);
+    assert_eq!(
+        backups.create().unwrap_err().to_string(),
+        "The saves contain a link."
+    );
+}
+
+#[test]
+fn sessions_copy_the_saves_first_when_asked() {
+    let fixture = Fixture::new();
+    let (root, game, space) = installed(&fixture, "guarded.exe");
+    fs::write(space.join("saves/slot.bin"), "progress").unwrap();
+    let runner = Runner::new(PathBuf::from(env::var_os("SXNG_TEST_RUNNER").unwrap()));
+    let supervisor = SessionSupervisor::new(root.clone(), runner).unwrap();
+    let backups = Backups::new(&root, game.id);
+    let play = || {
+        let session = supervisor.start(game.clone()).unwrap();
+        terminal(&supervisor, session.id)
+    };
+    assert_eq!(play().phase, SessionPhase::Completed);
+    assert!(backups.list().unwrap().is_empty());
+    save_preferences(
+        &root,
+        Preferences {
+            backup_before_session: true,
+            ..Preferences::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(play().phase, SessionPhase::Completed);
+        let copies = backups.list().unwrap();
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].automatic);
+    }
+    fs::write(space.join("saves/slot.bin"), "more progress").unwrap();
+    fs::remove_file(root.join("received-profile.json")).unwrap();
+    let session = hold(&space);
+    let refused = play();
+    drop(session);
+    assert_eq!(refused.phase, SessionPhase::Failed);
+    assert!(refused.detail.unwrap().contains(r#""phase":"backup""#));
+    assert!(!root.join("received-profile.json").exists());
+    assert_eq!(backups.list().unwrap().len(), 1);
+}
+
+#[test]
+fn busy_data_is_explained() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    let gate = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .open(fixture.join("launcher-settings.lock"))
+        .unwrap();
+    let refused = save_preferences(&fixture.0, Preferences::default()).unwrap_err();
+    assert_eq!(refused.to_string(), "The launcher data is busy.");
+    drop(gate);
+    save_preferences(&fixture.0, Preferences::default()).unwrap();
 }
 
 #[test]
