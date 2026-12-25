@@ -149,6 +149,20 @@ class Plane(c.Structure):
     ]
 
 
+class BarrierGroup(c.Structure):
+    _fields_ = [("kind", U32), ("count", U32), ("records", PTR)]
+
+
+class TextureBarrier(c.Structure):
+    _fields_ = [("sync_before", U32), ("sync_after", U32), ("access_before", U32),
+                ("access_after", U32), ("before", U32), ("after", U32), ("texture", PTR),
+                ("range", U32 * 6), ("flags", U32)]
+
+
+class BufferBarrier(c.Structure):
+    _fields_ = [("scope", U32 * 4), ("buffer", PTR), ("offset", U64), ("size", U64)]
+
+
 def pattern(x, y):
     return bytes((x * 4 & 0xFF, y * 6 & 0xFF, (x ^ y) & 63, 255))
 
@@ -177,6 +191,39 @@ class FirstFrame(views.DescriptorCompute):
             raise
 
     def frame_f01_compute_writes_the_frame_texture(self):
+        self.compute_pattern()
+
+    def frame_f08_grouped_barriers_preserve_gpu_written_pixels(self):
+        self.compute_pattern(grouped=True)
+
+    def frame_f09_grouped_buffer_and_global_barriers_order_copies(self):
+        before, after = b"abcdefghijklmnop", b"PONMLKJIHGFEDCBA"
+        upload = self.buffer(32, 2, 0xAC3)
+        device_buffer = self.buffer(16, 1, COMMON)
+        readback = self.buffer(16, 3, 0x400)
+        self.write_upload(upload, 0, before + after)
+        self.recorder()
+        commands = self.commands
+        copy = method(commands, 15, None, PTR, U64, PTR, U64, U64)
+        barrier = method(commands, 146, None, U32, PTR)
+        scope = (U32 * 4)(0x200, 0x200, 0x400, 0x400)
+        buffer = BufferBarrier(scope, device_buffer, 0, 15)
+        groups = (BarrierGroup * 2)(BarrierGroup(0, 1, c.addressof(scope)),
+                                   BarrierGroup(2, 1, c.addressof(buffer)))
+        self.assertEqual(c.sizeof(BufferBarrier), 40)
+        self.assert_diagnostic(barrier, commands, 2, groups)
+        buffer.size = 16
+        self.transition(device_buffer, COMMON, 0x400)
+        copy(commands, device_buffer, 0, upload, 0, 16)
+        self.probe("command list slot 146 memory barriers", barrier, commands, 2, groups)
+        copy(commands, device_buffer, 0, upload, 16, 16)
+        self.transition(device_buffer, 0x400, COPY_SOURCE)
+        copy(commands, readback, 0, device_buffer, 0, 16)
+        self.submit(1)
+        self.finish(1)
+        self.assertEqual(self.read(readback, 16), after)
+
+    def compute_pattern(self, *, grouped=False):
         device = self.device
         root = self.root_signature((((1, 1, 0),),))
         shader = views.compile_shader(PATTERN_SHADER)
@@ -195,11 +242,35 @@ class FirstFrame(views.DescriptorCompute):
         method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
         method(commands, 35, None, U32, views.ADDRESS)(commands, 0, start)
         method(commands, 14, None, U32, U32, U32)(commands, WIDTH // 8, HEIGHT // 8, 1)
-        self.transition(target, UNORDERED, COPY_SOURCE)
+        if grouped:
+            barrier = method(commands, 146, None, U32, PTR)
+            whole_resource = (U32 * 6)(0xFFFFFFFF, 0, 0, 0, 0, 0)
+            to_target = TextureBarrier(0x1000, 0x40, 0x10, 0x8, 3, 2, target, whole_resource, 0)
+            to_read = TextureBarrier(0x40, 0x1200, 0x8, 0x880, 2, 31, target, whole_resource, 0)
+            to_copy = TextureBarrier(0x1200, 0x200, 0x880, 0x800, 31, 7, target, whole_resource, 0)
+            target_group = BarrierGroup(1, 1, c.addressof(to_target))
+            read_groups = (BarrierGroup * 2)(BarrierGroup(1, 1, c.addressof(to_read)),
+                                            BarrierGroup(1, 1, c.addressof(to_copy)))
+            self.assertEqual((c.sizeof(BarrierGroup), c.sizeof(TextureBarrier)), (16, 64))
+            invalid = (BarrierGroup * 2)(target_group, BarrierGroup(99, 0, None))
+            self.assert_diagnostic(barrier, commands, 2, invalid)
+            self.probe("command list slot 146 texture barriers", barrier, commands, 1, c.byref(target_group))
+            render_heap = self.heap(1, False, 2)
+            rtv = method(render_heap, 9, views.ADDRESS)(render_heap)
+            method(device, 20, None, PTR, PTR, views.ADDRESS)(device, target, None, rtv)
+            clear = method(commands, 52, None, views.ADDRESS, PTR, U32, PTR)
+            clear(commands, rtv, (c.c_float * 4)(1, 1, 0, 1), 1, c.byref(views.Rect(8, 4, 40, 20)))
+            barrier(commands, 2, read_groups)
+        else:
+            self.transition(target, UNORDERED, COPY_SOURCE)
         self.copy_texture(views.placed(readback, 0, WIDTH, HEIGHT), views.subresource(target, 0))
         self.submit(1)
         self.finish(1)
-        expected = [b"".join(pattern(x, y) for x in range(WIDTH)) for y in range(HEIGHT)]
+        expected = [
+            b"".join(b"\xff\xff\x00\xff" if grouped and 8 <= x < 40 and 4 <= y < 20 else pattern(x, y)
+                     for x in range(WIDTH))
+            for y in range(HEIGHT)
+        ]
         self.assertEqual(self.rows(readback), expected)
 
     def frame_f02_render_target_view_clears_the_frame(self):
