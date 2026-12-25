@@ -183,6 +183,7 @@ class PlacedTextureCheck(graphics.DescriptorCompute):
         program = self.create_object(11, graphics.PIPELINE, (PTR,), c.byref(compute))
         self.recorder()
         commands = self.commands
+        method(commands, 131, None, U32, U32, U64, U64)(commands, 0xC280, 0x20000, 0, 0x0000FFFFFFFFFF00)
         method(commands, 25, None, PTR)(commands, program)
         method(commands, 33, None, PTR)(commands, root)
         method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(views))
