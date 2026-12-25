@@ -31,9 +31,6 @@ jobs:
           ref: main
           path: sxng
           persist-credentials: false
-      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7
-        with:
-          dotnet-version: 10.0.x
       - name: Record verified revisions
         run: |
           Write-Host 'Product (main)'
@@ -47,12 +44,39 @@ jobs:
       - name: Verify development workflow
         run: |
           ./sxng-lab/automation/workflow.check.ps1 -SxngRoot ./sxng
+      - name: Verify command list and queue ABI layout
+        run: python -B sxng-lab/kits/list-slot-layout/check.py --sxng-root sxng --expect-layout 2
+      - name: Verify grouped barrier contracts
+        run: python -B sxng-lab/kits/barrier-groups/check.py
       - name: Verify synthetic guest
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Suite Guest
+      - name: Verify end-to-end guest sessions
+        if: ${{ hashFiles('sxng/Engine/src/guest/modules.rs') != '' }}
+        run: python -B sxng-lab/kits/end-to-end/check.py sxng/Engine/target/x86_64-pc-windows-msvc/debug/sxng-runner.exe
+      - name: Verify DirectStorage queues and CPU transfers
+        if: ${{ hashFiles('sxng/Engine/compat/xcrdapi/src/queue.rs') != '' }}
+        run: python -B sxng-lab/kits/storage/check.py sxng/Engine/target/x86_64-pc-windows-msvc/debug
       - name: Verify sessions and cache
         if: ${{ hashFiles('sxng/Engine/src/session.rs') != '' }}
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State
-      - name: Verify library catalogue
-        run: dotnet run --project sxng-lab/kits/library-catalog/LibraryCatalogCheck.csproj -c Release "-p:SxngRoot=$env:SXNG_ROOT"
+      - name: Verify launcher catalogue and native runner sessions
+        run: ./sxng-lab/kits/launcher-tauri/check.ps1 -ProductRoot ./sxng -EngineRunner ./sxng/Engine/target/x86_64-pc-windows-msvc/release/sxng-runner.exe
+      - name: Verify ray tracing structures on WARP
+        if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
+        run: ./sxng-lab/kits/raytracing/check.ps1 -SxngRoot ./sxng -Warp
+      - name: Verify shader compilation on WARP
+        if: ${{ hashFiles('sxng/Engine/compat/shader-translator/Cargo.toml') != '' }}
+        run: ./sxng-lab/kits/shader-compiler/check.ps1 -SxngRoot ./sxng -Warp
+      - name: Verify synthetic controller input and session profiles
+        run: |
+          python -B sxng-lab/kits/input/check_input.py sxng/Engine/target/x86_64-pc-windows-msvc/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B sxng-lab/kits/input/check_session.py sxng/Engine/target/x86_64-pc-windows-msvc/release/sxng-runner.exe
+      - name: Verify acceleration structure builder inputs on WARP
+        if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
+        run: ./sxng-lab/kits/advanced-builder/check.ps1 -SxngRoot ./sxng -Warp
+      - name: Verify guest shader linking on WARP
+        if: ${{ hashFiles('sxng/Engine/compat/guest-shader/Cargo.toml') != '' }}
+        run: ./sxng-lab/kits/guest-shader/check.ps1 -SxngRoot ./sxng -Warp

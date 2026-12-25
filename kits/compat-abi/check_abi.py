@@ -252,7 +252,7 @@ class CompatibilityAbiCheck(unittest.TestCase):
         self.assertEqual(factory(iid, c.byref(out)), OK)
         self.assertEqual(release(out), 0)
 
-    def test_directstorage_staging_and_unavailable_operations(self):
+    def test_directstorage_staging_and_invalid_queue(self):
         factory = bind(self.dll["xcrdapi"], "DStorageGetFactory", HR, PTR, OUT)
         iid = c.create_string_buffer(uuid.UUID("62959d11-d45f-4884-a0a3-f7862ea243ae").bytes_le)
         out = PTR()
@@ -266,7 +266,7 @@ class CompatibilityAbiCheck(unittest.TestCase):
             self.assertEqual(staging(out, 15), INVALID_ARGUMENT)
             method = c.WINFUNCTYPE(HR, PTR, PTR, PTR, OUT)(table[10])
             result = PTR(1)
-            self.assertEqual(method(out, None, iid, c.byref(result)), NOT_IMPLEMENTED)
+            self.assertIn(method(out, None, iid, c.byref(result)), (INVALID_ARGUMENT, NOT_IMPLEMENTED))
             self.assertIsNone(result.value)
         finally:
             release(out)

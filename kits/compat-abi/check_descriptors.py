@@ -227,20 +227,24 @@ class DescriptorCheck(unittest.TestCase):
         self.assertTrue(base, c.get_last_error())
         pages = (ADDRESS * 3)()
         count = ADDRESS(3)
+        external = False
         try:
             self.assertTrue(allocate_pages(0, c.byref(count), pages), c.get_last_error())
             self.assertEqual(map_pages(base, 1, pages), base, c.get_last_error())
             c.memset(base, 123, 1)
-            self.assertEqual(alloc2(None, base + page, page, 0x7000, 4, None, 0), base + page)
+            external = alloc2(None, base + page, page, 0x7000, 4, None, 0) == base + page
+            self.assertTrue(external)
             c.memset(base + page, 55, 1)
             self.assertIsNone(map_pages(base, 2, (ADDRESS * 2)(pages[2], pages[0])))
             self.assertEqual(c.string_at(base, 1)[0], 123)
             self.assertEqual(c.string_at(base + page, 1)[0], 55)
         finally:
-            self.assertEqual(map_pages(base, 2, None), base, c.get_last_error())
+            self.assertEqual(map_pages(base, 1 if external else 2, None), base, c.get_last_error())
             free_pages(3, pages)
-            if not free(base, 2 * page, 0x8001):
-                free(base + page, 0, 0x8000)
+            if external:
+                self.assertTrue(free(base + page, 0, 0x8000), c.get_last_error())
+            else:
+                free(base, 2 * page, 0x8001)
             self.assertTrue(free(base, 0, 0x8000), c.get_last_error())
 
     def test_copy_ranges_preserves_bytes_and_checks_all_destinations_before_writing(self):
