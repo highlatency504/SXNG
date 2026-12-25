@@ -111,6 +111,13 @@ float4 main(float4 position : SV_Position, float2 coordinates : TEXCOORD0,
 }
 """
 
+STREAM_VERTEX_SHADER = b"""
+float4 main(float2 position : POSITION0, float2 offset : TEXCOORD0) : SV_Position
+{
+    return float4(position + offset, 0, 1);
+}
+"""
+
 
 class ShaderBytecode(c.Structure):
     _fields_ = [("data", PTR), ("size", c.c_size_t)]
@@ -157,6 +164,17 @@ class DepthStencil1(c.Structure):
 
 class InputLayout(c.Structure):
     _fields_ = [("elements", PTR), ("count", U32)]
+
+
+class InputElement(c.Structure):
+    _fields_ = [
+        ("semantic", c.c_char_p), ("index", U32), ("format", U32), ("slot", U32),
+        ("offset", U32), ("classification", U32), ("instance_step", U32),
+    ]
+
+
+class VertexView(c.Structure):
+    _fields_ = [("address", U64), ("size", U32), ("stride", U32)]
 
 
 class TargetFormats(c.Structure):
@@ -664,8 +682,41 @@ class FirstFrame(views.DescriptorCompute):
                 actual = self.draw_triangle(slot, recipe, root, split=True, rectangles=True, read_positions=True)
                 self.assertEqual(actual, expected)
 
+    def frame_f18_vertex_streams_keep_their_backing(self):
+        root = self.root_signature((((2, 1, 0),),), flags=1)
+        vertex = views.compile_shader(STREAM_VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(PIXEL_SHADER, b"ps_5_1")
+        desc = triangle_description(root, vertex, pixel)
+        elements = (InputElement * 2)(
+            InputElement(b"POSITION", 0, 16, 0, 0, 0, 0),
+            InputElement(b"TEXCOORD", 0, 16, 1, 0, 0, 0),
+        )
+        desc.input = InputLayout(c.addressof(elements), len(elements))
+        for clear_slot in (False, True):
+            with self.subTest(clear_slot=clear_slot):
+                self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root, split=True,
+                                   vertex_setup=lambda commands: self.bind_vertex_streams(commands, clear_slot))
+
+    def bind_vertex_streams(self, commands, clear_slot):
+        positions = self.buffer(24, 2, 0xAC3)
+        self.write_upload(positions, 0, struct.pack("<6f", -.5, .6, .5, .6, -.5, -.6))
+        position_address = method(positions, 11, U64)(positions)
+        guest = GuestMemory(self, private=True)
+        c.memmove(guest.address, struct.pack("<6f", *([.5, 0] * 3)), 24)
+        bind_vertices = method(commands, 48, None, U32, U32, PTR)
+        both = (VertexView * 2)(VertexView(position_address, 24, 8), VertexView(guest.address, 24, 8))
+        bind_vertices(commands, 0, 2, both)
+        bad = (VertexView * 2)(VertexView(guest.address, 24, 8), VertexView(1, 24, 8))
+        self.assert_diagnostic(bind_vertices, commands, 0, 2, bad)
+        self.assert_diagnostic(bind_vertices, commands, 31, 2, both)
+        self.drop(positions)
+        if clear_slot:
+            bind_vertices(commands, 1, 1, None)
+            return None
+        return lambda: c.memset(guest.address, 0, 24)
+
     def draw_triangle(self, slot, request, root, *, topology=True, split=False, rates=(),
-                      read_positions=False, depth_filter=None, rectangles=False):
+                      read_positions=False, depth_filter=None, rectangles=False, vertex_setup=None):
         device = self.device
         create = method(device, slot, HR, PTR, PTR, c.POINTER(PTR))
         pipeline = PTR(1)
@@ -721,6 +772,7 @@ class FirstFrame(views.DescriptorCompute):
         for rate in rates:
             combiners = (U32 * 2)(0, 0) if len(rates) == 1 else None
             method(commands, 126, None, U32, PTR)(commands, rate, combiners)
+        before_submit = vertex_setup(commands) if vertex_setup is not None else None
         if split:
             if depth_filter is None:
                 method(commands, 70, None, c.c_float, c.c_float)(commands, 0, 1)
@@ -747,6 +799,8 @@ class FirstFrame(views.DescriptorCompute):
         self.transition(target, RENDER_TARGET, COPY_SOURCE)
         self.copy_texture(views.placed(readback, 0, WIDTH, HEIGHT), views.subresource(target, 0))
         self.drop(target)
+        if before_submit is not None:
+            before_submit()
         self.submit(1)
         self.finish(1)
         if read_positions:
