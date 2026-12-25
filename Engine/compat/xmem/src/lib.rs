@@ -31,6 +31,7 @@ use windows_sys::Win32::{
 const ALIGNMENT_SHIFT: u32 = 24;
 const ALIGNMENT_MASK: u64 = 31 << ALIGNMENT_SHIFT;
 const MAX_ALIGNMENT_EXPONENT: u64 = 16;
+const DSP_WORK_MEMORY_ATTRIBUTES: u64 = 0xf081_4000;
 const XBOX_PHYSICAL_PAGE_BYTES: usize = 1 << 16;
 
 #[repr(C)]
@@ -60,7 +61,9 @@ pub extern "system" fn alloc_default(size: usize, attributes: u64) -> *mut c_voi
         return graphics::allocate_default_graphics(size, large);
     }
     let exponent = (attributes & ALIGNMENT_MASK) >> ALIGNMENT_SHIFT;
-    if attributes & !ALIGNMENT_MASK != 0 || exponent == 1 || exponent > MAX_ALIGNMENT_EXPONENT {
+    let cpu_attributes =
+        attributes & !ALIGNMENT_MASK == 0 || attributes == DSP_WORK_MEMORY_ATTRIBUTES;
+    if !cpu_attributes || exponent == 1 || exponent > MAX_ALIGNMENT_EXPONENT {
         return error(ERROR_NOT_SUPPORTED);
     }
     let Ok(layout) = Layout::from_size_align(size, 1 << exponent.max(4)) else {
