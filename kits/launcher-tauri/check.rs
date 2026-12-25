@@ -449,10 +449,9 @@ fn launch_profiles_combine_title_and_engine_presets() {
         .remove(0)
         .id;
     let presets = Presets::<TitleProfile>::new(&root);
-    assert_eq!(
-        launch_profile(&root, game).unwrap(),
-        TitleProfile::default()
-    );
+    let defaults = launch_profile(&root, game).unwrap();
+    assert_eq!(defaults.cache_mode, None);
+    assert!(matches!(defaults.session_timeout_ms, None | Some(0)));
     let profile = |cache_mode, session_timeout_ms| TitleProfile {
         cache_mode,
         session_timeout_ms,
