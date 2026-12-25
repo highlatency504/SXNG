@@ -20,6 +20,7 @@ from desktop import capture_client, presentation_window  # noqa: E402
 WIDTH, HEIGHT = 64, 40
 R8G8B8A8_UNORM = 28
 R16G16B16A16_FLOAT = 10
+R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT = 19, 20
 R8_UINT = 62
 UNORDERED_SWIZZLE = 0x102
 COMPUTE_AND_TARGET = 4 | 1
@@ -373,13 +374,48 @@ class FirstFrame(views.DescriptorCompute):
         for y in range(4):
             self.assertEqual(pixels[y * 256:y * 256 + 8], bytes(range(0x40 + y * 8, 0x48 + y * 8)))
 
-    def addressed_target(self, width, height, format_value, layout, capabilities, *, placement_flags=0x300000):
+    def frame_f14_addressed_depth_stencil_preserves_both_planes(self):
+        width, height = 8, 4
+        target = self.addressed_target(width, height, R32G8X24_TYPELESS, 0, 2,
+                                       placement_flags=0x04800000, initial_layout=6)
+        device = self.device
+        desc = views.BufferDesc()
+        method(target, 10, None, PTR)(target, c.byref(desc))
+        layouts, bytes_used = (views.Footprint * 2)(), U64()
+        method(device, 38, None, PTR, U32, U32, U64, PTR, PTR, PTR, PTR)(
+            device, c.byref(desc), 0, 2, 0, layouts, None, None, c.byref(bytes_used))
+        self.assertNotEqual(bytes_used.value, (1 << 64) - 1)
+
+        heap = self.heap(1, False, 3)
+        dsv = method(heap, 9, views.ADDRESS)(heap)
+        method(device, 21, None, PTR, PTR, views.ADDRESS)(
+            device, target, (U32 * 6)(D32_FLOAT_S8X24_UINT, 3, 0, 0), dsv)
+        self.recorder()
+        self.transition(target, 0xC0, views.DEPTH_WRITE)
+        method(self.commands, 51, None, views.ADDRESS, U32, c.c_float, c.c_uint8, U32, PTR)(
+            self.commands, dsv, 3, 0.375, 0x5A, 0, None)
+        self.transition(target, views.DEPTH_WRITE, COPY_SOURCE)
+        readback = self.buffer(bytes_used.value, 3, 0x400)
+        for plane, layout in enumerate(layouts):
+            location = views.CopyLocation(readback, 1, 0, layout.offset, layout.format,
+                                          layout.width, layout.height, layout.depth, layout.pitch)
+            self.copy_texture(location, views.subresource(target, plane))
+        self.submit(1)
+        self.finish(1)
+        pixels = self.read(readback, bytes_used.value)
+        for y in range(height):
+            depth_row, stencil_row = (layout.offset + layout.pitch * y for layout in layouts)
+            self.assertEqual(struct.unpack_from("<8f", pixels, depth_row), (0.375,) * width)
+            self.assertEqual(pixels[stencil_row:stencil_row + width], b"\x5a" * width)
+
+    def addressed_target(self, width, height, format_value, layout, capabilities, *,
+                         placement_flags=0x300000, initial_layout=3):
         guest = GuestMemory(self, private=True, private_bytes=32 << 20)
         flags = placement_flags | capabilities
         desc = views.AddressBufferDesc(views.TEXTURE2D, 0, width, height, 1, 1, format_value,
                                        1, 0, layout, flags)
         target = self.create_object(133, views.RESOURCE, (U64, PTR, U32, PTR),
-                                    guest.base, c.byref(desc), 3, None)
+                                    guest.base, c.byref(desc), initial_layout, None)
         reported = views.BufferDesc()
         method(target, 10, None, PTR)(target, c.byref(reported))
         self.assertEqual((reported.width, reported.height, reported.format, reported.layout, reported.flags),
