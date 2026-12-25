@@ -19,7 +19,7 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 #[link(name = "xmem", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SxngValidateGraphicsRange(address: usize, bytes: usize, mapped_only: i32) -> i32;
-    fn SxngAliasGraphicsPages(ranges: *const AliasRange, count: usize) -> i32;
+    fn SxngUpdateGraphicsPageMappings(ranges: *const GraphicsPageMapping, count: usize) -> i32;
 }
 
 #[repr(C)]
@@ -45,13 +45,14 @@ const _: () = {
 };
 
 #[repr(C)]
-struct AliasRange {
+struct GraphicsPageMapping {
     destination: usize,
     source: usize,
     pages: usize,
+    kind: u32,
 }
 
-pub(super) struct PageMappings(Vec<AliasRange>);
+pub(super) struct PageMappings(Vec<GraphicsPageMapping>);
 
 impl PageMappings {
     pub(super) unsafe fn read(
@@ -64,16 +65,13 @@ impl PageMappings {
         if count == 0 {
             return Ok(Self(Vec::new()));
         }
-        if batches.is_null()
-            || !batches.is_aligned()
-            || count > MAX_PAGES
-            || pool == 0
-            || !pool.is_multiple_of(PAGE_BYTES)
-            || pool.checked_add(pool_pages as usize * PAGE_BYTES).is_none()
-        {
+        if batches.is_null() || !batches.is_aligned() || count > MAX_PAGES {
             return Err(E_INVALIDARG);
         }
-        let mut aliases = Vec::new();
+        let pool_available = pool != 0
+            && pool.is_multiple_of(PAGE_BYTES)
+            && pool.checked_add(pool_pages as usize * PAGE_BYTES).is_some();
+        let mut mappings = Vec::new();
         let mut total = 0usize;
         for batch in unsafe { slice::from_raw_parts(batches, count) } {
             let count = batch.range_count as usize;
@@ -86,40 +84,51 @@ impl PageMappings {
             {
                 return Err(E_INVALIDARG);
             }
-            aliases.try_reserve(count).map_err(|_| E_OUTOFMEMORY)?;
+            mappings.try_reserve(count).map_err(|_| E_OUTOFMEMORY)?;
             let mut destination = batch.destination;
             for range in unsafe { slice::from_raw_parts(batch.ranges, count) } {
-                if range.kind != 1 {
-                    return Err(E_NOTIMPL);
-                }
                 let pages = range.page_count as usize;
                 total = total.checked_add(pages).ok_or(E_INVALIDARG)?;
-                if pages == 0
-                    || total > MAX_PAGES
-                    || range
-                        .first_page
-                        .checked_add(range.page_count)
-                        .is_none_or(|end| end > pool_pages)
-                {
+                if pages == 0 || total > MAX_PAGES {
                     return Err(E_INVALIDARG);
                 }
                 let end = destination
                     .checked_add(pages * PAGE_BYTES)
                     .ok_or(E_INVALIDARG)?;
-                let source = pool + range.first_page as usize * PAGE_BYTES;
-                aliases.push(AliasRange {
+                let source = match range.kind {
+                    0 | 1 => {
+                        let needed = if range.kind == 0 { range.page_count } else { 1 };
+                        if !pool_available
+                            || range
+                                .first_page
+                                .checked_add(needed)
+                                .is_none_or(|last| last > pool_pages)
+                        {
+                            return Err(E_INVALIDARG);
+                        }
+                        pool + range.first_page as usize * PAGE_BYTES
+                    }
+                    2 => 0,
+                    3 => {
+                        destination = end;
+                        continue;
+                    }
+                    _ => return Err(E_NOTIMPL),
+                };
+                mappings.push(GraphicsPageMapping {
                     destination,
                     source,
                     pages,
+                    kind: range.kind,
                 });
                 destination = end;
             }
         }
-        Ok(Self(aliases))
+        Ok(Self(mappings))
     }
 
     pub(super) fn apply(self) -> Result<(), i32> {
-        let status = unsafe { SxngAliasGraphicsPages(self.0.as_ptr(), self.0.len()) };
+        let status = unsafe { SxngUpdateGraphicsPageMappings(self.0.as_ptr(), self.0.len()) };
         if status == S_OK { Ok(()) } else { Err(status) }
     }
 }

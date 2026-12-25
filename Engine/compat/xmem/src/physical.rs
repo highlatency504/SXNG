@@ -23,8 +23,8 @@ use windows_sys::Win32::{
 use super::{
     XBOX_PHYSICAL_PAGE_BYTES, host,
     mapping::{
-        AliasRange, CapturedRange, Mappings, Section, SectionPage, SectionUsage,
-        Usage as MappingUsage,
+        AliasRange, CapturedRange, Mappings, PageSource, PageUpdate, Section, SectionPage,
+        SectionUsage, Usage as MappingUsage,
     },
     virtual_allocations,
 };
@@ -148,7 +148,59 @@ unsafe extern "system" fn alias_graphics_pages(ranges: *const AliasRange, count:
     {
         return E_INVALIDARG;
     }
-    match registry().mappings.alias_ranges(ranges) {
+    update_graphics_pages(ranges.iter().map(|range| {
+        Ok(PageUpdate {
+            destination: range.destination,
+            pages: range.pages,
+            source: PageSource::Consecutive(range.source),
+        })
+    }))
+}
+
+#[repr(C)]
+struct GraphicsPageMapping {
+    destination: usize,
+    source: usize,
+    pages: usize,
+    kind: u32,
+}
+
+#[unsafe(export_name = "SxngUpdateGraphicsPageMappings")]
+unsafe extern "system" fn update_graphics_page_mappings(
+    ranges: *const GraphicsPageMapping,
+    count: usize,
+) -> i32 {
+    if count == 0 {
+        return S_OK;
+    }
+    if ranges.is_null() || !ranges.is_aligned() || count > MAX_PAGES {
+        return E_INVALIDARG;
+    }
+    let ranges = unsafe { slice::from_raw_parts(ranges, count) };
+    if ranges
+        .iter()
+        .try_fold(0usize, |total, range| total.checked_add(range.pages))
+        .is_none_or(|pages| pages > MAX_PAGES)
+    {
+        return E_INVALIDARG;
+    }
+    update_graphics_pages(ranges.iter().map(|range| {
+        let source = match range.kind {
+            0 => PageSource::Consecutive(range.source),
+            1 => PageSource::Repeated(range.source),
+            2 => PageSource::Unmapped,
+            _ => return Err(ERROR_INVALID_ADDRESS),
+        };
+        Ok(PageUpdate {
+            destination: range.destination,
+            pages: range.pages,
+            source,
+        })
+    }))
+}
+
+fn update_graphics_pages(ranges: impl Iterator<Item = Result<PageUpdate, u32>>) -> i32 {
+    match registry().mappings.update_page_ranges(ranges) {
         Ok(()) => S_OK,
         Err(ERROR_INVALID_ADDRESS) => E_INVALIDARG,
         Err(ERROR_NOT_ENOUGH_MEMORY) => E_OUTOFMEMORY,
