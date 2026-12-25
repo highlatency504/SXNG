@@ -7,10 +7,9 @@ This branch contains test sources and reproducible development recipes. Set `SXN
 | Metadata | Roadmap automation and a simulated API. |
 | Guest | PE inspection and execution of synthetic guests. |
 | State | Installation spaces, effective configuration, service catalog and conversion cache. |
-| Library | Local catalogue and import of synthetic files. |
 | Graphics | Graphics ABI, XMem, descriptors, texture layouts, resource copies and GPU compute. |
 
-From the product root, run `./dev.ps1 verify -Area Engine -Profile Release -Suite Graphics` to build and test the engine. Use `-Suite Guest` for the loader, `-Suite State` for sessions and the cache, and `./dev.ps1 verify -Area Launcher -Suite Library` for the library catalogue. The suites require Windows x64 and the tools listed in the product documentation.
+From the product root, run `./dev.ps1 verify -Area Engine -Profile Release -Suite Graphics` to build and test the engine. Use `-Suite Guest` for the loader, `-Suite State` for sessions and the cache, and `./dev.ps1 verify -Area Launcher` for the launcher and its library catalogue. The suites require Windows x64 and the tools listed in the product documentation.
 
 ## Independent tests
 

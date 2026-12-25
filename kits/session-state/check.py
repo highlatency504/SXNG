@@ -222,7 +222,7 @@ class SessionStateCheck(unittest.TestCase):
         self.assertEqual((config["cacheMode"]["value"], config["cacheMode"]["origin"]), ("off", "commandLine"))
         self.assertEqual((config["sessionTimeoutMs"]["value"], config["sessionTimeoutMs"]["origin"]), (9000, "commandLine"))
         self.assertEqual(settings.read_bytes(), original)
-        for value in ("8000", 8000.5, -1, 0, 600001, None, True, [8000], 1e300):
+        for value in ("8000", 8000.5, -1, 999, 600001, None, True, [8000], 1e300):
             with self.subTest(value=value):
                 settings.write_text(json.dumps({"schemaVersion": 1, "values": {"sessionTimeoutMs": value}}), encoding="utf-8")
                 config = self.accepted("session")["session"]["config"]["sessionTimeoutMs"]
@@ -291,6 +291,27 @@ class SessionStateCheck(unittest.TestCase):
         result = self.execute(self.command("run", FIRST, "--set", "sessionTimeoutMs=1000"), variant="stall")
         self.assertEqual(result.returncode, 11, result.stderr)
         self.assertLess(time.monotonic() - started, 6)
+        self.accepted("session")
+
+    def test_s14_sessions_without_a_deadline_last_until_the_guest_ends(self):
+        self.seed(FIRST, b"unlimited")
+        settings = self.space() / "settings.json"
+        self.accepted("session")
+        settings.write_text(json.dumps({"schemaVersion": 1, "values": {"sessionTimeoutMs": 0}}), encoding="utf-8")
+        config = self.accepted("run")["session"]["config"]["sessionTimeoutMs"]
+        self.assertEqual((config["value"], config["origin"]), (0, "installation"))
+        self.assertNotIn("fallback", config)
+        env = {**os.environ, "SXNG_LAB_VARIANT": "stall"}
+        with subprocess.Popen(
+            self.command("run", FIRST, "--set", "sessionTimeoutMs=0"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+        ) as holder:
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    holder.wait(timeout=9.5)
+            finally:
+                holder.kill()
+                holder.wait(timeout=15)
         self.accepted("session")
 
     def test_s12_unusable_cache_does_not_stop_the_session(self):

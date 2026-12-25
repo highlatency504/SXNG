@@ -31,9 +31,6 @@ jobs:
           ref: main
           path: sxng
           persist-credentials: false
-      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7
-        with:
-          dotnet-version: 10.0.x
       - name: Record verified revisions
         run: |
           Write-Host 'Product (main)'
@@ -64,14 +61,19 @@ jobs:
         if: ${{ hashFiles('sxng/Engine/src/session.rs') != '' }}
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State
-      - name: Verify library catalogue
-        run: dotnet run --project sxng-lab/kits/library-catalog/LibraryCatalogCheck.csproj -c Release "-p:SxngRoot=$env:SXNG_ROOT"
+      - name: Verify launcher catalogue and native runner sessions
+        run: ./sxng-lab/kits/launcher-tauri/check.ps1 -ProductRoot ./sxng -EngineRunner ./sxng/Engine/target/x86_64-pc-windows-msvc/release/sxng-runner.exe
       - name: Verify ray tracing structures on WARP
         if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
         run: ./sxng-lab/kits/raytracing/check.ps1 -SxngRoot ./sxng -Warp
       - name: Verify shader compilation on WARP
         if: ${{ hashFiles('sxng/Engine/compat/shader-translator/Cargo.toml') != '' }}
         run: ./sxng-lab/kits/shader-compiler/check.ps1 -SxngRoot ./sxng -Warp
+      - name: Verify synthetic controller input and session profiles
+        run: |
+          python -B sxng-lab/kits/input/check_input.py sxng/Engine/target/x86_64-pc-windows-msvc/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B sxng-lab/kits/input/check_session.py sxng/Engine/target/x86_64-pc-windows-msvc/release/sxng-runner.exe
       - name: Verify acceleration structure builder inputs on WARP
         if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
         run: ./sxng-lab/kits/advanced-builder/check.ps1 -SxngRoot ./sxng -Warp
