@@ -72,6 +72,11 @@ jobs:
       - name: Verify shader compilation on WARP
         if: ${{ hashFiles('sxng/Engine/compat/shader-translator/Cargo.toml') != '' }}
         run: ./sxng-lab/kits/shader-compiler/check.ps1 -SxngRoot ./sxng -Warp
+      - name: Verify synthetic controller input and session profiles
+        run: |
+          python -B sxng-lab/kits/input/check_input.py sxng/Engine/target/x86_64-pc-windows-msvc/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B sxng-lab/kits/input/check_session.py sxng/Engine/target/x86_64-pc-windows-msvc/release/sxng-runner.exe
       - name: Verify acceleration structure builder inputs on WARP
         if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
         run: ./sxng-lab/kits/advanced-builder/check.ps1 -SxngRoot ./sxng -Warp
