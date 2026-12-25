@@ -317,7 +317,7 @@ impl View {
         state: D3D12_RESOURCE_STATES,
     ) -> Result<Read, i32> {
         let range = self.source(device).ok_or(E_INVALIDARG)?;
-        let layout = Layout::new(&self.desc(self.layout))?;
+        let declaration = self.desc(self.layout);
         let mut native_desc = self.desc(D3D12_TEXTURE_LAYOUT_UNKNOWN);
         if let Shape::Array { count, .. } = self.shape {
             native_desc.DepthOrArraySize = count;
@@ -325,14 +325,15 @@ impl View {
         let heap = resource::heap_properties(D3D12_HEAP_TYPE_DEFAULT);
         texture::validate(device, heap.Type, &native_desc, state.0, None)?;
         let (first, count) = self.shape.subresources();
-        let footprints = Footprints::new(device, &native_desc, count).ok_or(E_INVALIDARG)?;
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(range.len())
-            .map_err(|_| E_OUTOFMEMORY)?;
-        scratch.resize(range.len(), 0);
-        let native = resource::committed_on(&device.host, &heap, &native_desc, state, None)?;
-        let upload = upload::upload_buffer(&device.host, footprints.bytes as u64)?;
+        let read = Read::new(
+            device,
+            range,
+            &declaration,
+            &native_desc,
+            state,
+            first,
+            count,
+        )?;
         let (dimension, data) = match self.shape {
             Shape::Line => (
                 D3D12_SRV_DIMENSION_TEXTURE1D,
@@ -404,94 +405,141 @@ impl View {
         unsafe {
             device
                 .host
-                .CreateShaderResourceView(&native, Some(&desc), destination)
+                .CreateShaderResourceView(&read.native, Some(&desc), destination)
         };
-        Ok(Read {
-            range,
-            scratch: Mutex::new(scratch),
-            layout,
-            footprints,
-            first,
-            upload,
-            native,
-            state,
-        })
+        Ok(read)
     }
 }
 
-struct Footprints {
-    first: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    count: u32,
-    stride: u64,
+#[derive(Clone, Copy)]
+struct Footprint {
+    place: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     slice_pitch: u32,
-    bytes: usize,
 }
 
-impl Footprints {
-    fn new(device: &Device, desc: &D3D12_RESOURCE_DESC, count: u32) -> Option<Self> {
-        let mut first = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut rows = 0u32;
-        let mut row_bytes = 0;
-        let mut first_bytes = 0;
-        unsafe {
-            device.host.GetCopyableFootprints(
-                desc,
-                0,
-                1,
-                0,
-                Some(&mut first),
-                Some(&mut rows),
-                Some(&mut row_bytes),
-                Some(&mut first_bytes),
-            )
-        };
-        let pitch = first.Footprint.RowPitch;
-        let slice_pitch = pitch.checked_mul(rows)?;
-        let last_slice = u64::from(first.Footprint.Depth.checked_sub(1)?);
-        let last_row = u64::from(rows.checked_sub(1)?);
-        let end = (u64::from(slice_pitch) * last_slice)
-            .checked_add(u64::from(pitch) * last_row)?
-            .checked_add(row_bytes)?;
-        if first.Offset != 0 || row_bytes == 0 || row_bytes > u64::from(pitch) || end > first_bytes
-        {
-            return None;
-        }
-        let stride = first_bytes
-            .checked_next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))?;
-        let bytes = stride
-            .checked_mul(u64::from(count.checked_sub(1)?))?
-            .checked_add(first_bytes)?
-            .try_into()
-            .ok()?;
-        Some(Self {
-            first,
-            count,
-            stride,
-            slice_pitch,
-            bytes,
-        })
+fn footprints(
+    device: &Device,
+    desc: &D3D12_RESOURCE_DESC,
+    count: u32,
+) -> Option<(Vec<Footprint>, usize)> {
+    let count = usize::try_from(count).ok()?;
+    if count == 0 {
+        return None;
     }
+    let mut places = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count];
+    let mut rows = vec![0; count];
+    let mut row_bytes = vec![0; count];
+    let mut bytes = 0;
+    unsafe {
+        device.host.GetCopyableFootprints(
+            desc,
+            0,
+            count as u32,
+            0,
+            Some(places.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            Some(row_bytes.as_mut_ptr()),
+            Some(&mut bytes),
+        )
+    };
+    if bytes == u64::MAX {
+        return None;
+    }
+    let places = places
+        .into_iter()
+        .zip(rows)
+        .zip(row_bytes)
+        .map(|((place, rows), row_bytes)| {
+            let pitch = place.Footprint.RowPitch;
+            let slice_pitch = pitch.checked_mul(rows)?;
+            let last_slice = u64::from(place.Footprint.Depth.checked_sub(1)?);
+            let last_row = u64::from(rows.checked_sub(1)?);
+            let end = place
+                .Offset
+                .checked_add(u64::from(slice_pitch) * last_slice)?
+                .checked_add(u64::from(pitch) * last_row)?
+                .checked_add(row_bytes)?;
+            (row_bytes != 0 && row_bytes <= u64::from(pitch) && end <= bytes)
+                .then_some(Footprint { place, slice_pitch })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((places, bytes.try_into().ok()?))
+}
 
-    fn iter(&self) -> impl Iterator<Item = D3D12_PLACED_SUBRESOURCE_FOOTPRINT> + '_ {
-        (0..self.count).map(|index| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-            Offset: self.stride * u64::from(index),
-            ..self.first
-        })
-    }
+pub(super) fn prepare_sampled(
+    device: &Device,
+    address: usize,
+    declaration: D3D12_RESOURCE_DESC,
+    destination: D3D12_CPU_DESCRIPTOR_HANDLE,
+    view: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    state: D3D12_RESOURCE_STATES,
+) -> Result<Read, i32> {
+    let storage = allocation::texture_storage(&declaration).ok_or(E_INVALIDARG)?;
+    let bytes = usize::try_from(storage.SizeInBytes).map_err(|_| E_INVALIDARG)?;
+    let end = address.checked_add(bytes).ok_or(E_INVALIDARG)?;
+    let native_desc = texture::addressed_native_desc(declaration);
+    let read = Read::new(
+        device,
+        address..end,
+        &declaration,
+        &native_desc,
+        state,
+        0,
+        u32::from(declaration.MipLevels),
+    )?;
+    unsafe {
+        device
+            .host
+            .CreateShaderResourceView(&read.native, view.map(ptr::from_ref), destination)
+    };
+    Ok(read)
 }
 
 pub(super) struct Read {
     range: Range<usize>,
     scratch: Mutex<Vec<u8>>,
     layout: Layout,
-    footprints: Footprints,
+    footprints: Vec<Footprint>,
     first: u32,
+    bytes: usize,
     upload: ID3D12Resource,
     native: ID3D12Resource,
     state: D3D12_RESOURCE_STATES,
 }
 
 impl Read {
+    fn new(
+        device: &Device,
+        range: Range<usize>,
+        declaration: &D3D12_RESOURCE_DESC,
+        native_desc: &D3D12_RESOURCE_DESC,
+        state: D3D12_RESOURCE_STATES,
+        first: u32,
+        count: u32,
+    ) -> Result<Self, i32> {
+        let layout = Layout::new(declaration)?;
+        let (footprints, bytes) = footprints(device, native_desc, count).ok_or(E_INVALIDARG)?;
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(range.len())
+            .map_err(|_| E_OUTOFMEMORY)?;
+        scratch.resize(range.len(), 0);
+        let heap = resource::heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        let native = resource::committed_on(&device.host, &heap, native_desc, state, None)?;
+        let upload = upload::upload_buffer(&device.host, bytes as u64)?;
+        Ok(Self {
+            range,
+            scratch: Mutex::new(scratch),
+            layout,
+            footprints,
+            first,
+            bytes,
+            upload,
+            native,
+            state,
+        })
+    }
+
     pub(super) fn range(&self) -> Range<usize> {
         self.range.clone()
     }
@@ -508,10 +556,13 @@ impl Read {
                 let status = unsafe {
                     self.layout.untile(
                         &scratch,
-                        target.cast::<u8>().as_ptr().add(footprint.Offset as usize),
+                        target
+                            .cast::<u8>()
+                            .as_ptr()
+                            .add(footprint.place.Offset as usize),
                         self.first + index as u32,
-                        footprint.Footprint.RowPitch,
-                        self.footprints.slice_pitch,
+                        footprint.place.Footprint.RowPitch,
+                        footprint.slice_pitch,
                     )
                 };
                 if status != S_OK {
@@ -522,11 +573,7 @@ impl Read {
         });
         let written = D3D12_RANGE {
             Begin: 0,
-            End: if target.is_null() {
-                0
-            } else {
-                self.footprints.bytes
-            },
+            End: if target.is_null() { 0 } else { self.bytes },
         };
         unsafe { self.upload.Unmap(0, Some(&written)) };
         status
@@ -538,7 +585,7 @@ impl Read {
             &self.native,
             self.state,
             &self.upload,
-            self.footprints.iter(),
+            self.footprints.iter().map(|footprint| footprint.place),
         );
     }
 }

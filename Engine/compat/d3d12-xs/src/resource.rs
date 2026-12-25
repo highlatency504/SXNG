@@ -2,8 +2,9 @@ use std::{ffi::c_void, num::NonZeroU64, ptr, sync::Arc};
 
 use windows::{
     Win32::Graphics::Direct3D12::{
-        D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNDEFINED,
-        D3D12_CLEAR_VALUE, D3D12_HEAP_FLAG_ALLOW_DISPLAY, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS,
+        D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_CLEAR_VALUE, D3D12_FORMAT_SUPPORT1_TEXTURE2D,
+        D3D12_HEAP_FLAG_ALLOW_DISPLAY, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS,
         D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
         D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
         D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -52,6 +53,7 @@ unsafe extern "system" {
 pub(super) enum Backing {
     Committed(ID3D12Resource),
     Address(Arc<AddressBuffer>),
+    SampledTexture(NonZeroU64),
 }
 
 #[repr(C)]
@@ -154,7 +156,7 @@ pub(super) unsafe fn transition_target<'a>(
     }
     match &resource.backing {
         Backing::Committed(host) => Some(host),
-        Backing::Address(_) => None,
+        Backing::Address(_) | Backing::SampledTexture(_) => None,
     }
 }
 
@@ -173,7 +175,7 @@ pub(super) unsafe fn uav_target<'a>(
     }
     match &resource.backing {
         Backing::Committed(host) => Some(host),
-        Backing::Address(_) => None,
+        Backing::Address(_) | Backing::SampledTexture(_) => None,
     }
 }
 
@@ -611,7 +613,13 @@ unsafe fn create_texture_at_address(
     let gpu_writable = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if desc.Flags.0 & gpu_writable.0 == 0 {
+    let sampled = desc.Flags.0 & gpu_writable.0 == 0;
+    if sampled
+        && (initial_layout != D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0
+            || desc.DepthOrArraySize != 1
+            || desc.MipLevels == 0
+            || desc.SampleDesc.Count != 1)
+    {
         return E_NOTIMPL;
     }
     let Some(footprint) = allocation::footprint(&desc) else {
@@ -626,6 +634,26 @@ unsafe fn create_texture_at_address(
     let native = texture::addressed_native_desc(desc);
     if let Err(error) = texture::validate(device, heap.Type, &native, state.0, clear) {
         return error;
+    }
+    if sampled {
+        let last_mip = u64::BITS - desc.Width.max(u64::from(desc.Height)).leading_zeros();
+        if u32::from(desc.MipLevels) > last_mip {
+            return E_INVALIDARG;
+        }
+        if !texture::supports(device, native.Format, D3D12_FORMAT_SUPPORT1_TEXTURE2D) {
+            return E_NOTIMPL;
+        }
+        return unsafe {
+            publish(
+                parent,
+                desc,
+                heap,
+                D3D12_HEAP_FLAG_NONE,
+                Backing::SampledTexture(address),
+                PendingBinding::None,
+                out,
+            )
+        };
     }
     let host = match committed_native(device, &heap, &native, state, clear) {
         Ok(resource) => resource,
@@ -807,7 +835,7 @@ unsafe extern "system" fn rename(this: *const Resource, name: *const u16) -> i32
         Backing::Committed(host) => {
             unsafe { host.SetName(PCWSTR(name)) }.map_or_else(|error| error.code().0, |()| S_OK)
         }
-        Backing::Address(_) => S_OK,
+        Backing::Address(_) | Backing::SampledTexture(_) => S_OK,
     }
 }
 
@@ -872,6 +900,7 @@ unsafe extern "system" fn map(
             }
             S_OK
         }
+        Backing::SampledTexture(_) => E_INVALIDARG,
     }
 }
 
@@ -906,6 +935,7 @@ unsafe extern "system" fn gpu_address(this: *const Resource) -> u64 {
     match &resource.backing {
         Backing::Committed(host) => unsafe { host.GetGPUVirtualAddress() },
         Backing::Address(address) => address.base() as u64,
+        Backing::SampledTexture(address) => address.get(),
     }
 }
 

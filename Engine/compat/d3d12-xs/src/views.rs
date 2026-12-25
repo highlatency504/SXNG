@@ -111,6 +111,7 @@ impl ViewBook {
                 Backing::Address(address) => {
                     book.addresses.insert((address.base() as u64, id));
                 }
+                Backing::SampledTexture(_) => return None,
             }
         }
         book.buffers.insert(id, (source, Shapes::default()));
@@ -129,6 +130,7 @@ impl ViewBook {
                 Backing::Address(address) => {
                     book.addresses.remove(&(address.base() as u64, id));
                 }
+                Backing::SampledTexture(_) => {}
             }
         }
     }
@@ -623,6 +625,30 @@ impl Table {
             _ => false,
         };
         if is_texture {
+            if let Some(Source {
+                backing: Backing::SampledTexture(address),
+                desc,
+                ..
+            }) = &source
+            {
+                let (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, Shape::Shader(words)) = (kind, shape) else {
+                    return None;
+                };
+                let view = texture_shader_view(device, Some(*desc), words)?;
+                self.texture_reads.try_reserve(1).ok()?;
+                self.texture_reads.push(
+                    placed_texture::prepare_sampled(
+                        device,
+                        address.get() as usize,
+                        *desc,
+                        at,
+                        view.as_ref(),
+                        texture_state,
+                    )
+                    .ok()?,
+                );
+                return Some(());
+            }
             self.resources
                 .extend(write_texture(device, at, source, shape, kind)?);
             return Some(());
@@ -660,6 +686,7 @@ impl Table {
                             Backing::Address(_) => {
                                 self.address_buffer_srv(device, &source, offset, len, buffer)?
                             }
+                            Backing::SampledTexture(_) => return None,
                         })
                     }
                 };
@@ -708,6 +735,7 @@ impl Table {
                                 let usage = ShadowUse::new(shadow, offset, len, true)?;
                                 self.shadow_uses.push_mut(usage).shadow.native.clone()
                             }
+                            Backing::SampledTexture(_) => return None,
                         })
                     }
                 };
@@ -913,6 +941,78 @@ fn null_unordered_texture_fields(
     Some(fields)
 }
 
+fn texture_shader_view(
+    device: &Device,
+    desc: Option<D3D12_RESOURCE_DESC>,
+    words: Option<Words>,
+) -> Option<Option<D3D12_SHADER_RESOURCE_VIEW_DESC>> {
+    let format = |view| match &desc {
+        Some(desc) => texture::view_format(desc.Format, view),
+        None => Some(view),
+    };
+    let mips = desc.map_or(1, |desc| u32::from(desc.MipLevels));
+    if desc.is_some_and(|desc| {
+        desc.Flags
+            .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+    }) {
+        return None;
+    }
+    let view = match words {
+        Some(words) => {
+            let mut view = unsafe {
+                (&raw const words)
+                    .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
+                    .read_unaligned()
+            };
+            if !valid_mapping(view.Shader4ComponentMapping) {
+                return None;
+            }
+            let samples = desc.map_or(1, |desc| desc.SampleDesc.Count);
+            let layers = desc.map_or(1, |desc| u32::from(desc.DepthOrArraySize));
+            match view.ViewDimension {
+                D3D12_SRV_DIMENSION_TEXTURE2D if samples == 1 && layers == 1 => {
+                    let range = unsafe { view.Anonymous.Texture2D };
+                    let available = mips.checked_sub(range.MostDetailedMip)?;
+                    if available == 0
+                        || range.MipLevels == 0
+                        || (range.MipLevels != u32::MAX && range.MipLevels > available)
+                        || range.PlaneSlice != 0
+                        || range.ResourceMinLODClamp.is_nan()
+                    {
+                        return None;
+                    }
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DMS if samples > 1 && layers == 1 => {}
+                D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY if samples > 1 => {
+                    let range = unsafe { view.Anonymous.Texture2DMSArray };
+                    if range.ArraySize == 0
+                        || range.FirstArraySlice.checked_add(range.ArraySize)? > layers
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            view.Format = format(view.Format)?;
+            Some(view)
+        }
+        None => None,
+    };
+    let format = match view {
+        Some(view) => view.Format,
+        None => desc?.Format,
+    };
+    let support = if desc.is_some_and(|desc| desc.SampleDesc.Count > 1) {
+        D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
+    } else {
+        D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+    };
+    if !texture::supports(device, format, support) {
+        return None;
+    }
+    Some(view)
+}
+
 fn write_texture(
     device: &Device,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -924,7 +1024,7 @@ fn write_texture(
     let host = match source.map(|source| source.backing) {
         None => None,
         Some(Backing::Committed(host)) => Some(host),
-        Some(Backing::Address(_)) => return None,
+        Some(Backing::Address(_) | Backing::SampledTexture(_)) => return None,
     };
     let format = |view| match &desc {
         Some(desc) => texture::view_format(desc.Format, view),
@@ -933,65 +1033,7 @@ fn write_texture(
     let mips = desc.map_or(1, |desc| u32::from(desc.MipLevels));
     match (kind, shape) {
         (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, Shape::Shader(words)) => {
-            if desc.is_some_and(|desc| {
-                desc.Flags
-                    .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
-            }) {
-                return None;
-            }
-            let view = match words {
-                Some(words) => {
-                    let mut view = unsafe {
-                        (&raw const words)
-                            .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
-                            .read_unaligned()
-                    };
-                    if !valid_mapping(view.Shader4ComponentMapping) {
-                        return None;
-                    }
-                    let samples = desc.map_or(1, |desc| desc.SampleDesc.Count);
-                    let layers = desc.map_or(1, |desc| u32::from(desc.DepthOrArraySize));
-                    match view.ViewDimension {
-                        D3D12_SRV_DIMENSION_TEXTURE2D if samples == 1 && layers == 1 => {
-                            let range = unsafe { view.Anonymous.Texture2D };
-                            let available = mips.checked_sub(range.MostDetailedMip)?;
-                            if available == 0
-                                || range.MipLevels == 0
-                                || (range.MipLevels != u32::MAX && range.MipLevels > available)
-                                || range.PlaneSlice != 0
-                                || range.ResourceMinLODClamp.is_nan()
-                            {
-                                return None;
-                            }
-                        }
-                        D3D12_SRV_DIMENSION_TEXTURE2DMS if samples > 1 && layers == 1 => {}
-                        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY if samples > 1 => {
-                            let range = unsafe { view.Anonymous.Texture2DMSArray };
-                            if range.ArraySize == 0
-                                || range.FirstArraySlice.checked_add(range.ArraySize)? > layers
-                            {
-                                return None;
-                            }
-                        }
-                        _ => return None,
-                    }
-                    view.Format = format(view.Format)?;
-                    Some(view)
-                }
-                None => None,
-            };
-            let format = match view {
-                Some(view) => view.Format,
-                None => desc?.Format,
-            };
-            let support = if desc.is_some_and(|desc| desc.SampleDesc.Count > 1) {
-                D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
-            } else {
-                D3D12_FORMAT_SUPPORT1_SHADER_LOAD
-            };
-            if !texture::supports(device, format, support) {
-                return None;
-            }
+            let view = texture_shader_view(device, desc, words)?;
             unsafe {
                 device.host.CreateShaderResourceView(
                     host.as_ref(),

@@ -746,6 +746,7 @@ impl RootBuffer {
         }
         match backing {
             Backing::Committed(resource) => Self::new(kind, resource, offset, None, None),
+            Backing::SampledTexture(_) => None,
             Backing::Address(mapping) => {
                 let bytes = if kind == RootKind::Constant {
                     remaining.min(64 << 10)

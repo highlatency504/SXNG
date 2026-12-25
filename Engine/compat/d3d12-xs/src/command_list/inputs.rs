@@ -47,6 +47,7 @@ impl InputBuffer {
                 staging: None,
                 shadow: None,
             }),
+            Backing::SampledTexture(_) => None,
             Backing::Address(mapping) => {
                 let shadow = match mapping.existing_shadow().ok()? {
                     Some(shadow) => Some(shadow),
