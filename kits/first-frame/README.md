@@ -29,5 +29,6 @@ The kit reuses the device, resource, descriptor and command helpers of [`kits/co
 | F08 | A compute shader writes the F01 pattern. Grouped texture barriers transition the surface to a render target, then through compute-accessible generic read to a copy source. | A rectangle drawn between the barriers replaces the expected pixels. Every pixel outside that rectangle retains the shader's output. A malformed group is rejected before recording. |
 | F09 | A global group and a whole-buffer group separate two GPU copies to the same destination. | Readback contains the second copy byte for byte. A buffer barrier with a partial range reports a diagnostic. |
 | F10 | The guest submits the F04 frame with an origin token and extended submission option word 3. | The fence completes and the frame matches F04 pixel for pixel. Option word 4 reports a diagnostic before execution. |
+| F11 | The guest creates an addressed 2560×1440 RGBA16 float texture in unordered-access layout, writes it through a UAV and clears a subrectangle through an RTV. | The resource reports the guest address and both capabilities. The GPU readback preserves the expected half-float texels from both operations. |
 
 F04 exercises presentation and F05 exercises the raster pipeline and color readback. Guest-native shader translation and game rendering are tracked separately.
