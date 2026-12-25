@@ -2,12 +2,13 @@ use crate::activity;
 use crate::controls::publish_input_profile;
 use crate::storage::{lock, read, write};
 use crate::{
-    Activities, EffectiveProfile, GameInstallation, LauncherError, Result, Runner, RunnerError,
-    launch_profile,
+    Activities, Backups, EffectiveProfile, GameInstallation, LauncherError, Result, Runner,
+    RunnerError, launch_profile, load_preferences,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -178,7 +179,8 @@ impl SessionSupervisor {
         let worker = thread::Builder::new()
             .name("sxng-session".into())
             .spawn(move || {
-                let result = runner.run(&game, &root, &profile, &controls, &cancellation);
+                let result = protect_saves(&root, game.id)
+                    .and_then(|()| runner.run(&game, &root, &profile, &controls, &cancellation));
                 completed.ended_at = Some(Utc::now().to_rfc3339());
                 match result {
                     Ok(report) => {
@@ -267,6 +269,22 @@ impl SessionSupervisor {
             let _ = worker.join();
         }
     }
+}
+
+fn protect_saves(root: &Path, id: Uuid) -> std::result::Result<(), RunnerError> {
+    load_preferences(root)
+        .and_then(|preferences| {
+            if preferences.backup_before_session {
+                Backups::new(root, id).protect()
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|error| {
+            RunnerError::Failed(
+                json!({ "phase": "backup", "message": error.to_string() }).to_string(),
+            )
+        })
 }
 
 impl Drop for SessionSupervisor {

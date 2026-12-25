@@ -55,8 +55,19 @@ struct Catalog {
 #[serde(rename_all = "camelCase")]
 struct RemovedInstallation {
     id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     executable_path: PathBuf,
     imported_at: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedTitle {
+    pub id: Uuid,
+    pub title: String,
+    pub executable_path: PathBuf,
+    pub available: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -211,6 +222,7 @@ impl Library {
         });
         removed.push(RemovedInstallation {
             id,
+            title: Some(game.title),
             executable_path: game.executable_path,
             imported_at: game.imported_at,
         });
@@ -255,6 +267,33 @@ impl Library {
             "data:{mime};base64,{}",
             STANDARD.encode(bytes)
         )))
+    }
+
+    pub fn removed_titles(&self) -> Result<Vec<RemovedTitle>> {
+        let games = self.list()?;
+        Ok(self
+            .removed()?
+            .into_iter()
+            .filter(|entry| {
+                games.iter().all(|game| {
+                    game.id != entry.id
+                        && !paths_equal(&game.executable_path, &entry.executable_path)
+                })
+            })
+            .map(|entry| RemovedTitle {
+                id: entry.id,
+                title: entry.title.unwrap_or_else(|| {
+                    entry
+                        .executable_path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+                available: entry.executable_path.is_file(),
+                executable_path: entry.executable_path,
+            })
+            .collect())
     }
 
     fn removed(&self) -> Result<Vec<RemovedInstallation>> {
