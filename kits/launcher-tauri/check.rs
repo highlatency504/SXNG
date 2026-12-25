@@ -631,6 +631,60 @@ fn runner_results_cancellation_and_restart() {
 }
 
 #[test]
+fn sessions_receive_the_control_preset_of_their_title() {
+    let fixture = Fixture::new();
+    let root = fixture.join("data");
+    let runner = Runner::new(PathBuf::from(env::var_os("SXNG_TEST_RUNNER").unwrap()));
+    let supervisor = SessionSupervisor::new(root.clone(), runner).unwrap();
+    let library = Library::new(&root);
+    let import = |name: &str| {
+        library
+            .import(&fixture.exe(name))
+            .unwrap()
+            .imported
+            .remove(0)
+    };
+    let (assigned, other) = (import("assigned.exe"), import("other.exe"));
+    let store = Presets::<ControlSettings>::new(&root);
+    let mut settings = ControlSettings::default();
+    settings.mouse.sensitivity = 250;
+    settings.keys.insert(KeyTarget::A, Some("Enter".into()));
+    let state = store
+        .apply(PresetAction::Create {
+            name: "Precise".into(),
+            settings: Some(settings),
+        })
+        .unwrap();
+    store
+        .apply(PresetAction::Assign {
+            installation: assigned.id,
+            id: Some(state.presets[1].id),
+        })
+        .unwrap();
+    for (game, sensitivity, key) in [(&assigned, 250, "Enter"), (&other, 100, "Space")] {
+        let session = supervisor.start(game.clone()).unwrap();
+        assert_eq!(
+            terminal(&supervisor, session.id).phase,
+            SessionPhase::Completed
+        );
+        let received = fs::read_to_string(root.join("received-profile.json")).unwrap();
+        for expected in [
+            r#""schemaVersion":1"#.to_string(),
+            format!(r#""sensitivity":{sensitivity}"#),
+            format!(r#""a":"{key}""#),
+        ] {
+            assert!(received.contains(&expected), "{expected} in {received}");
+        }
+    }
+    let document = root.join("launcher-control-presets.json");
+    let unsupported = r#"{"schemaVersion":9}"#;
+    fs::write(&document, unsupported).unwrap();
+    assert!(supervisor.start(assigned).is_err());
+    assert_eq!(fs::read_to_string(&document).unwrap(), unsupported);
+    assert_eq!(supervisor.snapshot().len(), 2);
+}
+
+#[test]
 fn missing_runner_is_reported() {
     let fixture = Fixture::new();
     let library = Library::new(fixture.join("data"));
