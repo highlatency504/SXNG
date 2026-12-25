@@ -606,11 +606,7 @@ unsafe fn create_texture_at_address(
     let Some(state) = texture::state_for_layout(D3D12_BARRIER_LAYOUT(initial_layout)) else {
         return E_NOTIMPL;
     };
-    let forbidden = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if desc.Flags.contains(forbidden)
-        || !texture::is_depth(&desc)
-            && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-    {
+    if !texture::is_depth(&desc) && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
         return E_NOTIMPL;
     }
     let Some(footprint) = allocation::footprint(&desc) else {
