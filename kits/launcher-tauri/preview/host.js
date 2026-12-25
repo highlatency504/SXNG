@@ -41,7 +41,7 @@
         ArtworkPath: null,
         ImportedAt: minutes(1440 * (index + 3)),
         IsFavorite: favorite,
-        IsTrusted: false,
+        IsTrusted: variant.has("trusted") && index < 3,
         Artwork: null,
       }));
   const config = {
@@ -87,9 +87,9 @@
     }
     return totals;
   };
-  let preferences = {
-    Language: variant.get("lang") ?? "es",
-    UseGlass: !variant.has("graphite"),
+  const defaults = {
+    Language: "es",
+    UseGlass: true,
     Animations: true,
     StartupPage: 0,
     StartMaximized: false,
@@ -100,7 +100,54 @@
     InterfaceScale: 100,
     AmbientArtwork: true,
     MinimizeOnLaunch: false,
+    Accent: "aqua",
+    AmbientIntensity: 100,
+    CoverSize: "medium",
+    BackupBeforeSession: false,
   };
+  let preferences = {
+    ...defaults,
+    Language: variant.get("lang") ?? "es",
+    UseGlass: !variant.has("graphite"),
+    Accent: variant.get("accent") ?? "aqua",
+    InterfaceScale: Number(variant.get("scale") ?? 100),
+  };
+  let writes = 0;
+  const MIB = 1048576;
+  const copy = (value, age, bytes, automatic) => ({
+    id: id(700 + value),
+    createdAt: minutes(age),
+    automatic,
+    files: 6,
+    bytes: bytes * MIB,
+  });
+  let usage = games.length
+    ? [
+        [1, 182, 1240, 36, [copy(1, 100, 182, true), copy(2, 60 * 48, 176, false), copy(3, 60 * 24 * 40, 90, false)]],
+        [2, 64, 2310, 12, [copy(4, 60 * 22, 64, true)]],
+        [3, 9, 420, 3, []],
+        [4, 28, 0, 5, []],
+        [42, 14, 96, 0, []],
+      ].map(([index, saves, cache, logs, backups]) => ({
+        id: id(index),
+        title: titles[index - 1]?.[0] ?? null,
+        saves: saves * MIB,
+        cache: cache * MIB,
+        logs: logs * MIB,
+        backups,
+      }))
+    : [];
+  const storage = () => ({
+    installations: usage,
+    freeBytes: 412316860416,
+    totalBytes: 1999307276288,
+  });
+  let removed = games.length
+    ? [
+        { id: id(60), title: "Ember Coast", executablePath: "D:\\Library\\EmberCoast\\bin\\EmberCoast.exe", available: true },
+        { id: id(61), title: "Quiet Static", executablePath: "F:\\Old drive\\QuietStatic\\QuietStatic.exe", available: false },
+      ]
+    : [];
   let live = null;
   let catalog = games;
   const profiles = {};
@@ -236,6 +283,7 @@
     bootstrap: () => ({
       ...library(),
       preferences,
+      defaultPreferences: defaults,
       preferencesError: variant.has("damaged")
         ? "expected value at line 1 column 1"
         : null,
@@ -253,14 +301,62 @@
       (catalog = catalog.map((game) =>
         game.Id === target ? { ...game, IsTrusted: enabled } : game,
       )),
-    remove_game: ({ id: target }) =>
-      (catalog = catalog.filter((game) => game.Id !== target)),
-    import_games: ({ path }) => ({
-      Games: catalog,
-      Imported: catalog.filter((game) => game.ExecutablePath === path),
-      Added: 0,
-      SkippedFolders: 0,
-    }),
+    remove_game: ({ id: target }) => {
+      const { Title, ExecutablePath } = catalog.find((game) => game.Id === target);
+      removed = [...removed, { id: target, title: Title, executablePath: ExecutablePath, available: true }];
+      return (catalog = catalog.filter((game) => game.Id !== target));
+    },
+    removed_games: () => removed,
+    import_games: ({ path }) => {
+      const entry = removed.find((title) => title.executablePath === path);
+      if (entry) {
+        removed = removed.filter((title) => title !== entry);
+        catalog = [
+          ...catalog,
+          games.find((game) => game.Id === entry.id) ?? {
+            ...games[7],
+            Id: entry.id,
+            Title: entry.title,
+            ExecutablePath: path,
+          },
+        ];
+      }
+      return {
+        Games: catalog,
+        Imported: catalog.filter((game) => game.ExecutablePath === path),
+        Added: entry ? 1 : 0,
+        SkippedFolders: 0,
+      };
+    },
+    storage_usage: storage,
+    clear_storage: ({ area, id: target }) => {
+      usage = usage.map((entry) =>
+        !target || entry.id === target ? { ...entry, [area]: 0 } : entry,
+      );
+      return storage();
+    },
+    backups: ({ id: target, action }) => {
+      usage = usage.map((entry) => {
+        if (entry.id !== target) return entry;
+        const current = (automatic) => ({
+          ...copy(20 + sequence++, 0, 0, automatic),
+          bytes: entry.saves,
+        });
+        if (action.type === "create")
+          return { ...entry, backups: [current(false), ...entry.backups] };
+        if (action.type === "remove")
+          return {
+            ...entry,
+            backups: entry.backups.filter((item) => item.id !== action.backup),
+          };
+        return {
+          ...entry,
+          saves: entry.backups.find((item) => item.id === action.backup).bytes,
+          backups: [current(true), ...entry.backups],
+        };
+      });
+      return storage();
+    },
     artwork: ({ id: target, landscape }) => {
       const index = Number(target.slice(-12)) - 1;
       return titles[index] ? art(index, landscape) : null;
@@ -277,7 +373,12 @@
       profiles[target] ?? { cacheMode: null, sessionTimeoutMs: null },
     save_title_profile: ({ id: target, profile }) => (profiles[target] = profile),
     resolve_title_profile: () => config,
-    set_preferences: ({ preferences: next }) => (preferences = next),
+    set_preferences: async ({ preferences: next }) => {
+      if (variant.has("slow"))
+        await new Promise((resolve) => setTimeout(resolve, writes++ ? 5 : 120));
+      window.previewWrites = [...(window.previewWrites ?? []), next];
+      return (preferences = next);
+    },
     clear_history: () => {
       history = [];
       return sessions();
@@ -358,7 +459,9 @@
       if (command.startsWith("plugin:")) return null;
       const handler = handlers[command];
       if (!handler) throw new Error(`Preview host has no handler for ${command}.`);
-      return structuredClone(handler(JSON.parse(JSON.stringify(args))) ?? null);
+      return structuredClone(
+        (await handler(JSON.parse(JSON.stringify(args)))) ?? null,
+      );
     },
   };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };

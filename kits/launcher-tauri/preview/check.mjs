@@ -33,15 +33,14 @@ after(async () => {
   await server?.close();
 });
 
-async function open(query = "", [width, height] = [1320, 840], scale = 1) {
+async function open(query = "", [width, height] = [1320, 840]) {
   await browser.resize(width, height);
   await browser.open(`${ORIGIN}?${query}`);
-  await browser.evaluate((value) => {
+  await browser.evaluate(() => {
     const style = document.createElement("style");
     style.textContent = "*, *::before, *::after { animation: none !important; transition: none !important; }";
     document.head.append(style);
-    document.documentElement.style.setProperty("--scale", value);
-  }, scale);
+  });
   await wait(SETTLE);
 }
 async function click(selector, index = 0) {
@@ -53,6 +52,19 @@ async function click(selector, index = 0) {
     },
     selector,
     index,
+  );
+  await wait(SETTLE);
+}
+async function type(selector, value) {
+  await browser.evaluate(
+    (target, next) => {
+      const element = document.querySelector(target);
+      element.focus();
+      element.value = next;
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+    selector,
+    value,
   );
   await wait(SETTLE);
 }
@@ -73,11 +85,18 @@ async function pages(visit) {
     await click(tabs, index);
     if (page !== "settings") await visit(page);
   }
-  const sections = (await text(".settings nav button")).length;
+  const sections = (await text(".settings nav .place")).length;
   for (let index = 0; index < sections; index += 1) {
-    await click(".settings nav button", index);
+    await click(".settings nav .place", index);
     await visit(`settings-${index}`);
   }
+  await type(".settings input[type=search]", "a");
+  await visit("settings-search");
+  await click(".settings .search .icon-button");
+  await click(".settings nav .place", 3);
+  await click(".titles .title");
+  await visit("storage");
+  await click("dialog[open] .icon-button");
   await click(tabs, 1);
   await click(".card .open");
   for (let index = 0; index < 3; index += 1) {
@@ -89,7 +108,7 @@ async function pages(visit) {
 function overflow() {
   const found = [];
   const skipped = "svg, .brand, .mark, .sr-only";
-  for (const element of document.querySelectorAll(".page *, header *, .dock *, .hints *")) {
+  for (const element of document.querySelectorAll(".page *, header *, .dock *, .hints *, dialog *")) {
     if (element.closest(skipped)) continue;
     const { width, height, right } = element.getBoundingClientRect();
     if (!width || !height) continue;
@@ -101,7 +120,7 @@ function overflow() {
     if (!element.closest("nav") && style.overflowX === "visible" && element.clientWidth && excess > 12)
       found.push(`${name} holds ${excess} px more than its width`);
   }
-  const controls = [...document.querySelectorAll("header, .page")].flatMap((area) =>
+  const controls = [...document.querySelectorAll("header, .page, dialog[open]")].flatMap((area) =>
     [...area.querySelectorAll("button, select, input, .filter, .segmented")]
       .filter((element) => {
         for (let node = element; node !== area; node = node.parentElement)
@@ -114,12 +133,18 @@ function overflow() {
     (ariaLabel ?? (textContent.trim() || className)).slice(0, 30);
   controls.forEach(({ element, box }, index) => {
     for (const other of controls.slice(index + 1)) {
-      if (element.contains(other.element) || element.closest("header") !== other.element.closest("header")) continue;
+      if (element.contains(other.element) || element.closest("header, dialog") !== other.element.closest("header, dialog")) continue;
       const across = Math.min(box.right, other.box.right) - Math.max(box.left, other.box.left);
       const down = Math.min(box.bottom, other.box.bottom) - Math.max(box.top, other.box.top);
       if (across > 2 && down > 2) found.push(`"${label(element)}" overlaps "${label(other.element)}"`);
     }
   });
+  const menu = document.querySelector(".settings nav");
+  if (menu && getComputedStyle(menu).position === "sticky") {
+    const limit = document.querySelector(".hints")?.getBoundingClientRect().top ?? innerHeight;
+    const excess = Math.round(menu.getBoundingClientRect().bottom - limit);
+    if (excess > 0) found.push(`the settings sections end ${excess} px below the window`);
+  }
   for (const group of document.querySelectorAll(".find .segmented")) {
     const { top } = group.getBoundingClientRect();
     const row = [...group.parentElement.children].filter(
@@ -131,19 +156,19 @@ function overflow() {
 }
 
 for (const { name, query, sizes, scales } of [
-  { name: "pointer", query: "norunner&pad=xbox", sizes: [[760, 560], [1000, 700], [1320, 840], [1920, 1080]], scales: [0.8, 1, 1.3] },
-  { name: "controller", query: "pad=xbox&lang=en", sizes: [[1280, 720], [1920, 1080]], scales: [1, 1.3] },
+  { name: "pointer", query: "norunner&trusted&pad=xbox", sizes: [[760, 560], [1000, 700], [1320, 840], [1920, 1080]], scales: [80, 100, 130] },
+  { name: "controller", query: "pad=xbox&lang=en", sizes: [[1280, 720], [1920, 1080]], scales: [100, 130] },
 ])
   test(`every page fits the window with a ${name}`, async () => {
     const problems = [];
     for (const size of sizes)
       for (const scale of scales) {
-        await open(query, size, scale);
+        await open(`${query}&scale=${scale}`, size);
         if (name === "controller") await click("header .icon-button");
         await pages(async (page) => {
           for (const problem of await browser.evaluate(overflow))
-            problems.push(`${size.join("x")} at ${scale}, ${page}: ${problem}`);
-          if (scale === 1) await capture(`${name}-${size[0]}-${page}`);
+            problems.push(`${size.join("x")} at ${scale} %, ${page}: ${problem}`);
+          if (scale === 100) await capture(`${name}-${size[0]}-${page}`);
         });
       }
     assert.deepEqual(problems, []);
@@ -243,6 +268,213 @@ test("every launcher error has a Spanish sentence", async () => {
     });
   }, sentences);
   assert.deepEqual(untranslated, []);
+});
+
+test("the settings search finds an entry and opens it", async () => {
+  await open("lang=en");
+  await click("header nav .tab", 4);
+  const search = ".settings input[type=search]";
+  const names = () => text(".results strong");
+  await type(search, "INICIO");
+  assert.ok((await names()).includes("Start on"));
+  await type(search, "teclas asignar");
+  assert.deepEqual(await names(), ["Keyboard and mouse"]);
+  await type(search, "dead zone");
+  assert.deepEqual(await names(), ["Sticks"]);
+  await click(".results button");
+  await wait(SETTLE);
+  assert.deepEqual(await text(".place.current"), ["Controls"]);
+  assert.deepEqual(await text(".editor [aria-selected=true]"), ["Sticks"]);
+  assert.equal(await browser.evaluate(() => document.activeElement.textContent.trim()), "Sticks");
+  await type(search, "nothing like this");
+  assert.deepEqual(await names(), []);
+  assert.equal((await text(".settings .empty")).length, 1);
+  await click(".settings .search .icon-button");
+  assert.deepEqual(await text(".place.current"), ["Controls"]);
+  await type(search, "language");
+  await browser.evaluate(() =>
+    dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true })),
+  );
+  await wait(SETTLE);
+  await type("dialog input", "vibration");
+  const options = await text("dialog [role=option]");
+  await click("dialog [role=option]", options.findIndex((entry) => entry.includes("Triggers and vibration")));
+  assert.deepEqual(await names(), []);
+  assert.deepEqual(await text(".editor [aria-selected=true]"), ["Triggers and vibration"]);
+});
+
+test("every setting can be reached from the search", async () => {
+  await open("trusted&pad=xbox");
+  const result = await browser.evaluate(async () => {
+    const { app } = await import("/src/store.svelte.ts");
+    const { SETTINGS, settingIds } = await import("/src/settings.ts");
+    const pause = (time) => new Promise((done) => setTimeout(done, time));
+    const lost = [];
+    for (const id of settingIds) {
+      if (id === "shortcuts" || id === "about") continue;
+      app.openSetting(id);
+      await pause(60);
+      const target = document.querySelector(".spotlight");
+      const box = target?.getBoundingClientRect();
+      if (!box || box.top < 0 || box.top > innerHeight) lost.push(id);
+    }
+    const known = new Set(Object.values(SETTINGS).flatMap(({ key }) => key ?? []));
+    return { lost, unlisted: Object.keys(app.defaults).filter((key) => !known.has(key)) };
+  });
+  assert.deepEqual(result, { lost: [], unlisted: [] });
+});
+
+test("changed settings return to their initial values", async () => {
+  await open("lang=en");
+  await click("header nav .tab", 4);
+  await click(".settings nav .place", 1);
+  const state = () =>
+    browser.evaluate(() => [
+      document.documentElement.dataset.surface,
+      document.documentElement.dataset.motion,
+      document.querySelectorAll(".reset").length,
+      !!document.querySelector(".content > header .link"),
+    ]);
+  assert.deepEqual(await state(), ["glass", "on", 0, false]);
+  await click(".theme", 1);
+  await click("[role=switch]", 1);
+  assert.deepEqual(await state(), ["graphite", "off", 1, true]);
+  await click(".reset");
+  assert.deepEqual(await state(), ["graphite", "on", 0, true]);
+  await click(".content > header .link");
+  assert.deepEqual(await state(), ["glass", "on", 0, false]);
+  await click(".toast .link");
+  assert.deepEqual(await state(), ["graphite", "on", 0, true]);
+  await click(".settings nav .place");
+  await click(".content .button.ghost");
+  assert.equal((await state())[0], "glass");
+  assert.equal(await browser.evaluate(() => document.documentElement.lang), "en");
+});
+
+test("the layout follows the interface size", async () => {
+  await open("lang=en", [1000, 700]);
+  await click("header nav .tab", 4);
+  await click(".settings nav .place", 1);
+  const columns = () =>
+    browser.evaluate(
+      () => getComputedStyle(document.querySelector(".settings")).gridTemplateColumns.split(" ").length,
+    );
+  assert.equal(await columns(), 2);
+  await click(".segmented button", 5);
+  assert.equal(await columns(), 1);
+  await click(".segmented button", 2);
+  assert.equal(await columns(), 2);
+});
+
+test("fast changes keep the last value", async () => {
+  await open("lang=en&slow");
+  await click("header nav .tab", 4);
+  await click(".settings nav .place", 1);
+  const slider = ".slider input";
+  for (const value of [90, 80, 70, 60, 45]) await type(slider, String(value));
+  await wait(400);
+  const [shown, writes] = await browser.evaluate(
+    (target) => [
+      document.querySelector(target).value,
+      window.previewWrites.map((entry) => entry.AmbientIntensity),
+    ],
+    slider,
+  );
+  assert.equal(shown, "45");
+  assert.equal(writes.at(-1), 45);
+  assert.deepEqual(writes, [...writes].sort((first, second) => second - first));
+});
+
+test("accents stay readable and can follow the artwork", async () => {
+  const measure = () =>
+    browser.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      const probe = document.createElement("i");
+      document.body.append(probe);
+      const light = (name) => {
+        probe.style.color = `var(${name})`;
+        context.fillStyle = getComputedStyle(probe).color;
+        context.fillRect(0, 0, 1, 1);
+        const [red, green, blue] = [...context.getImageData(0, 0, 1, 1).data].map((value) =>
+          value / 255 <= 0.04045 ? value / 255 / 12.92 : ((value / 255 + 0.055) / 1.055) ** 2.4,
+        );
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+      };
+      const contrast = (first, second) => {
+        const [low, high] = [light(first), light(second)].sort((one, two) => one - two);
+        return (high + 0.05) / (low + 0.05);
+      };
+      const result = {
+        accent: getComputedStyle(document.documentElement).getPropertyValue("--accent"),
+        ink: Math.min(contrast("--accent-ink", "--accent-light"), contrast("--accent-ink", "--accent-deep")),
+        surface: contrast("--accent", "--ink-3-solid"),
+      };
+      probe.remove();
+      return result;
+    });
+  const accents = new Set();
+  for (const accent of ["aqua", "blue", "violet", "pink", "orange", "lime", "artwork"]) {
+    await open(`accent=${accent}`);
+    await wait(accent === "artwork" ? 400 : 0);
+    const result = await measure();
+    assert.ok(result.ink >= 4.5 && result.surface >= 4.5, `${accent}: ${JSON.stringify(result)}`);
+    accents.add(result.accent);
+  }
+  assert.equal(accents.size, 7);
+  await click(".card .open", 1);
+  await wait(400);
+  assert.ok(!accents.has((await measure()).accent));
+});
+
+test("save copies are created, restored and deleted", async () => {
+  await open("lang=en");
+  await click("header nav .tab", 4);
+  await click(".settings nav .place", 3);
+  await click(".titles .title", 1);
+  const dialog = "dialog .space";
+  const details = () => text(`${dialog} li small`);
+  assert.deepEqual(await text(`${dialog} h2`), ["Aurora Drift"]);
+  assert.equal((await details()).length, 3);
+  await click(`${dialog} .section-header .button`);
+  assert.equal((await details()).length, 4);
+  assert.match((await details())[0], /^182 MB, 6 files$/);
+  await click(`${dialog} li .button`, 3);
+  assert.deepEqual(await text("dialog .copy h2"), ["Restore this copy?"]);
+  await click("dialog .copy .primary");
+  assert.equal((await details()).length, 5);
+  assert.match((await details())[0], /automatic$/);
+  assert.equal((await text(`${dialog} .parts dd`))[0], "90 MB");
+  await click(`${dialog} li .icon-button`);
+  await click("dialog .copy .danger");
+  assert.equal((await details()).length, 4);
+  await click(`${dialog} .parts .link`, 2);
+  await click("dialog .copy .danger");
+  assert.equal((await text(`${dialog} .parts dd`))[2], "0 B");
+  await click(`${dialog} header .icon-button`);
+  assert.equal(await browser.evaluate(() => !!document.querySelector("dialog[open]")), false);
+  await click(".usage .button");
+  await click("dialog .copy .danger");
+  assert.equal((await text(".usage dd"))[2], "0 B");
+});
+
+test("a removed title can be brought back", async () => {
+  await open("lang=en");
+  await click("header nav .tab", 4);
+  await click(".settings nav .place", 2);
+  const titles = () =>
+    browser.evaluate(() =>
+      [...document.querySelectorAll(".panel:last-of-type .row")].map((row) => [
+        row.querySelector("strong").textContent,
+        row.querySelector("button").disabled,
+      ]),
+    );
+  assert.deepEqual(await titles(), [["Ember Coast", false], ["Quiet Static", true]]);
+  await click(".panel:last-of-type .row button");
+  assert.deepEqual(await titles(), [["Quiet Static", true]]);
+  await click("header nav .tab", 1);
+  assert.ok((await text(".card strong")).includes("Ember Coast"));
 });
 
 test("damaged settings are reported and the library opens", async () => {
