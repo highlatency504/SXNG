@@ -5,7 +5,7 @@ use sxng_engine::pe::{self, InspectError};
 #[cfg(all(windows, target_arch = "x86_64"))]
 use sxng_engine::{
     hle,
-    session::{EffectiveConfig, SpaceError},
+    session::{EffectiveConfig, INPUT_PROFILE_VARIABLE, SpaceError},
 };
 
 mod arguments;
@@ -20,9 +20,10 @@ use guest::{
 
 const SCHEMA_VERSION: u32 = 1;
 const USAGE: &str = "usage: sxng-runner inspect <image> | link <guest.exe|guest.dll> | \
-    session <image> --data-dir <dir> --installation <guid> [--set key=value]... | \
+    session <image> --data-dir <dir> --installation <guid> [--set key=value]... \
+    [--input-profile <file>] | \
     run <guest.exe|guest.dll> (--state-dir <dir> | --data-dir <dir> --installation <guid> \
-    [--set key=value]...) [--trace]";
+    [--set key=value]... [--input-profile <file>]) [--trace]";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +107,7 @@ fn run(image: &Path, state: State, trace: bool) -> ExitCode {
         }
     };
     emit_phase("preflight");
+    unsafe { env::remove_var(INPUT_PROFILE_VARIABLE) };
     match state {
         State::Directory(directory) => {
             let image = match GuestImage::open(image) {
@@ -123,6 +125,9 @@ fn run(image: &Path, state: State, trace: bool) -> ExitCode {
                 Ok(ready) => ready,
                 Err(code) => return code,
             };
+            if let Err(error) = unsafe { prepared.publish_input() } {
+                return diagnostic(6, "input", &error.to_string());
+            }
             match unsafe { guest::run(image, prepared.saves(), prepared.time_limit(), emit_phase) }
             {
                 Ok(run) => success(InstallationRun {
@@ -147,6 +152,7 @@ fn prepare(image: &Path, installation: Installation) -> Result<(GuestImage, Prep
         }
         PrepareError::Space(error) => diagnostic(6, "state", &error.to_string()),
         PrepareError::Settings(error) => diagnostic(6, "settings", &error.to_string()),
+        PrepareError::Input(error) => diagnostic(6, "input", &error.to_string()),
     })?;
     Ok((image, prepared))
 }
