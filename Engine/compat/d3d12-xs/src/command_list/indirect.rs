@@ -5,86 +5,24 @@ use windows::Win32::Graphics::{
         D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_INDEX_BUFFER_VIEW,
         D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
         D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, ID3D12CommandSignature,
-        ID3D12GraphicsCommandList, ID3D12Resource,
+        ID3D12CommandSignature, ID3D12GraphicsCommandList,
     },
     Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT},
 };
 
-use super::{COMMAND_LIST, List, resource, unsupported_slot};
+use super::{
+    COMMAND_LIST, List,
+    inputs::{InputBuffer, VertexStreams},
+    resource, unsupported_slot,
+};
 
 pub(super) const EXECUTE_SLOT: usize = 61;
 use crate::{
     device::Device,
-    resource::Backing,
     signature::Signature,
     upload::AddressRead,
     writeback::{BufferRead, ShaderCall, ShadowUse},
 };
-
-struct InputBuffer {
-    native: ID3D12Resource,
-    offset: u64,
-    staging: Option<AddressRead>,
-    shadow: Option<ShadowUse>,
-}
-
-impl InputBuffer {
-    fn guest(
-        device: &Device,
-        backing: Backing,
-        flags: D3D12_RESOURCE_FLAGS,
-        offset: u64,
-        bytes: u64,
-        read: BufferRead,
-    ) -> Option<Self> {
-        match backing {
-            Backing::Committed(native) => Some(Self {
-                native,
-                offset,
-                staging: None,
-                shadow: None,
-            }),
-            Backing::Address(mapping) => {
-                let shadow = match mapping.existing_shadow().ok()? {
-                    Some(shadow) => Some(shadow),
-                    None if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                        && device.supports_enhanced_barriers() =>
-                    {
-                        Some(mapping.shadow(device).ok()?)
-                    }
-                    None => None,
-                };
-                if let Some(shadow) = shadow {
-                    let usage = ShadowUse::buffer(shadow, offset, bytes, read)?;
-                    return Some(Self {
-                        native: usage.shadow.native.clone(),
-                        offset,
-                        staging: None,
-                        shadow: Some(usage),
-                    });
-                }
-                let address = mapping.base().checked_add(usize::try_from(offset).ok()?)?;
-                Self::stage(device, address as u64, bytes)
-            }
-        }
-    }
-
-    fn stage(device: &Device, address: u64, bytes: u64) -> Option<Self> {
-        let address = usize::try_from(address).ok()?;
-        let bytes = usize::try_from(bytes).ok()?;
-        if !resource::graphics_readable_range(address, bytes) {
-            return None;
-        }
-        let staging = AddressRead::new(device, address, bytes).ok()?;
-        Some(Self {
-            native: staging.resource.clone(),
-            offset: 0,
-            staging: Some(staging),
-            shadow: None,
-        })
-    }
-}
 
 pub(super) struct IndexBuffer {
     buffer: InputBuffer,
@@ -107,14 +45,8 @@ impl IndexBuffer {
         {
             return None;
         }
-        let buffer = match device.views.input_at(address, bytes) {
-            Some((backing, flags, offset)) => {
-                InputBuffer::guest(device, backing, flags, offset, bytes, BufferRead::Index)?
-            }
-            None => InputBuffer::stage(device, address, bytes)?,
-        };
-        view.BufferLocation =
-            unsafe { buffer.native.GetGPUVirtualAddress() }.checked_add(buffer.offset)?;
+        let buffer = InputBuffer::at(device, address, bytes, BufferRead::Index)?;
+        view.BufferLocation = buffer.gpu_address()?;
         Some(Arc::new(Self { buffer, view }))
     }
 
@@ -138,16 +70,19 @@ pub(super) struct Invocation {
 #[derive(Default)]
 pub(crate) struct Operands {
     pub(super) index: Option<Arc<IndexBuffer>>,
+    pub(super) vertices: Option<Arc<VertexStreams>>,
     pub(super) indirect: Option<Invocation>,
 }
 
 impl Operands {
     fn buffers(&self) -> impl Iterator<Item = &InputBuffer> {
-        self.index.iter().map(|index| &index.buffer).chain(
-            self.indirect.iter().flat_map(|invocation| {
+        self.vertices
+            .iter()
+            .flat_map(|streams| streams.buffers())
+            .chain(self.index.iter().map(|index| &index.buffer))
+            .chain(self.indirect.iter().flat_map(|invocation| {
                 std::iter::once(&invocation.arguments).chain(&invocation.count)
-            }),
-        )
+            }))
     }
 
     pub(crate) fn shadow_uses(&self) -> impl Iterator<Item = &ShadowUse> {

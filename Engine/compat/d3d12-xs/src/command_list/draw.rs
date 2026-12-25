@@ -24,6 +24,7 @@ use super::{
     },
     List, Recording,
     indirect::{self, IndexBuffer},
+    inputs::VertexStreams,
     shading_rate,
 };
 
@@ -60,6 +61,7 @@ pub(super) struct Raster {
     depth_bounds: Option<[f32; 2]>,
     targets: Targets,
     pub(super) index: Option<Arc<IndexBuffer>>,
+    pub(super) vertices: Option<Arc<VertexStreams>>,
     pub(super) shading_rate: Option<shading_rate::Rate>,
 }
 

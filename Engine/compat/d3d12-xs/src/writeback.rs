@@ -195,12 +195,13 @@ pub(super) enum BufferRead {
     Constant,
     Indirect,
     Index,
+    Vertex,
 }
 
 impl BufferRead {
     fn state(self) -> State {
         match self {
-            Self::Constant => State::VERTEX_CONSTANT,
+            Self::Constant | Self::Vertex => State::VERTEX_CONSTANT,
             Self::Indirect => State::INDIRECT_ARGUMENT,
             Self::Index => State::INDEX,
         }
@@ -219,6 +220,10 @@ impl BufferRead {
             Self::Index => (
                 D3D12_BARRIER_SYNC_INDEX_INPUT,
                 D3D12_BARRIER_ACCESS_INDEX_BUFFER,
+            ),
+            Self::Vertex => (
+                D3D12_BARRIER_SYNC_VERTEX_SHADING,
+                D3D12_BARRIER_ACCESS_VERTEX_BUFFER,
             ),
         }
     }
@@ -358,7 +363,7 @@ pub(super) fn record_shader_work(
         | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
         | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
     if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
-        before_access |= D3D12_BARRIER_ACCESS_INDEX_BUFFER;
+        before_access |= D3D12_BARRIER_ACCESS_INDEX_BUFFER | D3D12_BARRIER_ACCESS_VERTEX_BUFFER;
     }
     for (shadow, sync, after) in resources.values() {
         buffer_barrier(

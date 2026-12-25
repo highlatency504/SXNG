@@ -12,7 +12,8 @@ use windows::{
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
         D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Resource,
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATES,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Resource,
     },
     Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
@@ -143,7 +144,9 @@ pub(super) unsafe fn transition_target<'a>(
                 || resource.is_buffer()
                     && matches!(
                         D3D12_RESOURCE_STATES(state),
-                        D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                        D3D12_RESOURCE_STATE_INDEX_BUFFER
+                            | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                            | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
                     )
         })
     {
