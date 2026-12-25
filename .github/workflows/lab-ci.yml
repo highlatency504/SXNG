@@ -61,6 +61,8 @@ jobs:
         if: ${{ hashFiles('sxng/Engine/src/session.rs') != '' }}
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State
+      - name: Verify memory ownership and writeback
+        run: python -B sxng-lab/kits/compat-abi/check_xmem.py sxng/Engine/target/x86_64-pc-windows-msvc/release/xmem.dll
       - name: Verify launcher catalogue and native runner sessions
         run: ./sxng-lab/kits/launcher-tauri/check.ps1 -ProductRoot ./sxng -EngineRunner ./sxng/Engine/target/x86_64-pc-windows-msvc/release/sxng-runner.exe
       - name: Verify ray tracing structures on WARP

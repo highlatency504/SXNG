@@ -183,6 +183,23 @@ class XmemCheck(unittest.TestCase):
                 free(pointer, 0)
                 self.assertEqual(ctypes.get_last_error(), 0)
 
+    def test_dsp_work_memory_is_aligned_and_owned_by_the_cpu_allocator(self):
+        allocate = bind("XMemAllocDefault", ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64)
+        free = bind("XMemFreeDefault", None, ctypes.c_void_p, ctypes.c_uint64)
+        attributes = 0xf0814000
+        size = 6 * PAGE_BYTES
+        address = allocate(size, attributes)
+        self.assertTrue(address)
+        try:
+            self.assertEqual(address % PAGE_BYTES, 0)
+            self.assertNotEqual(validate_range(address, size), 0)
+            ctypes.memmove(address + size - 4, b"work", 4)
+            self.assertEqual(ctypes.string_at(address + size - 4, 4), b"work")
+        finally:
+            free(address, attributes)
+        free(address, attributes)
+        self.assertEqual(ctypes.get_last_error(), INVALID_ADDRESS)
+
     def test_unsupported_allocation_flags_and_invalid_size(self):
         alloc = bind("XMemAllocDefault", ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64)
         for size, attrs, status in ((1, 1 << 33, NOT_SUPPORTED), (1, 17 << 24, NOT_SUPPORTED),
