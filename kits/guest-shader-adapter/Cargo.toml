@@ -1,0 +1,10 @@
+[package]
+name = "sxng-guest-shader-adapter-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "=1.0.105"
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+sxng-shader-ir = "=0.1.0"

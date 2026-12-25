@@ -9,7 +9,9 @@ from time import sleep
 import unittest
 import uuid
 
-from check_abi import HR, INVALID_ARGUMENT, NO_INTERFACE, NOT_IMPLEMENTED, OK, OUT, PTR, U32, bind
+from check_abi import HR, INVALID_ARGUMENT, NO_INTERFACE, NOT_IMPLEMENTED, OK, OUT, PTR, TextureDesc, U32, U64, bind
+from check_xmem import MEM_PLACEHOLDER, PAGE_BYTES, PAGE_NOACCESS, release_placeholder
+from check_xg import LayoutOut
 
 
 DIRECTORY = None
@@ -62,6 +64,18 @@ class HeapProperties(c.Structure):
                 ("creation_nodes", U32), ("visible_nodes", U32)]
 
 
+class AllocationInfo(c.Structure):
+    _fields_ = [("size", U64), ("alignment", U64)]
+
+
+class AllocationDesc(c.Structure):
+    _fields_ = TextureDesc._fields_ + [("feedback", U32 * 3)]
+
+
+class AllocationPlacement(c.Structure):
+    _fields_ = [("offset", U64), ("alignment", U64), ("size", U64)]
+
+
 class QueueDesc(c.Structure):
     _fields_ = [("kind", U32), ("priority", c.c_int32), ("flags", U32), ("nodes", U32)]
 
@@ -82,6 +96,66 @@ class XboxDeviceCheck(unittest.TestCase):
     def own(self, obj):
         self.addCleanup(method(obj, 2, U32), obj)
         return obj
+
+    def test_optional_pipeline_queries_allow_guest_fallback(self):
+        device = self.own(make_device(self.create))
+        for slot in (57, 67):
+            with self.subTest(slot=slot):
+                query = method(device, slot, HR, PTR, PTR, OUT)
+                out = PTR(1)
+                self.assertEqual(query(device, None, None, c.byref(out)), NOT_IMPLEMENTED)
+                self.assertIsNone(out.value)
+                self.assertEqual(query(device, None, None, None), NOT_IMPLEMENTED)
+
+    def test_graphics_page_pool_requires_contiguous_mapped_backing(self):
+        xmem = self.modules[0]
+        count_ptr = c.POINTER(c.c_size_t)
+        configure = bind(xmem, "SxngConfigureGraphicsAddressSpace", HR, c.POINTER(U64), c.POINTER(U64))
+        reserve = bind(xmem, "XMemVirtualAlloc", PTR, PTR, c.c_size_t, U32, U64, U32)
+        allocate = bind(xmem, "XMemAllocatePhysicalPages", c.c_int32, U64, count_ptr, count_ptr)
+        free = bind(xmem, "XMemFreePhysicalPages", c.c_int32, c.c_size_t, count_ptr)
+        map_pages = bind(xmem, "XMemMapPhysicalPages", PTR, PTR, c.c_size_t, count_ptr)
+        self.assertEqual(configure(c.byref(U64()), c.byref(U64())), OK)
+        address = reserve(None, 3 * PAGE_BYTES, MEM_PLACEHOLDER, 7, PAGE_NOACCESS)
+        self.assertTrue(address)
+        self.addCleanup(release_placeholder, address, 3)
+        frames = (c.c_size_t * 3)()
+        self.assertTrue(allocate(0, c.byref(c.c_size_t(3)), frames))
+        self.addCleanup(free, 3, frames)
+        self.addCleanup(map_pages, address, 3, None)
+
+        device = self.own(make_device(self.create))
+        other = self.own(make_device(self.create))
+        register = method(device, 74, HR, U64, U32, c.POINTER(U64))
+        unregister = method(device, 75, None, U64)
+        untouched = 0xA7A7A7A7A7A7A7A7
+        token = U64(untouched)
+        self.assertEqual(register(device, address, 1, None), E_POINTER)
+        self.assertEqual(register(device, address, 3, c.byref(token)), INVALID_ARGUMENT)
+        self.assertEqual(token.value, untouched)
+        self.assertEqual(map_pages(address, 3, frames), address)
+
+        for invalid_address, invalid_count in (
+                (address + 1, 1), (address, 0), (address, 4), (0xFFFFFFFFFFFF0000, 1)):
+            self.assertEqual(register(device, invalid_address, invalid_count, c.byref(token)), INVALID_ARGUMENT)
+            self.assertEqual(token.value, untouched)
+        self.assertEqual(register(device, address, 3, c.byref(token)), OK)
+        self.assertGreater(token.value, 0)
+        self.assertLess(token.value, 1 << 32)
+        self.addCleanup(unregister, device, token.value)
+        other_token = U64()
+        self.assertEqual(register(other, address, 3, c.byref(other_token)), OK)
+        self.assertNotEqual(other_token.value, token.value)
+        self.addCleanup(unregister, other, other_token.value)
+        unregister(other, token.value)
+        unregister(device, token.value)
+        unregister(device, token.value)
+
+        self.assertEqual(map_pages(address + PAGE_BYTES, 1, None), address + PAGE_BYTES)
+        self.assertEqual(register(device, address, 3, c.byref(token)), INVALID_ARGUMENT)
+        self.assertEqual(register(device, address + 2 * PAGE_BYTES, 1, c.byref(token)), OK)
+        self.assertNotEqual(token.value, other_token.value)
+        self.addCleanup(unregister, device, token.value)
 
     def fence(self, device, initial, flags=0):
         obj = PTR()
@@ -191,6 +265,103 @@ class XboxDeviceCheck(unittest.TestCase):
                               rejected.creation_nodes, rejected.visible_nodes), (4, 0, 0, 0, 0))
         finally:
             self.assertEqual(method(device, 2, U32)(device), 0)
+
+    def test_resource_allocation_uses_xg_layout_and_ordered_alignment(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 25, PTR, PTR, U32, U32, PTR)
+        xg = c.WinDLL(str(DIRECTORY / "xg_xs.dll"))
+        create = bind(xg, "XGCreateTextureComputer", HR, c.POINTER(TextureDesc), OUT)
+        first = TextureDesc(1, 0, 65, 1, 1, 1, 0, 1, 0, 1, 0)
+        last = TextureDesc(1, 1 << 22, 111, 1, 1, 1, 0, 1, 0, 1, 0)
+        self.assertEqual(c.sizeof(TextureDesc), 56)
+        self.assertEqual(c.sizeof(AllocationInfo), 16)
+        for layout, flags in ((0, 0x100005), (0x105, 0)):
+            with self.subTest(layout=layout, flags=flags):
+                texture = TextureDesc(3, 0, 1600, 900, 1, 1, 28, 1, 0, layout, flags)
+                xg_input = TextureDesc.from_buffer_copy(texture)
+                xg_input.flags &= 3
+                computer = PTR()
+                self.assertEqual(create(c.byref(xg_input), c.byref(computer)), OK)
+                try:
+                    native = LayoutOut()
+                    self.assertEqual(method(computer, 2, HR, PTR)(computer, c.byref(native)), OK)
+                finally:
+                    method(computer, 1, U32)(computer)
+                self.assertGreater(native.size, 0)
+                placed_size = (native.size + native.alignment - 1) & -native.alignment
+                single = AllocationInfo()
+                self.assertEqual(query(c.byref(single), device, 1, 1, c.byref(texture)), c.addressof(single))
+                self.assertEqual((single.size, single.alignment), (placed_size, max(native.alignment, 65536)))
+                items = (TextureDesc * 3)(first, texture, last)
+                unaligned = c.create_string_buffer(c.sizeof(items) + 1)
+                c.memmove(c.addressof(unaligned) + 1, items, c.sizeof(items))
+                guarded = (U64 * 4)(0xA9, 0, 0, 0xB7)
+                result = c.byref(guarded, 8)
+                self.assertEqual(query(result, device, 0, 3, c.byref(unaligned, 1)), c.cast(result, PTR).value)
+                texture_start = (65536 + native.alignment - 1) & -native.alignment
+                last_start = (texture_start + placed_size + (1 << 22) - 1) & -(1 << 22)
+                self.assertEqual(list(guarded), [0xA9, last_start + 65536, 1 << 22, 0xB7])
+
+    def test_resource_allocation_accounts_for_multisampled_color_and_depth(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 25, PTR, PTR, U32, U32, PTR)
+        out = AllocationInfo()
+        small = TextureDesc(3, 0, 1, 1, 1, 1, 28, 4, 0, 0, 1)
+        query(c.byref(out), device, 1, 1, c.byref(small))
+        self.assertEqual((out.size, out.alignment), (65536, 65536))
+        for texture_format, flags, bytes_per_pixel in ((28, 1, 4), (45, 2, 5)):
+            for samples in (2, 4, 8):
+                with self.subTest(format=texture_format, samples=samples):
+                    texture = TextureDesc(3, 0, 1024, 1024, 1, 1, texture_format, samples, 0, 0, flags)
+                    query(c.byref(out), device, 1, 1, c.byref(texture))
+                    self.assertEqual((out.size, out.alignment),
+                                     (1024 * 1024 * samples * bytes_per_pixel, 65536))
+        for field, value in (("samples", 3), ("mips", 2), ("quality", 1), ("dimension", 4)):
+            with self.subTest(field=field):
+                texture = TextureDesc(3, 0, 64, 64, 1, 1, 28, 4, 0, 0, 1)
+                setattr(texture, field, value)
+                query(c.byref(out), device, 1, 1, c.byref(texture))
+                self.assertEqual((out.size, out.alignment), ((1 << 64) - 1, 0))
+
+    def test_extended_allocation_reports_all_offsets_before_publishing(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 108, PTR, PTR, U32, U32, PTR, PTR)
+        total = AllocationInfo()
+        details = (AllocationPlacement * 3)()
+        aligned = 1 << 22
+        requests = (AllocationDesc * 3)(
+            AllocationDesc(1, 0, 65, 1, 1, 1, 0, 1, 0, 1, 0),
+            AllocationDesc(3, 0, 1, 1, 1, 1, 28, 4, 0, 0, 1),
+            AllocationDesc(1, aligned, 111, 1, 1, 1, 0, 1, 0, 1, 0),
+        )
+        self.assertEqual((c.sizeof(AllocationDesc), c.sizeof(AllocationPlacement)), (64, 24))
+        self.assertEqual(query(c.byref(total), device, 1, 3, requests, details), c.addressof(total))
+        self.assertEqual((total.size, total.alignment), (aligned + 65536, aligned))
+        self.assertEqual(
+            [(entry.offset, entry.alignment, entry.size) for entry in details],
+            [(0, 65536, 65536), (65536, 65536, 65536), (aligned, aligned, 65536)],
+        )
+        query(c.byref(total), device, 1, 3, requests, None)
+        self.assertEqual((total.size, total.alignment), (aligned + 65536, aligned))
+
+        guard = bytes(details)
+        requests[2].width = 0
+        query(c.byref(total), device, 1, 3, requests, details)
+        self.assertEqual((total.size, total.alignment), ((1 << 64) - 1, 0))
+        self.assertEqual(bytes(details), guard)
+
+    def test_resource_allocation_handles_empty_invalid_and_overflowing_inputs(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 25, PTR, PTR, U32, U32, PTR)
+        result = AllocationInfo()
+        query(c.byref(result), device, 0, 0, None)
+        self.assertEqual((result.size, result.alignment), (0, 65536))
+        limit = (1 << 64) - 1
+        desc = TextureDesc(1, 0, limit, 1, 1, 1, 0, 1, 0, 1, 0)
+        for mask, item in ((0, None), (0, c.byref(desc)), (2, c.byref(desc))):
+            query(c.byref(result), device, mask, 1, item)
+            self.assertEqual((result.size, result.alignment), (limit, 0))
+        self.assertIsNone(query(None, device, 0, 1, c.byref(desc)))
 
     def test_command_queue_rejects_bad_requests_and_clears_the_output(self):
         device = make_device(self.create)
@@ -315,6 +486,21 @@ class XboxDeviceCheck(unittest.TestCase):
                 self.assertEqual(method(allocator, 7, HR, PTR, OUT)(allocator, guid(XBOX_DEVICE11), c.byref(parent)), OK)
                 self.assertEqual(parent.value, device.value)
                 self.assertEqual(method(parent, 2, U32)(parent), len(allocators))
+
+    def test_command_allocator_accepts_callback_registration_and_resets(self):
+        device = self.own(make_device(self.create))
+        allocator = self.command_allocator(device)
+        calls = []
+        callback = c.WINFUNCTYPE(None)(lambda: calls.append(True))
+        context = U32(123)
+        register = method(allocator, 9, HR, PTR, PTR)
+        self.assertEqual(register(allocator, c.cast(callback, PTR), c.byref(context)), OK)
+        commands = self.command_list_x(device, allocator)
+        self.assertEqual(method(commands, 9, HR)(commands), OK)
+        self.assertEqual(method(allocator, 8, HR)(allocator), OK)
+        self.assertEqual(register(allocator, None, None), OK)
+        self.assertEqual(calls, [])
+        self.assertEqual(context.value, 123)
 
     def test_command_allocator_rejects_bad_requests_and_clears_the_output(self):
         device = self.own(make_device(self.create))
