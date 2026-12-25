@@ -1,14 +1,18 @@
 use std::{ffi::c_void, ptr, slice, sync::Arc};
 
-use windows::Win32::{
-    Foundation::RECT,
-    Graphics::{
-        Direct3D::D3D_PRIMITIVE_TOPOLOGY,
-        Direct3D12::{
-            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
-            D3D12_VIEWPORT, ID3D12GraphicsCommandList,
+use windows::{
+    Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Direct3D::D3D_PRIMITIVE_TOPOLOGY,
+            Direct3D12::{
+                D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE,
+                D3D12_INDEX_BUFFER_VIEW, D3D12_VIEWPORT, ID3D12GraphicsCommandList,
+                ID3D12GraphicsCommandList1,
+            },
         },
     },
+    core::Interface,
 };
 
 use super::{
@@ -23,8 +27,10 @@ use super::{
     shading_rate,
 };
 
+pub(super) const DEPTH_BOUNDS_SLOT: usize = 70;
 pub(super) const DEPTH_ORDER_SLOT: usize = 75;
 pub(super) const QUAD_MASK_SLOT: usize = 142;
+const DEFAULT_DEPTH_BOUNDS: [f32; 2] = [0.0, 1.0];
 
 #[derive(Default)]
 pub(super) struct Raster {
@@ -33,6 +39,7 @@ pub(super) struct Raster {
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: u32,
+    depth_bounds: Option<[f32; 2]>,
     targets: Targets,
     pub(super) index: Option<Arc<IndexBuffer>>,
     pub(super) shading_rate: Option<shading_rate::Rate>,
@@ -68,6 +75,9 @@ impl Raster {
     pub(super) fn restore(&self, native: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         if let Some(rate) = self.shading_rate {
             rate.bind(native)?;
+        }
+        if let Some(bounds) = self.depth_bounds {
+            bind_depth_bounds(native, bounds)?;
         }
         unsafe {
             if let Some(topology) = self.topology {
@@ -230,6 +240,33 @@ pub(super) unsafe extern "system" fn depth_order(this: *const List, mode: u32) {
     let list = unsafe { &*this };
     if mode != 0 || !list.record_graphics(|_| Some(())) {
         unsupported_slot::<COMMAND_LIST, DEPTH_ORDER_SLOT>();
+    }
+}
+
+fn bind_depth_bounds(
+    list: &ID3D12GraphicsCommandList,
+    [minimum, maximum]: [f32; 2],
+) -> windows::core::Result<()> {
+    let list = list.cast::<ID3D12GraphicsCommandList1>()?;
+    unsafe { list.OMSetDepthBounds(minimum, maximum) };
+    Ok(())
+}
+
+pub(super) unsafe extern "system" fn depth_bounds(this: *const List, minimum: f32, maximum: f32) {
+    let list = unsafe { &*this };
+    let bounds = [minimum, maximum].map(|value| if value.is_nan() { 0.0 } else { value });
+    if !list.record_graphics(|recording| {
+        let current = &mut recording.raster.depth_bounds;
+        if current.unwrap_or(DEFAULT_DEPTH_BOUNDS) != bounds {
+            if !unsafe { &*list.parent.as_ptr() }.supports_depth_bounds() {
+                return None;
+            }
+            bind_depth_bounds(&recording.native.list, bounds).ok()?;
+            *current = (bounds != DEFAULT_DEPTH_BOUNDS).then_some(bounds);
+        }
+        Some(())
+    }) {
+        unsupported_slot::<COMMAND_LIST, DEPTH_BOUNDS_SLOT>();
     }
 }
 

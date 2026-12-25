@@ -5,7 +5,8 @@ use windows::{
         Direct3D::{D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_12_0},
         Direct3D12::{
             D3D12_FEATURE, D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_D3D12_OPTIONS,
-            D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+            D3D12_FEATURE_D3D12_OPTIONS2, D3D12_FEATURE_D3D12_OPTIONS12,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS2, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
             D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_FEATURE_LEVELS,
             D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
             D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM,
@@ -57,6 +58,7 @@ pub(super) struct Device {
     guest: GuestHeader,
     pub(super) host: ID3D12Device,
     enhanced_barriers: OnceLock<bool>,
+    depth_bounds: OnceLock<bool>,
     pub(super) shading_rate: OnceLock<command_list::shading_rate::Capabilities>,
     pub(super) pipeline_factory: OnceLock<Result<sxng_pipeline::Factory, i32>>,
     pub(super) frame_clock: frame::FrameClock,
@@ -71,6 +73,20 @@ pub(super) struct Device {
 }
 
 impl Device {
+    pub(super) fn supports_depth_bounds(&self) -> bool {
+        *self.depth_bounds.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+            let result = unsafe {
+                self.host.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS2,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            result.is_ok() && options.DepthBoundsTestSupported.as_bool()
+        })
+    }
+
     pub(super) fn supports_enhanced_barriers(&self) -> bool {
         *self.enhanced_barriers.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -276,6 +292,7 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
         },
         host,
         enhanced_barriers: OnceLock::new(),
+        depth_bounds: OnceLock::new(),
         shading_rate: OnceLock::new(),
         pipeline_factory: OnceLock::new(),
         frame_clock: frame::FrameClock::default(),

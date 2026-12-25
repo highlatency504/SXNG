@@ -282,6 +282,7 @@ static VTABLE: Vtable<160> = {
     slots[51] = clear_depth as *const ();
     slots[52] = clear_render as *const ();
     slots[indirect::EXECUTE_SLOT] = indirect::execute as *const ();
+    slots[draw::DEPTH_BOUNDS_SLOT] = draw::depth_bounds as *const ();
     slots[values::WRITE32] = values::write32 as *const ();
     slots[values::WRITE64] = values::write64 as *const ();
     slots[values::WAIT32] = values::wait32 as *const ();
