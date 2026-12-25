@@ -84,6 +84,33 @@ float4 main(float4 position : SV_Position) : SV_Target0
 }
 """
 
+RECT_VERTEX_SHADER = b"""
+struct Vertex {
+    float4 position : SV_Position;
+    float2 coordinates : TEXCOORD0;
+    nointerpolation uint marker : TEXCOORD1;
+};
+Vertex main(uint id : SV_VertexID)
+{
+    const float2 positions[] = {
+        float2(-0.5, 0.6), float2(0.5, 0.6), float2(-0.5, -0.6)
+    };
+    Vertex output;
+    output.position = float4(positions[id], 0, 1);
+    output.coordinates = (positions[id] * float2(1, -1) + 1) * float2(32, 20);
+    output.marker = id + 3;
+    return output;
+}
+"""
+
+RECT_PIXEL_SHADER = b"""
+float4 main(float4 position : SV_Position, float2 coordinates : TEXCOORD0,
+            nointerpolation uint marker : TEXCOORD1) : SV_Target0
+{
+    return float4(coordinates * (4.0 / 255.0), marker / 255.0, position.w);
+}
+"""
+
 
 class ShaderBytecode(c.Structure):
     _fields_ = [("data", PTR), ("size", c.c_size_t)]
@@ -611,8 +638,34 @@ class FirstFrame(views.DescriptorCompute):
             with self.subTest(bounds=bounds):
                 self.draw_triangle(86, request, root, split=True, depth_filter=(bounds, visible))
 
+    def frame_f17_rectangle_list_renders_both_halves(self):
+        vertex = views.compile_shader(RECT_VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(RECT_PIXEL_SHADER, b"ps_5_1")
+        self.draw_rectangles(vertex, pixel)
+
+    def draw_rectangles(self, vertex, pixel):
+        root = self.root_signature((((2, 1, 0),),))
+        desc = triangle_description(root, vertex, pixel)
+        desc.topology = 19
+        stream = b"".join(pipeline_subobject(tag, value) for tag, value in (
+            (0, root), (1, desc.vs), (2, desc.ps), (8, desc.blend), (9, U32(desc.sample_mask)),
+            (10, desc.rasterizer), (11, desc.depth), (14, U32(desc.topology)),
+            (15, TargetFormats(desc.formats, 1)), (17, desc.samples),
+        ))
+        packet = c.create_string_buffer(stream)
+        request = (U64 * 2)(len(stream), c.addressof(packet))
+        expected = [
+            b"".join(bytes((4 * x + 2, 4 * y + 2, 3, 255)) if 18 <= x < 47 and 9 <= y < 30
+                     else b"\x00\x00\xff\xff" for x in range(WIDTH))
+            for y in range(HEIGHT)
+        ]
+        for slot, recipe in ((DEVICE_GRAPHICS_PIPELINE_SLOT, desc), (86, request)):
+            with self.subTest(slot=slot):
+                actual = self.draw_triangle(slot, recipe, root, split=True, rectangles=True, read_positions=True)
+                self.assertEqual(actual, expected)
+
     def draw_triangle(self, slot, request, root, *, topology=True, split=False, rates=(),
-                      read_positions=False, depth_filter=None):
+                      read_positions=False, depth_filter=None, rectangles=False):
         device = self.device
         create = method(device, slot, HR, PTR, PTR, c.POINTER(PTR))
         pipeline = PTR(1)
@@ -661,7 +714,7 @@ class FirstFrame(views.DescriptorCompute):
         method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
         method(commands, 36, None, U32, views.ADDRESS)(commands, 0, gpu)
         if topology:
-            method(commands, 20, None, U32)(commands, 4)
+            method(commands, 20, None, U32)(commands, 17 if rectangles else 4)
         method(commands, 21, None, U32, PTR)(
             commands, 1, c.byref(Viewport(0, 0, WIDTH, HEIGHT, 0, 1)))
         method(commands, 22, None, U32, PTR)(commands, 1, c.byref(views.Rect(18, 9, 47, 30)))
