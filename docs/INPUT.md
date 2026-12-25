@@ -14,7 +14,7 @@ The adapter hub is process-wide. It is created by the first `GameInputCreate` an
 
 | Source | Slots | Behavior |
 | --- | ---: | --- |
-| 0, host | 4 | XInput 1.4 user indices, plus keyboard and mouse when the [input profile](#input-profile) assigns keys. Connected controllers are sampled every 2 ms, and empty indices are rescanned once per second. |
+| 0, host | 4 | XInput 1.4 user indices, or [PlayStation controllers](#playstation-controllers), plus keyboard and mouse when the [input profile](#input-profile) assigns keys. Connected controllers are sampled every 2 ms, and empty indices are rescanned once per second. |
 | 1, replay | 8 | Synthetic states supplied by `SxngInputReplay*` calls and applied synchronously on the calling thread. |
 
 | Export | Contract |
@@ -27,6 +27,7 @@ The adapter hub is process-wide. It is created by the first `GameInputCreate` an
 | `SxngInputReplayRumble(slot, out)` | Reports the vibration that would be sent to the host. |
 | `SxngInputReplayKey(make, flags, vkey)` | Supplies one keyboard event with the fields of `RAWKEYBOARD`. |
 | `SxngInputReplayMouse(event, elapsed)` | Supplies one mouse event and then advances mouse and wheel time by `elapsed` microseconds. The event holds the button flags, wheel data and relative motion of `RAWMOUSE` as four 32-bit integers. A null event only advances time. |
+| `SxngInputReplayDevice(path, vendor, product, input, output)` | Connects a report stream, such as a message pipe, as a PlayStation controller with the given input and output report lengths. It uses the same transport as host controllers and takes the lowest free slot. |
 | `SxngInputDrain(timeout)` | Waits up to `timeout` microseconds for queued callbacks. Do not call it from a callback. |
 
 Replay calls require an active replay hub and return E_ILLEGAL_METHOD_CALL otherwise. Keyboard and mouse replay also requires a profile that assigns at least one key. Slots outside the source range and invalid states return E_INVALIDARG. A valid state uses only the 14 defined gamepad button bits, triggers in [0, 1] and finite sticks in [-1, 1].
@@ -65,6 +66,23 @@ Assigned keys and mouse input belong to slot 0, which stays connected for the li
 Host events arrive through Windows raw input on a dedicated thread with a message-only window. Keyboard and mouse only act while the session has focus and the foreground window belongs to the guest process, regardless of the focus policy selected by the guest. A mouse button must first be pressed inside the client area of that window. The mouse starts to act after the first assigned key or button. From then on the pointer is confined to the client area. Losing focus releases all keys, stops the mouse and frees the pointer until the next assigned press. The adapter does not hide the pointer, which belongs to the owner of the presentation window.
 
 Raw input registration is unique per process and device class. A guest that registers its own keyboard or mouse raw input replaces the adapter's registration.
+
+## PlayStation controllers
+
+The host source reads DualShock 4, its USB wireless adapter, DualSense and DualSense Edge directly through HID, over USB or Bluetooth. A dedicated thread looks for new controllers once per second and reads their reports as they arrive.
+
+| Guest control | PlayStation control |
+| --- | --- |
+| A, B, X, Y | Cross, circle, square, triangle |
+| View, Menu | Share or Create, Options |
+| Bumpers, triggers, stick buttons | L1 and R1, L2 and R2 analog travel, L3 and R3 |
+
+- **Selection.** PlayStation controllers are used while no XInput controller is connected. Remapping tools expose a PlayStation controller as an additional XInput controller, and reading both would duplicate its input. Connecting an XInput controller releases the slots of the PlayStation controllers, and they return when the last one is removed. They take the lowest free slot in connection order.
+- **Sharing.** Controllers are opened in shared mode. A controller that another program opened exclusively is retried once per second. If write access is denied, the controller works without vibration.
+- **Reports.** Over Bluetooth, controllers start with a short report and may switch to the extended one after another program or the first vibration request configures them. Both are supported. Unknown report identifiers are ignored.
+- **Vibration.** The low- and high-frequency motors map to the left and right motors. Active vibration is sent again every two seconds and stops when the hub ends. Bluetooth reports carry the required CRC-32. Light bars, adaptive triggers, touch and motion sensors are not used.
+
+Report offsets were checked against the published descriptions of the two controllers in the [Chromium gamepad source](https://chromium.googlesource.com/chromium/src/+/main/device/gamepad/dualshock4_controller.cc) and the [DualSense report explorer](https://github.com/nondebug/dualsense). No code from either project is included.
 
 ## Devices
 
@@ -114,7 +132,7 @@ The following operations return explicit results: dispatchers, aggregate devices
 
 ## Ownership and threading
 
-All objects are reference counted with atomic counts and freed on the final Release. Readings retain their device, and device objects retain their information block, so both remain valid after the hub stops. Rumble requests after the hub stops are ignored. The host uses one thread for sampling and, when keys are assigned, one for raw input. All threads are joined when the last instance is released, except the delivery thread when the release happens inside a callback; it then exits after the callback returns. The module must stay loaded while its objects exist.
+All objects are reference counted with atomic counts and freed on the final Release. Readings retain their device, and device objects retain their information block, so both remain valid after the hub stops. Rumble requests after the hub stops are ignored. The host uses one thread for sampling, one for PlayStation controllers and, when keys are assigned, one for raw input. All threads are joined when the last instance is released, except the delivery thread when the release happens inside a callback; it then exits after the callback returns. The module must stay loaded while its objects exist.
 
 The hub lock protects devices, history, registrations and the delivery queue. Lock order is dispatch, then state. XInput sampling, raw input decoding and pointer confinement run outside the state lock. Vibration output is applied under it.
 
@@ -122,8 +140,9 @@ The hub lock protects devices, history, registrations and the delivery queue. Lo
 
 - `reading::ReadingRef` owns exactly one count of an intrusive reading object. Pointers received from the guest are checked against the adapter's interface table before a count is added.
 - `raw::Registration` creates and destroys its message-only window and raw input registration on the same thread. `GetRawInputData` writes at most one `RAWINPUT` structure, and the union member is selected by the reported device type.
+- `hid::Transfer` keeps its buffer, event and `OVERLAPPED` structure at fixed addresses. A pending operation is cancelled and awaited before they are released. Reports are decoded only from the length that the transfer returned.
 - `host::Capture` releases the pointer confinement it applied when focus is lost, when the poller ends or when the client area cannot be resolved.
 
 ## Verification
 
-The [input kit](https://github.com/highlatency504/SXNG/tree/lab/kits/input) verifies the contract with synthetic replay, complete sessions with a synthetic guest and an optional desktop case with real keyboard and mouse events. Controllers without an XInput driver are not supported yet.
+The [input kit](https://github.com/highlatency504/SXNG/tree/lab/kits/input) verifies the contract with synthetic replay, complete sessions with a synthetic guest and an optional desktop case with real keyboard and mouse events. PlayStation report formats are verified with simulated report streams. Other controllers without an XInput driver are not supported yet.
