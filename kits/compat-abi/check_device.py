@@ -742,11 +742,11 @@ class XboxDeviceCheck(unittest.TestCase):
         self.assertEqual(wait_event(event, 5000), 0)
         self.assertEqual(method(done, 8, c.c_uint64)(done), 9)
 
-    def test_queue_page_aliases_retire_between_a_wait_and_a_signal(self):
+    def test_queue_page_aliases_and_reset_preserve_deferred_recordings(self):
         import check_xmem as memory
 
         class MappingRange(c.Structure):
-            _fields_ = [("kind", U32), ("count", U32), ("first", U32)]
+            _fields_ = [("kind", U32), ("first", U32), ("count", U32)]
 
         class MappingBatch(c.Structure):
             _fields_ = [("destination", U64), ("count", U32), ("ranges", c.POINTER(MappingRange))]
@@ -775,21 +775,45 @@ class XboxDeviceCheck(unittest.TestCase):
         wait_event = bind(kernel, "WaitForSingleObject", U32, PTR, U32)
         cpu_signal = method(gate, 10, HR, U64)
         copy = method(queue, 31, None, U32, PTR, U64, U32, U32)
-        ranges = (MappingRange * 1)(MappingRange(1, 2, 1))
-        batch = MappingBatch(destination, 1, ranges)
+        ranges = (MappingRange * 2)(MappingRange(1, 1, 1), MappingRange(1, 2, 1))
+        batch = MappingBatch(destination, len(ranges), ranges)
+        first = self.command_allocator(device)
+        second = self.command_allocator(device)
+        commands = self.command_list_x(device, first)
+        write = method(commands, 71, None, U64, U32, U32, U32)
+        close = method(commands, 9, HR)
+        reset_x = method(commands, 139, HR, PTR, PTR, U32)
+        execute = method(queue, 10, None, U32, PTR)
+        command_array = (PTR * 1)(commands)
+        first_word = U32.from_address(source + PAGE_BYTES + 16)
+        second_word = U32.from_address(source + 2 * PAGE_BYTES + 16)
+        write(commands, c.addressof(first_word), 0x11223344, 0, 0)
+        self.assertEqual(close(commands), OK)
         self.assertEqual(method(done, 9, HR, U64, PTR)(done, 1, event), OK)
         self.assertEqual(method(queue, 17, HR, PTR, U64)(queue, gate, 1), OK)
         try:
             copy(queue, 1, c.byref(batch), source, 3, 0)
             ranges[0].first = 0
-            self.assertEqual(method(queue, 16, HR, PTR, U64)(queue, done, 1), OK)
+            execute(queue, 1, command_array)
+            self.assertEqual(method(first, 8, HR)(first), INVALID_ARGUMENT)
+            self.assertEqual(reset_x(commands, second, None, 2), OK)
+            write(commands, c.addressof(second_word), 0x55667788, 0, 0)
+            self.assertEqual(close(commands), OK)
+            execute(queue, 1, command_array)
+            self.assertEqual(method(second, 8, HR)(second), INVALID_ARGUMENT)
+            self.assertEqual((first_word.value, second_word.value), (0, 0))
             self.assertNotEqual(memory.validate_range(destination, 2 * PAGE_BYTES, mapped=True), 0)
             self.assertEqual(wait_event(event, 0), 0x102)
         finally:
+            self.assertEqual(method(queue, 16, HR, PTR, U64)(queue, done, 1), OK)
             self.assertEqual(cpu_signal(gate, 1), OK)
-        self.assertEqual(wait_event(event, 5000), 0)
+            self.assertEqual(wait_event(event, 5000), 0)
         self.assertEqual(c.string_at(destination, 4), b"left")
         self.assertEqual(c.string_at(destination + PAGE_BYTES, 5), b"right")
+        self.assertEqual(U32.from_address(destination + 16).value, 0x11223344)
+        self.assertEqual(U32.from_address(destination + PAGE_BYTES + 16).value, 0x55667788)
+        for allocator in (first, second):
+            self.assertEqual(method(allocator, 8, HR)(allocator), OK)
         self.assertNotEqual(memory.validate_range(destination + 2 * PAGE_BYTES, PAGE_BYTES, mapped=True), 0)
 
     def test_guest_fence_events_survive_queue_release_and_rewind(self):
