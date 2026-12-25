@@ -19,6 +19,7 @@ from desktop import capture_client, presentation_window  # noqa: E402
 
 WIDTH, HEIGHT = 64, 40
 R8G8B8A8_UNORM = 28
+R16G16B16A16_FLOAT = 10
 COMPUTE_AND_TARGET = 4 | 1
 RENDER_TARGET, UNORDERED, COPY_SOURCE, COMMON = 0x4, 0x8, 0x800, 0
 QUEUE_PRESENT_SLOT = 32
@@ -32,6 +33,16 @@ RWTexture2D<unorm float4> target : register(u0);
 void main(uint3 id : SV_DispatchThreadID)
 {
     target[id.xy] = float4((id.x * 4) / 255.0, (id.y * 6) / 255.0, ((id.x ^ id.y) & 63) / 255.0, 1);
+}
+"""
+
+ADDRESSED_TARGET_SHADER = b"""
+RWTexture2D<float4> target : register(u0);
+
+[numthreads(8, 4, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    target[id.xy] = float4(id.x / 8.0, id.y / 4.0, 0.25, 1.0);
 }
 """
 
@@ -315,6 +326,57 @@ class FirstFrame(views.DescriptorCompute):
 
     def frame_f10_extended_frame_submission_preserves_pixels(self):
         self.present_frame(options=3)
+
+    def frame_f11_addressed_target_preserves_uav_and_render_output(self):
+        device = self.device
+        guest = GuestMemory(self, private=True, private_bytes=32 << 20)
+        format_value = R16G16B16A16_FLOAT
+        flags = 0x300000 | COMPUTE_AND_TARGET
+        desc = views.AddressBufferDesc(views.TEXTURE2D, 0, 2560, 1440, 1, 1, format_value,
+                                       1, 0, 0, flags)
+        target = self.create_object(133, views.RESOURCE, (U64, PTR, U32, PTR),
+                                    guest.base, c.byref(desc), 3, None)
+        reported = views.BufferDesc()
+        method(target, 10, None, PTR)(target, c.byref(reported))
+        self.assertEqual((reported.width, reported.height, reported.format, reported.flags),
+                         (2560, 1440, format_value, flags))
+        self.assertEqual(method(target, 11, U64)(target), guest.base)
+
+        root = self.root_signature((((1, 1, 0),),))
+        shader = views.compile_shader(ADDRESSED_TARGET_SHADER)
+        pipeline_desc = views.ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, views.PIPELINE, (PTR,), c.byref(pipeline_desc))
+        heap = self.heap(1, True)
+        start = method(heap, 10, views.ADDRESS)(heap)
+        method(device, 19, None, PTR, PTR, PTR, views.ADDRESS)(
+            device, target, None, (U32 * 10)(format_value, views.TEXTURE2D_VIEW), start)
+        render_heap = self.heap(1, False, 2)
+        rtv = method(render_heap, 9, views.ADDRESS)(render_heap)
+        method(device, 20, None, PTR, PTR, views.ADDRESS)(device, target, None, rtv)
+
+        self.recorder()
+        commands = self.commands
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
+        method(commands, 35, None, U32, views.ADDRESS)(commands, 0, start)
+        method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
+        self.transition(target, UNORDERED, RENDER_TARGET)
+        color = (1.0, 0.0, 0.5, 1.0)
+        method(commands, 52, None, views.ADDRESS, PTR, U32, PTR)(
+            commands, rtv, (c.c_float * 4)(*color), 1, c.byref(views.Rect(3, 1, 7, 3)))
+        self.transition(target, RENDER_TARGET, COPY_SOURCE)
+        readback = self.buffer(1024, 3, 0x400)
+        self.copy_texture(views.placed(readback, 0, 8, 4, format_value), views.subresource(target, 0),
+                          views.Box(0, 0, 0, 8, 4, 1))
+        self.submit(1)
+        self.finish(1)
+        pixels = self.read(readback, 1024)
+        for y in range(4):
+            for x in range(8):
+                offset = y * 256 + x * 8
+                expected = color if 3 <= x < 7 and 1 <= y < 3 else (x / 8, y / 4, 0.25, 1.0)
+                self.assertEqual(struct.unpack_from("<4e", pixels, offset), expected, (x, y))
 
     def present_frame(self, *, split=False, options=0):
         device = self.device

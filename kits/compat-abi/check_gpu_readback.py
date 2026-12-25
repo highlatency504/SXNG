@@ -65,7 +65,7 @@ class GuestMemory:
     GUARD = 16
     OFFSETS = (16, 544)
 
-    def __init__(self, test, private=False):
+    def __init__(self, test, private=False, *, private_bytes=memory.PAGE_BYTES):
         self.test = test
         memory.XMEM = test.modules[0]
         self.expected = b""
@@ -73,7 +73,7 @@ class GuestMemory:
             configure = memory.bind("SxngConfigureGraphicsAddressSpace", HR, c.POINTER(U64), c.POINTER(U64))
             test.assertEqual(configure(c.byref(U64()), c.byref(U64())), 0)
             allocate = memory.bind("XMemVirtualAlloc", PTR, PTR, memory.SIZE_T, U32, U64, U32)
-            self.base = allocate(None, memory.PAGE_BYTES, memory.MEM_RESERVE_COMMIT, 3,
+            self.base = allocate(None, private_bytes, memory.MEM_RESERVE_COMMIT, 3,
                                  memory.PAGE_READWRITE)
             test.assertTrue(self.base)
             test.addCleanup(lambda: test.assertTrue(
