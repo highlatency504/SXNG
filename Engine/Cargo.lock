@@ -169,6 +169,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxng-input"
+version = "0.1.0"
+dependencies = [
+ "sxng-engine",
+ "windows-sys",
+]
+
+[[package]]
 name = "sxng-pipeline"
 version = "0.1.0"
 dependencies = [
