@@ -23,6 +23,8 @@ use super::{
     shading_rate,
 };
 
+pub(super) const DEPTH_ORDER_SLOT: usize = 75;
+
 #[derive(Default)]
 pub(super) struct Raster {
     topology: Option<D3D_PRIMITIVE_TOPOLOGY>,
@@ -220,6 +222,13 @@ pub(super) unsafe extern "system" fn stencil_ref(this: *const List, reference: u
         Some(())
     }) {
         unsupported_slot::<COMMAND_LIST, 24>()
+    }
+}
+
+pub(super) unsafe extern "system" fn depth_order(this: *const List, mode: u32) {
+    let list = unsafe { &*this };
+    if mode != 0 || !list.record_graphics(|_| Some(())) {
+        unsupported_slot::<COMMAND_LIST, DEPTH_ORDER_SLOT>();
     }
 }
 

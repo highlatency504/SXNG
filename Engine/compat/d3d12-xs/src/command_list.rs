@@ -286,6 +286,7 @@ static VTABLE: Vtable<160> = {
     slots[values::WRITE64] = values::write64 as *const ();
     slots[values::WAIT32] = values::wait32 as *const ();
     slots[values::WAIT64] = values::wait64 as *const ();
+    slots[draw::DEPTH_ORDER_SLOT] = draw::depth_order as *const ();
     slots[shading_rate::SLOT] = shading_rate::set as *const ();
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();

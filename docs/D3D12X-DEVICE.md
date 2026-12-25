@@ -96,6 +96,8 @@ A direct command list can set topology (slot 20), viewports and scissors (21 and
 
 The layout 2 direct list sets the base shading rate through slot 126. Its optional combiner array contains two 32-bit values. The default 1×1 rate with both combiners set to passthrough works on every adapter. Other rates and combiners require the corresponding Windows capabilities. SXNG caches those capabilities per device, records supported changes on the native list and restores active state when a value wait splits a list. A list reset restores the default. Unsupported values raise the command-list diagnostic.
 
+The layout 2 depth-order setter (slot 75) accepts mode 0 on an open direct list and leaves depth testing order to the native pipeline and shader. Other modes raise the command-list diagnostic.
+
 The legacy description borrows standard descriptor fields during creation. Its guest root field is a pointer to an SXNG guest object. It never transfers ownership of a native COM pointer. The stream subobjects start at eight-byte boundaries. Shader bytecode, input elements and semantic names remain readable until PSO creation returns. The allocator owns the resources needed after the guest releases its pipeline and descriptors. The platform serializer is resolved once from the system D3D12 runtime for both the standalone pipeline library and the guest ABI.
 
 ## Guest acceleration structures
