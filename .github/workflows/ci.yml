@@ -72,3 +72,7 @@ jobs:
         env:
           SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite CommandState
+      - name: Verify audio adapters
+        env:
+          SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
+        run: ./dev.ps1 verify -Area Engine -Profile Release -Suite Audio

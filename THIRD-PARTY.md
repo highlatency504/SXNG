@@ -18,8 +18,15 @@ SXNG's own code is under [MIT](LICENSE). Third-party components retain their lic
 | cc 1.15.0; find-msvc-tools 0.1.18; shlex 2.0.1 | MIT OR Apache-2.0 |
 | [miniz_oxide 0.9.1](https://github.com/Frommi/miniz_oxide) | MIT OR Zlib OR Apache-2.0 |
 | [adler2 2.0.1](https://github.com/oyvindln/adler2) | 0BSD OR MIT OR Apache-2.0 |
+| [opus-pure 0.2.4](https://docs.rs/crate/opus-pure/0.2.4/source/) | BSD-3-Clause |
 
 The lockfile includes procedural macros and build dependencies. Exact license texts are available from the source packages at their locked versions.
+
+## Audio codecs
+
+XApu uses `opus-pure` 0.2.4 by Stephen Berry for Opus decoding. Binary distributions containing XApu include the crate's `LICENSE` and `ATTRIBUTION.md` from the exact locked package.
+
+The optional [XMA2 provider](Engine/compat/acphal/native/xma_codec/README.md) uses shared `libavcodec` and `libavutil` from unmodified FFmpeg 8.1.4, configured under LGPL-2.1-or-later. The provider build recipe records the exact source archive, configuration and notices. A distribution that includes these libraries also provides the corresponding source, build instructions and license notices and preserves library replacement. See [FFmpeg's distribution guidance](https://ffmpeg.org/legal.html).
 
 ## Shader instruction tables
 
