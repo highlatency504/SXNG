@@ -631,6 +631,12 @@ class FirstFrame(views.DescriptorCompute):
             with self.assertRaises(OSError) as diagnostic:
                 depth_order(commands, 1)
             self.assertEqual(diagnostic.exception.winerror & 0xFFFFFFFF, UNSUPPORTED_SLOT)
+            quad_mask = method(commands, 142, None, U64)
+            quad_mask(commands, 0xFFFFFFFFFFFFFFFF)
+            quad_mask(commands, 0x0001000100010001)
+            with self.assertRaises(OSError) as diagnostic:
+                quad_mask(commands, 0x0001000100010000)
+            self.assertEqual(diagnostic.exception.winerror & 0xFFFFFFFF, UNSUPPORTED_SLOT)
             guest = GuestMemory(self, private=True)
             write = method(commands, 72, None, U64, U64, U32, U32)
             write(commands, guest.address, 1, 0, 0)
