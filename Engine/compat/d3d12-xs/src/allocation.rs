@@ -3,13 +3,14 @@ use std::{ffi::c_void, ptr};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_RESOURCE_ALLOCATION_INFO,
     D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-    D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT,
 };
 use windows_sys::Win32::Foundation::S_OK;
 
 use super::{device::Device, resource::base_descriptor};
 
 const BUFFER_ALIGNMENT: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+const SMALL_ALIGNMENT: u64 = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 const INVALID: D3D12_RESOURCE_ALLOCATION_INFO = D3D12_RESOURCE_ALLOCATION_INFO {
     SizeInBytes: u64::MAX,
     Alignment: 0,
@@ -91,20 +92,25 @@ fn place(
     descs: impl Iterator<Item = D3D12_RESOURCE_DESC>,
     mut report: impl FnMut(D3D12_RESOURCE_ALLOCATION_INFO1),
 ) -> Option<D3D12_RESOURCE_ALLOCATION_INFO> {
-    let mut total = D3D12_RESOURCE_ALLOCATION_INFO {
-        SizeInBytes: 0,
-        Alignment: BUFFER_ALIGNMENT,
-    };
+    let mut total = D3D12_RESOURCE_ALLOCATION_INFO::default();
     for desc in descs {
         let item = footprint(&desc)?;
         let offset = total.SizeInBytes.checked_next_multiple_of(item.Alignment)?;
         total.SizeInBytes = offset.checked_add(item.SizeInBytes)?;
-        total.Alignment = total.Alignment.max(item.Alignment);
+        let group_alignment = if desc.Alignment == SMALL_ALIGNMENT {
+            item.Alignment
+        } else {
+            item.Alignment.max(BUFFER_ALIGNMENT)
+        };
+        total.Alignment = total.Alignment.max(group_alignment);
         report(D3D12_RESOURCE_ALLOCATION_INFO1 {
             Offset: offset,
             Alignment: item.Alignment,
             SizeInBytes: item.SizeInBytes,
         });
+    }
+    if total.Alignment == 0 {
+        total.Alignment = BUFFER_ALIGNMENT;
     }
     Some(total)
 }
