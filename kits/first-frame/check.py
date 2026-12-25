@@ -313,7 +313,10 @@ class FirstFrame(views.DescriptorCompute):
     def frame_f07_present_waits_for_the_frame_suffix(self):
         self.present_frame(split=True)
 
-    def present_frame(self, *, split=False):
+    def frame_f10_extended_frame_submission_preserves_pixels(self):
+        self.present_frame(options=3)
+
+    def present_frame(self, *, split=False, options=0):
         device = self.device
         width, height = 320, 180
         target = self.texture(width, height, 1, R8G8B8A8_UNORM, RENDER_TARGET, flags=COMPUTE_AND_TARGET)
@@ -337,9 +340,11 @@ class FirstFrame(views.DescriptorCompute):
             device, 0, 100, None, 0, c.byref(token)), 0)
         self.assertNotEqual(token.value, 0)
         self.assertEqual(method(self.commands, 9, HR)(self.commands), 0)
-        method(self.queue, 35, None, U32, PTR, U64, U32)(
-            self.queue, 1, (PTR * 1)(self.commands), token.value, 0,
-        )
+        execute = method(self.queue, 35, None, U32, PTR, U64, U32)
+        lists = (PTR * 1)(self.commands)
+        if options != 0:
+            self.assert_diagnostic(execute, self.queue, 1, lists, token.value, 4)
+        self.probe("queue slot 35 ExecuteCommandListsX", execute, self.queue, 1, lists, token.value, options)
         self.assertEqual(method(self.queue, 16, HR, PTR, U64)(self.queue, self.fence, 1), 0)
         resources = (PTR * 1)(target)
         plane = Plane(token.value, 1, c.addressof(resources))
