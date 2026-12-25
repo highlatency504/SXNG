@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use uuid::Uuid;
 
 #[derive(Debug)]
 pub struct LauncherError(pub String);
@@ -40,6 +41,10 @@ pub fn data_directory() -> Result<PathBuf> {
         .join("SXNG"),
     };
     Ok(std::path::absolute(path)?)
+}
+
+pub fn installation_directory(root: &Path, id: Uuid) -> PathBuf {
+    root.join("installations").join(id.to_string())
 }
 
 pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {

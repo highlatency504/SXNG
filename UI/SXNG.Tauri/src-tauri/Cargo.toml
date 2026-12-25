@@ -14,4 +14,5 @@ tauri-plugin-dialog = "=2.9.0"
 tauri-plugin-opener = "=2.7.3"
 sxng-launcher-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 uuid = { version = "1", features = ["serde"] }
