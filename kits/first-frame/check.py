@@ -20,6 +20,7 @@ from desktop import capture_client, presentation_window  # noqa: E402
 WIDTH, HEIGHT = 64, 40
 R8G8B8A8_UNORM = 28
 R16G16B16A16_FLOAT = 10
+R8_UINT = 62
 UNORDERED_SWIZZLE = 0x102
 COMPUTE_AND_TARGET = 4 | 1
 RENDER_TARGET, UNORDERED, COPY_SOURCE, COMMON = 0x4, 0x8, 0x800, 0
@@ -53,7 +54,7 @@ RWTexture2D<uint> target : register(u0);
 [numthreads(8, 4, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    target[id.xy] = 0x10203040u + id.y * 8 + id.x;
+    target[id.xy] = 0x40u + id.y * 8 + id.x;
 }
 """
 
@@ -361,12 +362,20 @@ class FirstFrame(views.DescriptorCompute):
         self.record_addressed_texture_write(target, views.R32_UINT, ADDRESSED_UINT_SHADER)
         pixels = self.read_addressed_target(target, views.R32_UINT, UNORDERED)
         for y in range(4):
-            expected = tuple(0x10203040 + y * 8 + x for x in range(8))
+            expected = tuple(0x40 + y * 8 + x for x in range(8))
             self.assertEqual(struct.unpack_from("<8I", pixels, y * 256), expected)
 
-    def addressed_target(self, width, height, format_value, layout, capabilities):
+    def frame_f13_addressed_texture_preserves_guest_placement_flags(self):
+        target = self.addressed_target(640, 360, R8_UINT, 0, COMPUTE_AND_TARGET,
+                                       placement_flags=0xC00000)
+        self.record_addressed_texture_write(target, R8_UINT, ADDRESSED_UINT_SHADER)
+        pixels = self.read_addressed_target(target, R8_UINT, UNORDERED)
+        for y in range(4):
+            self.assertEqual(pixels[y * 256:y * 256 + 8], bytes(range(0x40 + y * 8, 0x48 + y * 8)))
+
+    def addressed_target(self, width, height, format_value, layout, capabilities, *, placement_flags=0x300000):
         guest = GuestMemory(self, private=True, private_bytes=32 << 20)
-        flags = 0x300000 | capabilities
+        flags = placement_flags | capabilities
         desc = views.AddressBufferDesc(views.TEXTURE2D, 0, width, height, 1, 1, format_value,
                                        1, 0, layout, flags)
         target = self.create_object(133, views.RESOURCE, (U64, PTR, U32, PTR),
