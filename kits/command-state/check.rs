@@ -779,6 +779,48 @@ fn allocator_epochs_and_private_completion_keep_payloads_alive() {
 }
 
 #[test]
+fn a_list_split_transfers_the_recording_without_releasing_its_allocator() {
+    let mut device = DeviceState::<()>::new().unwrap();
+    let kind = QueueKind::Direct;
+    let queue = device.create_queue(kind).unwrap();
+    let allocator = device.create_allocator(kind).unwrap();
+    let prefix = device.create_list(kind, allocator).unwrap();
+    {
+        let _uncommitted = device.prepare_list_split(prefix).unwrap();
+    }
+    device.record_global_sync(prefix).unwrap();
+    let suffix = device.prepare_list_split(prefix).unwrap().commit();
+    assert_eq!(device.allocator_generation(allocator), Ok(1));
+    assert_eq!(device.can_close_list(prefix), Err(Error::InvalidListPhase));
+    assert_eq!(
+        device.can_reset_allocator(allocator),
+        Err(Error::AllocatorRecording)
+    );
+    assert_eq!(
+        device.create_list(kind, allocator),
+        Err(Error::AllocatorRecording)
+    );
+    let first = device
+        .prepare_submission(queue, &[prefix])
+        .unwrap()
+        .commit(());
+    device.observe_completion(queue, first.serial()).unwrap();
+    device.release_list(prefix).unwrap();
+    device.record_cache_sync(suffix).unwrap();
+    let last = submit(&mut device, queue, suffix, ());
+    assert_eq!(
+        device.can_reset_allocator(allocator),
+        Err(Error::AllocatorInFlight)
+    );
+    device.observe_completion(queue, last.serial()).unwrap();
+    device.reset_allocator(allocator).unwrap();
+    assert_eq!(
+        device.prepare_submission(queue, &[suffix]).err(),
+        Some(Error::StaleAllocator)
+    );
+}
+
+#[test]
 fn invalid_operations_and_generations_are_rejected() {
     let mut device = DeviceState::<()>::new().unwrap();
     let mut foreign = DeviceState::<()>::new().unwrap();
