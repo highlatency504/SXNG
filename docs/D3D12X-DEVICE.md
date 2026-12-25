@@ -20,6 +20,8 @@ The extended allocation query `GetResourceAllocationInfo2` (slot 108) uses the s
 
 `CreateFence` accepts a u64 initial value, supported flags and an interface ID. The 24-entry fence supports completion value, event registration and signaling. Queue signal and wait use guest slots 16 and 17, validating fence type and device ownership before lending the host reference. Events supplied to completion registration remain valid until signaled. Objects retain their parent device.
 
+Queue slot 35 accepts `ExecuteCommandListsX` submissions with option word 0 or 3. The frame token and these option values use the same validated queue submission path. Frame timing is managed through frame events and presentation.
+
 Command allocators and lists preserve parent and allocator ownership. The extended command-list descriptor is 16 bytes, aligned to four bytes. Its 160-entry object stores type at 0x10, guest recording state from 0x18 and writable inline storage at 0x40 through 0x95f. Private state starts at 0x960. ResetX occupies slot 139. Close and Reset share serialized state; replacement of an allocator occurs only when native Reset succeeds. Submission retains resources until their execution and fence lifetime permit recycling.
 
 Allocator slot 9 accepts an allocation callback and its context. SXNG uses a native D3D12 command allocator for the command stream, so the slot acknowledges registration without retaining the pointers or calling into the guest. Slot 8 still resets the native command allocator after its recorded work retires.
