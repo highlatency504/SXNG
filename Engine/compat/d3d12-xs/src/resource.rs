@@ -12,8 +12,8 @@ use windows::{
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
         D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        ID3D12Device, ID3D12Resource,
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATES,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Resource,
     },
     Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
@@ -39,13 +39,13 @@ use super::{
 };
 
 const RESOURCE_IID: GUID = GUID::from_u128(0x696442be_a72e_4059_bc79_5b5c98040fad);
-const XBOX_TEXTURE_PLACEMENT_HINTS: i32 = 0x0030_0000;
 const XBOX_BUFFER_FLAGS: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 | 0x0002_0000;
 
 #[link(name = "xmem", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SxngValidateGraphicsRange(address: usize, bytes: usize, mapped_only: i32) -> i32;
     fn SxngValidateGraphicsReadRange(address: usize, bytes: usize) -> i32;
+    fn SxngValidateGraphicsMapRange(address: usize, bytes: usize) -> i32;
 }
 
 #[derive(Clone)]
@@ -144,7 +144,9 @@ pub(super) unsafe fn transition_target<'a>(
                 || resource.is_buffer()
                     && matches!(
                         D3D12_RESOURCE_STATES(state),
-                        D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                        D3D12_RESOURCE_STATE_INDEX_BUFFER
+                            | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                            | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
                     )
         })
     {
@@ -241,7 +243,7 @@ pub(super) unsafe extern "system" fn copyable_footprints(
     match unsafe { desc.as_ref() } {
         Some(desc) => unsafe {
             (*this).host.GetCopyableFootprints(
-                desc,
+                &texture::copy_desc(*desc),
                 first,
                 count,
                 base,
@@ -297,7 +299,7 @@ pub(super) unsafe extern "system" fn create_committed(
         return E_INVALIDARG;
     }
     if heap_flags != D3D12_HEAP_FLAG_NONE.0
-        || unsafe { (*desc).Flags.0 } & XBOX_TEXTURE_PLACEMENT_HINTS != 0
+        || unsafe { (*desc).Flags.0 } & texture::GUEST_TEXTURE_PLACEMENT_HINTS != 0
     {
         return E_NOTIMPL;
     }
@@ -408,7 +410,7 @@ unsafe fn create_committed_resource(
     let mut guest_desc = desc;
     let mut host_desc = desc;
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
-        host_desc.Flags.0 &= !XBOX_TEXTURE_PLACEMENT_HINTS;
+        host_desc.Flags.0 &= !texture::GUEST_TEXTURE_PLACEMENT_HINTS;
         if let Err(error) = texture::validate(device, heap.Type, &host_desc, state.0, clear) {
             return error;
         }
@@ -573,9 +575,8 @@ pub(super) unsafe extern "system" fn create_at_address(
     {
         return E_INVALIDARG;
     }
-    let result = unsafe { SxngValidateGraphicsRange(address, desc.Width as usize, 0) };
-    if result != S_OK {
-        return result;
+    if !graphics_readable_range(address, desc.Width as usize) {
+        return E_INVALIDARG;
     }
     let heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
     let backing = Backing::Address(Arc::new(AddressBuffer::new(address, desc.Width)));
@@ -622,10 +623,7 @@ unsafe fn create_texture_at_address(
         return E_INVALIDARG;
     }
     let heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
-    let mut native = desc;
-    native.Alignment = 0;
-    native.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    native.Flags.0 &= !XBOX_TEXTURE_PLACEMENT_HINTS;
+    let native = texture::addressed_native_desc(desc);
     if let Err(error) = texture::validate(device, heap.Type, &native, state.0, clear) {
         return error;
     }
@@ -864,7 +862,7 @@ unsafe extern "system" fn map(
                     (range.Begin, range.End - range.Begin)
                 });
             if bytes != 0 {
-                let result = unsafe { SxngValidateGraphicsRange(address.base() + start, bytes, 1) };
+                let result = unsafe { SxngValidateGraphicsMapRange(address.base() + start, bytes) };
                 if result != S_OK {
                     return result;
                 }

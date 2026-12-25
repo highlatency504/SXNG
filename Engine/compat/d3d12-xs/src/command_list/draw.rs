@@ -1,14 +1,18 @@
 use std::{ffi::c_void, ptr, slice, sync::Arc};
 
-use windows::Win32::{
-    Foundation::RECT,
-    Graphics::{
-        Direct3D::D3D_PRIMITIVE_TOPOLOGY,
-        Direct3D12::{
-            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
-            D3D12_VIEWPORT, ID3D12GraphicsCommandList,
+use windows::{
+    Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Direct3D::D3D_PRIMITIVE_TOPOLOGY,
+            Direct3D12::{
+                D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE,
+                D3D12_INDEX_BUFFER_VIEW, D3D12_VIEWPORT, ID3D12GraphicsCommandList,
+                ID3D12GraphicsCommandList1,
+            },
         },
     },
+    core::Interface,
 };
 
 use super::{
@@ -20,17 +24,45 @@ use super::{
     },
     List, Recording,
     indirect::{self, IndexBuffer},
+    inputs::VertexStreams,
+    shading_rate,
 };
+
+pub(super) const DEPTH_BOUNDS_SLOT: usize = 70;
+pub(super) const DEPTH_ORDER_SLOT: usize = 75;
+pub(super) const QUAD_MASK_SLOT: usize = 142;
+const RECTANGLE_LIST: i32 = 17;
+const DEFAULT_DEPTH_BOUNDS: [f32; 2] = [0.0, 1.0];
+
+#[derive(Clone, Copy)]
+enum Topology {
+    Native(D3D_PRIMITIVE_TOPOLOGY),
+    Rectangles,
+}
+
+impl Topology {
+    fn host(self) -> D3D_PRIMITIVE_TOPOLOGY {
+        match self {
+            Self::Native(value) => value,
+            Self::Rectangles => {
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Raster {
-    topology: Option<D3D_PRIMITIVE_TOPOLOGY>,
+    topology: Option<Topology>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: u32,
+    depth_bounds: Option<[f32; 2]>,
     targets: Targets,
     pub(super) index: Option<Arc<IndexBuffer>>,
+    pub(super) vertices: Option<Arc<VertexStreams>>,
+    pub(super) shading_rate: Option<shading_rate::Rate>,
 }
 
 #[derive(Default)]
@@ -54,16 +86,26 @@ impl Targets {
 }
 
 impl Raster {
+    pub(super) fn uses_rectangles(&self) -> bool {
+        matches!(self.topology, Some(Topology::Rectangles))
+    }
+
     pub(super) fn ready(&self, mesh: bool) -> bool {
         (mesh || self.topology.is_some())
             && !self.viewports.is_empty()
             && self.viewports.len() == self.scissors.len()
     }
 
-    pub(super) fn restore(&self, native: &ID3D12GraphicsCommandList) {
+    pub(super) fn restore(&self, native: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        if let Some(rate) = self.shading_rate {
+            rate.bind(native)?;
+        }
+        if let Some(bounds) = self.depth_bounds {
+            bind_depth_bounds(native, bounds)?;
+        }
         unsafe {
             if let Some(topology) = self.topology {
-                native.IASetPrimitiveTopology(topology);
+                native.IASetPrimitiveTopology(topology.host());
             }
             if !self.viewports.is_empty() {
                 native.RSSetViewports(&self.viewports);
@@ -81,6 +123,7 @@ impl Raster {
         if self.targets.count != 0 || self.targets.depth.is_some() {
             self.targets.bind(native);
         }
+        Ok(())
     }
 }
 
@@ -94,7 +137,7 @@ fn replace<T: Copy>(target: &mut Vec<T>, values: &[T]) -> Option<()> {
 }
 
 impl List {
-    fn record_graphics(&self, set: impl FnOnce(&mut Recording) -> Option<()>) -> bool {
+    pub(super) fn record_graphics(&self, set: impl FnOnce(&mut Recording) -> Option<()>) -> bool {
         self.guest.kind == D3D12_COMMAND_LIST_TYPE_DIRECT && self.record_shader_state(set)
     }
 }
@@ -112,14 +155,21 @@ pub(super) unsafe fn input<'a, T>(count: u32, data: *const T, limit: u32) -> Opt
 
 pub(super) unsafe extern "system" fn topology(this: *const List, topology: i32) {
     let list = unsafe { &*this };
-    if !matches!(topology, 1..=5 | 10..=13 | 33..=64)
-        || !list.record_graphics(|recording| {
-            let topology = D3D_PRIMITIVE_TOPOLOGY(topology);
-            recording.raster.topology = Some(topology);
-            unsafe { recording.native.list.IASetPrimitiveTopology(topology) };
-            Some(())
-        })
-    {
+    let topology = match topology {
+        1..=5 | 10..=13 | 33..=64 => Topology::Native(D3D_PRIMITIVE_TOPOLOGY(topology)),
+        RECTANGLE_LIST => Topology::Rectangles,
+        _ => unsupported_slot::<COMMAND_LIST, 20>(),
+    };
+    if !list.record_graphics(|recording| {
+        recording.raster.topology = Some(topology);
+        unsafe {
+            recording
+                .native
+                .list
+                .IASetPrimitiveTopology(topology.host())
+        };
+        Some(())
+    }) {
         unsupported_slot::<COMMAND_LIST, 20>()
     }
 }
@@ -214,6 +264,60 @@ pub(super) unsafe extern "system" fn stencil_ref(this: *const List, reference: u
         Some(())
     }) {
         unsupported_slot::<COMMAND_LIST, 24>()
+    }
+}
+
+pub(super) unsafe extern "system" fn depth_order(this: *const List, mode: u32) {
+    let list = unsafe { &*this };
+    if mode != 0 || !list.record_graphics(|_| Some(())) {
+        unsupported_slot::<COMMAND_LIST, DEPTH_ORDER_SLOT>();
+    }
+}
+
+fn bind_depth_bounds(
+    list: &ID3D12GraphicsCommandList,
+    [minimum, maximum]: [f32; 2],
+) -> windows::core::Result<()> {
+    let list = list.cast::<ID3D12GraphicsCommandList1>()?;
+    unsafe { list.OMSetDepthBounds(minimum, maximum) };
+    Ok(())
+}
+
+pub(super) unsafe extern "system" fn depth_bounds(this: *const List, minimum: f32, maximum: f32) {
+    let list = unsafe { &*this };
+    let bounds = [minimum, maximum].map(|value| if value.is_nan() { 0.0 } else { value });
+    if !list.record_graphics(|recording| {
+        let current = &mut recording.raster.depth_bounds;
+        if current.unwrap_or(DEFAULT_DEPTH_BOUNDS) != bounds {
+            if !unsafe { &*list.parent.as_ptr() }.supports_depth_bounds() {
+                return None;
+            }
+            bind_depth_bounds(&recording.native.list, bounds).ok()?;
+            *current = (bounds != DEFAULT_DEPTH_BOUNDS).then_some(bounds);
+        }
+        Some(())
+    }) {
+        unsupported_slot::<COMMAND_LIST, DEPTH_BOUNDS_SLOT>();
+    }
+}
+
+pub(super) unsafe extern "system" fn quad_mask(this: *const List, mask: u64) {
+    let list = unsafe { &*this };
+    if !list.record_graphics(|recording| {
+        let program = recording
+            .program
+            .as_ref()
+            .filter(|program| program.kind != super::PipelineKind::Compute);
+        let equivalent = match program {
+            Some(program) => program
+                .quad_coverage
+                .as_ref()
+                .is_some_and(|native| native.matches(mask)),
+            None => mask == u64::MAX,
+        };
+        equivalent.then_some(())
+    }) {
+        unsupported_slot::<COMMAND_LIST, QUAD_MASK_SLOT>();
     }
 }
 

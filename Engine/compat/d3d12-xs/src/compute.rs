@@ -53,6 +53,7 @@ struct Span {
 pub(super) enum PipelineKind {
     Compute,
     Graphics,
+    Rectangles,
     Mesh,
 }
 
@@ -61,6 +62,7 @@ pub(super) struct Program {
     layout: Arc<Layout>,
     guest: Option<guest_program::Plan>,
     pub(super) kind: PipelineKind,
+    pub(super) quad_coverage: Option<super::graphics::QuadCoverage>,
 }
 
 enum State {
@@ -170,6 +172,7 @@ pub(super) unsafe fn publish_pipeline(
     layout: Arc<Layout>,
     guest: Option<guest_program::Plan>,
     kind: PipelineKind,
+    quad_coverage: Option<super::graphics::QuadCoverage>,
     out: Output,
 ) -> i32 {
     unsafe {
@@ -180,6 +183,7 @@ pub(super) unsafe fn publish_pipeline(
                 layout,
                 guest,
                 kind,
+                quad_coverage,
             })),
             out,
         )
@@ -419,7 +423,7 @@ pub(super) unsafe fn create_compute(
     unsafe { ManuallyDrop::drop(&mut request.pRootSignature) };
     match result {
         Ok(host) => unsafe {
-            publish_pipeline(parent, host, root, guest, PipelineKind::Compute, out)
+            publish_pipeline(parent, host, root, guest, PipelineKind::Compute, None, out)
         },
         Err(e) => e.code().0,
     }
@@ -638,7 +642,9 @@ impl Bindings {
         }
         let state = match program.kind {
             PipelineKind::Compute => D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            PipelineKind::Graphics | PipelineKind::Mesh => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            PipelineKind::Graphics | PipelineKind::Rectangles | PipelineKind::Mesh => {
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
+            }
         };
         let table = Table::build(device, &views, &layout.ranges, state)?;
         let samplers = if sampled.is_empty() {
@@ -821,7 +827,9 @@ impl ShaderWork {
             list.SetPipelineState(&self.program.host);
             match self.program.kind {
                 PipelineKind::Compute => list.SetComputeRootSignature(root),
-                PipelineKind::Graphics | PipelineKind::Mesh => list.SetGraphicsRootSignature(root),
+                PipelineKind::Graphics | PipelineKind::Rectangles | PipelineKind::Mesh => {
+                    list.SetGraphicsRootSignature(root)
+                }
             }
             match (&self.table.heap, &self.samplers) {
                 (Some(views), Some(samplers)) => {

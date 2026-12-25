@@ -19,6 +19,7 @@ mod placed_texture;
 mod presentation;
 mod query_heap;
 mod queue;
+mod rectangles;
 mod resource;
 mod samplers;
 mod signature;

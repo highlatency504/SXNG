@@ -1,6 +1,8 @@
 use std::{ffi::c_void, slice};
 
-use sxng_pipeline::{Factory, GraphicsState, MAX_STREAM, PipelineStream, Stage};
+use sxng_pipeline::{
+    Factory, GraphicsState, MAX_STREAM, PipelineStream, RECTANGLE_TOPOLOGY, Stage,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::{
     Win32::Foundation::{E_INVALIDARG, E_NOTIMPL},
@@ -11,9 +13,33 @@ use super::{
     compute::{self, Output, PipelineKind},
     device::Device,
     guest_program::{self, MAX_SHADER_BYTES},
+    rectangles,
 };
 
 const _: () = assert!(size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>() == 656);
+
+pub(super) struct QuadCoverage {
+    active_samples: u64,
+    native_mask: u64,
+}
+
+impl QuadCoverage {
+    fn for_pipeline(state: &GraphicsState) -> Option<Self> {
+        const REPEAT_FOR_FOUR_PIXELS: u64 = 0x0001_0001_0001_0001;
+        if !(1..=16).contains(&state.samples.Count) {
+            return None;
+        }
+        let active = (1_u64 << state.samples.Count) - 1;
+        Some(Self {
+            active_samples: active * REPEAT_FOR_FOUR_PIXELS,
+            native_mask: (u64::from(state.sample_mask) & active) * REPEAT_FOR_FOUR_PIXELS,
+        })
+    }
+
+    pub(super) fn matches(&self, guest_mask: u64) -> bool {
+        guest_mask & self.active_samples == self.native_mask
+    }
+}
 
 pub(super) unsafe extern "system" fn create_pipeline(
     parent: *mut Device,
@@ -145,7 +171,18 @@ unsafe fn create_graphics(
         Ok(factory) => factory,
         Err(error) => return *error,
     };
-    let kind = if stages
+    let geometry;
+    let kind = if state.topology == RECTANGLE_TOPOLOGY {
+        geometry = match rectangles::compile(&stages) {
+            Ok(code) => code,
+            Err(error) => return error,
+        };
+        stages.push(Stage {
+            kind: 5,
+            code: &geometry,
+        });
+        PipelineKind::Rectangles
+    } else if stages
         .iter()
         .any(|stage| stage.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32)
     {
@@ -160,7 +197,15 @@ unsafe fn create_graphics(
         });
     match factory.create_graphics_with_root(serialized, host, &stages, state) {
         Ok(program) => unsafe {
-            compute::publish_pipeline(parent, program.state, root, guest, kind, out)
+            compute::publish_pipeline(
+                parent,
+                program.state,
+                root,
+                guest,
+                kind,
+                QuadCoverage::for_pipeline(state),
+                out,
+            )
         },
         Err(failure) => failure.code.0,
     }

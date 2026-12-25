@@ -10,6 +10,8 @@ const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
 const RENDER_TARGET: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0;
 const DEPTH_STENCIL: i32 = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
 const DENY_SHADER_RESOURCE: i32 = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0;
+pub(super) const GUEST_TEXTURE_PLACEMENT_HINTS: i32 = 0x0030_0000;
+const ADDRESSED_GUEST_FLAGS: i32 = GUEST_TEXTURE_PLACEMENT_HINTS | 0x04c0_0000;
 const SUPPORTED_FLAGS: [i32; 6] = [
     0,
     UNORDERED,
@@ -55,6 +57,23 @@ pub(super) fn state_allowed(flags: D3D12_RESOURCE_FLAGS, state: i32) -> bool {
 
 pub(super) fn is_depth(desc: &D3D12_RESOURCE_DESC) -> bool {
     desc.Flags.0 & DEPTH_STENCIL != 0
+}
+
+pub(super) fn addressed_native_desc(mut desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    desc.Alignment = 0;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags.0 &= !ADDRESSED_GUEST_FLAGS;
+    desc
+}
+
+pub(super) fn copy_desc(desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Flags.0 & ADDRESSED_GUEST_FLAGS != 0
+    {
+        addressed_native_desc(desc)
+    } else {
+        desc
+    }
 }
 
 pub(super) fn validate(
@@ -220,7 +239,7 @@ pub(super) fn copy_format(
     let mut total = 0;
     unsafe {
         device.host.GetCopyableFootprints(
-            desc,
+            &copy_desc(*desc),
             subresource,
             1,
             0,

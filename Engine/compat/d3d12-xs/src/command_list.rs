@@ -1,7 +1,9 @@
 mod barriers;
 mod draw;
 pub(super) mod indirect;
+mod inputs;
 mod queries;
+pub(super) mod shading_rate;
 mod values;
 
 pub(super) use values::CapturedWait;
@@ -106,6 +108,7 @@ struct NativeRecording {
     value_writes: Vec<writeback::ValueWrite>,
     timestamp_queries: Option<values::TimestampQueries>,
     shader_work: Vec<Arc<ShaderWork>>,
+    bound_vertices: Option<Arc<inputs::VertexStreams>>,
 }
 
 impl NativeRecording {
@@ -122,6 +125,7 @@ impl NativeRecording {
             value_writes: Vec::new(),
             timestamp_queries: None,
             shader_work: Vec::new(),
+            bound_vertices: None,
         }
     }
 
@@ -130,6 +134,19 @@ impl NativeRecording {
         self.value_writes.clear();
         self.timestamp_queries = None;
         self.shader_work.clear();
+        self.bound_vertices = None;
+    }
+
+    fn bind_vertices(&mut self, vertices: &Arc<inputs::VertexStreams>) {
+        if self
+            .bound_vertices
+            .as_ref()
+            .is_some_and(|bound| Arc::ptr_eq(bound, vertices))
+        {
+            return;
+        }
+        vertices.bind(&self.list);
+        self.bound_vertices = Some(vertices.clone());
     }
 }
 
@@ -277,17 +294,22 @@ static VTABLE: Vtable<160> = {
     slots[45] = set_root_view::<45, false, 2> as *const ();
     slots[46] = set_root_view::<46, true, 2> as *const ();
     slots[47] = draw::index_buffer as *const ();
+    slots[inputs::VERTEX_SLOT] = inputs::vertex_buffers as *const ();
     slots[50] = draw::targets as *const ();
     slots[51] = clear_depth as *const ();
     slots[52] = clear_render as *const ();
     slots[indirect::EXECUTE_SLOT] = indirect::execute as *const ();
+    slots[draw::DEPTH_BOUNDS_SLOT] = draw::depth_bounds as *const ();
     slots[values::WRITE32] = values::write32 as *const ();
     slots[values::WRITE64] = values::write64 as *const ();
     slots[values::WAIT32] = values::wait32 as *const ();
     slots[values::WAIT64] = values::wait64 as *const ();
+    slots[draw::DEPTH_ORDER_SLOT] = draw::depth_order as *const ();
+    slots[shading_rate::SLOT] = shading_rate::set as *const ();
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
+    slots[draw::QUAD_MASK_SLOT] = draw::quad_mask as *const ();
     slots[barriers::SLOT] = barriers::record as *const ();
     Vtable(slots)
 };
@@ -755,14 +777,17 @@ impl List {
             )
         }
         .map_err(|error| error.code().0)?;
+        if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
+            recording
+                .raster
+                .restore(&host)
+                .map_err(|error| error.code().0)?;
+        }
         unsafe { recording.native.list.Close() }.map_err(|error| error.code().0)?;
         let id = split.commit();
         let mut next = NativeRecording::new(host, recording.native.barriers.is_some(), Some(id));
         next.split_allocator = Some(allocator);
         next.wait_before = Some(condition);
-        if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
-            recording.raster.restore(&next.list);
-        }
         let prefix = std::mem::replace(&mut recording.native, next);
         recording.earlier.push(prefix);
         Ok(())
@@ -836,9 +861,14 @@ impl List {
                 }
                 let kind = if matches!(call, writeback::ShaderCall::Mesh) {
                     PipelineKind::Mesh
+                } else if recording.raster.uses_rectangles() {
+                    PipelineKind::Rectangles
                 } else {
                     PipelineKind::Graphics
                 };
+                if kind != PipelineKind::Mesh {
+                    operands.vertices = recording.raster.vertices.clone();
+                }
                 (&recording.graphics_bindings, kind)
             }
         };
@@ -860,6 +890,9 @@ impl List {
             writeback::record_shader_work(&mut runtime.tracker, id, barriers, call, &uses).ok()?;
         }
         work.bind(&recording.native.list);
+        if let Some(vertices) = &work.operands.vertices {
+            recording.native.bind_vertices(vertices);
+        }
         work.operands.issue(&recording.native.list, command);
         recording.native.shader_work.push(work);
         recording.pending_cache_sync = false;

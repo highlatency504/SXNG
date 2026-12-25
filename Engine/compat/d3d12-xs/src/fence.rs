@@ -3,7 +3,7 @@ use std::{
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicI32, AtomicUsize, Ordering},
+        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -43,6 +43,7 @@ struct Fence {
 pub(super) struct FenceValues {
     pub gpu: ID3D12Fence,
     cpu: ID3D12Fence,
+    completion: AtomicU64,
     pending: AtomicUsize,
     failed: AtomicI32,
 }
@@ -69,6 +70,7 @@ impl FenceValues {
     }
 
     fn publish(&self, value: u64) {
+        self.completion.store(value, Ordering::Release);
         if unsafe { self.cpu.GetCompletedValue() } != value
             && let Err(error) = unsafe { self.cpu.Signal(value) }
         {
@@ -82,6 +84,7 @@ impl FenceValues {
             .compare_exchange(S_OK, error, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            self.completion.store(u64::MAX, Ordering::Release);
             let _ = unsafe { self.cpu.Signal(u64::MAX) };
         }
     }
@@ -109,6 +112,7 @@ static VTABLE: Vtable<24> = {
     slots[9] = set_event_on_completion as *const ();
     slots[10] = signal as *const ();
     slots[11] = creation_flags as *const ();
+    slots[12] = completion_address as *const ();
     Vtable(slots)
 };
 
@@ -148,6 +152,7 @@ pub(super) unsafe extern "system" fn create(
         values: Arc::new(FenceValues {
             gpu: host,
             cpu,
+            completion: AtomicU64::new(initial),
             pending: AtomicUsize::new(0),
             failed: AtomicI32::new(S_OK),
         }),
@@ -256,4 +261,9 @@ unsafe extern "system" fn signal(this: *const Fence, value: u64) -> i32 {
 
 unsafe extern "system" fn creation_flags(this: *const Fence) -> u32 {
     unsafe { (*this).flags }
+}
+
+unsafe extern "system" fn completion_address(this: *const Fence) -> u64 {
+    let fence = unsafe { &*this };
+    fence.values.completion.as_ptr().addr() as u64
 }
