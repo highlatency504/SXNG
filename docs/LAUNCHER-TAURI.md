@@ -12,7 +12,7 @@ From the repository root with Node 24, pnpm 10.7.0, the Windows x64 C++ build to
 ./UI/SXNG.Tauri/dev.ps1 verify -LabRoot ../SXNG-Lab
 ```
 
-The build pins the Rust toolchain, restores the frontend from its lockfile, builds the engine runner from the same checkout and places it beside the launcher executable. Use `-Profile Release` for an optimized development executable. Packaging and distribution notice collection follow [the release checklist](RELEASES.md) and [the launcher inventory](../UI/SXNG.Tauri/THIRD-PARTY.md).
+The build pins the Rust toolchain, restores the frontend from its lockfile, builds the engine workspace from the same checkout and places the runner and its guest modules beside the launcher executable. Use `-Profile Release` for an optimized development executable. Packaging and distribution notice collection follow [the release checklist](RELEASES.md) and [the launcher inventory](../UI/SXNG.Tauri/THIRD-PARTY.md).
 
 For a live frontend development session, build the runner first and set `SXNG_RUNNER_PATH` to its absolute path before running `pnpm tauri dev` in the launcher directory.
 
@@ -104,7 +104,7 @@ Keys are stored as physical positions (`KeyboardEvent.code`) and shown with the 
 
 The controls section draws the state of the connected controller after applying the preset. Its test mode stops the controller from moving the interface until the right face button is held or Esc is pressed. Vibration can be tested when the WebView reports the corresponding effect.
 
-The engine has no input consumer yet, so control presets are stored, assigned and tested in the launcher but do not reach a running title. The interface states this. A consumer has to apply the button map first, then the trigger range and the radial stick response shown in the test view.
+Each session captures the control preset of its title at start. While it holds the session lock, the launcher writes the resolved preset to `launcher-input-profile.json` and passes that file to the runner with `--input-profile`. The engine applies it to controllers, keyboard and mouse as described in the [input contract](INPUT.md#input-profile). Later edits apply to the next session. A preset document that cannot be read stops the launch and is preserved. The launcher and the runner must come from the same build, because earlier runners reject the argument.
 
 ## Installation profiles
 
@@ -117,7 +117,7 @@ The runner is invoked with validated `--set` arguments built from the title over
 | Session | Session deadline is available. Xbox Series S / X console profile, system language/region, launch behavior and compatibility overrides require consumer contracts. |
 | Graphics | D3D12 adapter, a PS5 Pro-class quality and performance target, internal resolution, scaling, anti-aliasing, textures, anisotropic filtering, quality presets, ray tracing and pipeline policy. |
 | Display | Monitor, window mode, aspect ratio, output resolution, FPS cap, VSync/tearing, frame pacing, HDR and color parameters. |
-| Input | Control presets are available in the launcher. Device selection, F10 shortcuts and the engine consumer are pending. |
+| Input | Control presets apply to controllers, keyboard and mouse in each session. Device selection and F10 shortcuts are pending. |
 | Audio | Output device, volume, channel configuration, buffer, latency and synchronization. |
 | Performance | Memory and streaming budgets, asynchronous queues, compilation workers, prewarming and optional device features. |
 | Data and cache | Conversion cache access is available. Cache budget, eviction and save tools require their corresponding services. |
@@ -131,7 +131,7 @@ Xbox Series S and X identify the guest console profiles. Plan three graphics pre
 
 The normal runner location is `sxng-runner.exe` next to the executable. Developers can override it with `SXNG_RUNNER_PATH`. Each command receives a catalog installation identifier rather than an arbitrary command line. The runner receives the selected absolute executable path, a separate data directory argument and its persisted installation GUID.
 
-The read-only inspect operation accepts report schema 1. Inspection does not establish commercial compatibility. Launch requires explicit confirmation for trusted local synthetic executables. The runner owns execution and its guest resources. The launcher owns the runner process, captures bounded stdout/stderr, validates the report schema and waits for process exit. Cancellation terminates the runner and waits for its exit. During normal launcher shutdown an active worker is cancelled and joined.
+The read-only inspect operation accepts report schema 1. Inspection does not establish commercial compatibility. Launch requires explicit confirmation for trusted local synthetic executables. The runner owns execution and its guest resources. The launcher owns the runner process, captures bounded stdout/stderr, validates the report schema and waits for process exit. Cancellation terminates the runner and waits for its exit. During normal launcher shutdown an active worker is cancelled and joined. The runner belongs to a Windows job owned by the launcher, so an abnormal launcher exit also ends the runner and its guest and releases the installation.
 
 Each start creates a unique session identifier and sends ordered running, cancelling and terminal events over a Tauri IPC channel. A snapshot permits initial loading and recovery. Exit code zero is completed; a nonzero guest exit, process failure or invalid report is failed; a cancelled launch is cancelled. The history contains the installation ID, session ID, title, start/end timestamps, terminal phase, guest exit code and diagnostic if available. A launcher-level lock serializes active sessions sharing a data directory. Terminal records are written atomically to `launcher-sessions.json`, with the most recent 100 records retained. The renderer does not receive a general-purpose shell or filesystem capability. Its window permissions are limited to closing, minimizing, restoring, focusing, maximizing, full screen, dragging and drop events. The `open_folder` command accepts a folder kind and a catalog identifier, never a path from the renderer.
 
