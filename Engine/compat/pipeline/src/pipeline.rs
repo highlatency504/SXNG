@@ -290,6 +290,26 @@ impl Factory {
         stages: &[Stage],
         state: &GraphicsState,
     ) -> Result<Pipeline, Failure> {
+        self.graphics(root, stages, state, None)
+    }
+
+    pub fn create_graphics_with_root(
+        &self,
+        root: &[u8],
+        signature: &ID3D12RootSignature,
+        stages: &[Stage],
+        state: &GraphicsState,
+    ) -> Result<Pipeline, Failure> {
+        self.graphics(root, stages, state, Some(signature))
+    }
+
+    fn graphics(
+        &self,
+        root: &[u8],
+        stages: &[Stage],
+        state: &GraphicsState,
+        signature: Option<&ID3D12RootSignature>,
+    ) -> Result<Pipeline, Failure> {
         Self::graphics_stages(stages)?;
         let mesh = stages.iter().any(|stage| stage.kind == MS);
         if !mesh && state.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED {
@@ -299,7 +319,7 @@ impl Factory {
             return Err(Failure::invalid(Phase::State).at_subobject(INPUT_LAYOUT, usize::MAX));
         }
         let elements = state.host_elements();
-        self.create(root, stages, Some(state), |writer| {
+        self.create(root, signature, stages, Some(state), |writer| {
             writer.push(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND.0 as u32,
                 &state.blend,
@@ -355,20 +375,24 @@ impl Factory {
 
     pub fn create_compute(&self, root: &[u8], compute: &Stage) -> Result<Pipeline, Failure> {
         container(compute)?;
-        self.create(root, std::slice::from_ref(compute), None, |_| {})
+        self.create(root, None, std::slice::from_ref(compute), None, |_| {})
     }
 
     fn create(
         &self,
         root: &[u8],
+        signature: Option<&ID3D12RootSignature>,
         stages: &[Stage],
         state: Option<&GraphicsState>,
         describe: impl Fn(&mut Writer),
     ) -> Result<Pipeline, Failure> {
         self.check_device()?;
         let parameters = parameters(root)?;
-        let signature: ID3D12RootSignature = unsafe { self.device.CreateRootSignature(0, root) }
-            .map_err(|error| Failure::new(Phase::RootSignature, error.code()))?;
+        let signature = match signature {
+            Some(signature) => signature.clone(),
+            None => unsafe { self.device.CreateRootSignature(0, root) }
+                .map_err(|error| Failure::new(Phase::RootSignature, error.code()))?,
+        };
         let (identity, content) = self.identify(root, stages, state)?;
 
         let (cached, mut outcome) = match &self.cache {

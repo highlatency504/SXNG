@@ -160,7 +160,10 @@ unsafe fn elements(layout: D3D12_INPUT_LAYOUT_DESC) -> Result<Vec<Element>, Fail
     if count == 0 {
         return Ok(Vec::new());
     }
-    if count > MAX_ELEMENTS || layout.pInputElementDescs.is_null() {
+    if count > MAX_ELEMENTS
+        || layout.pInputElementDescs.is_null()
+        || !layout.pInputElementDescs.is_aligned()
+    {
         return Err(Failure::invalid(Phase::State));
     }
     let descs = unsafe { std::slice::from_raw_parts(layout.pInputElementDescs, count) };
@@ -192,9 +195,23 @@ unsafe fn elements(layout: D3D12_INPUT_LAYOUT_DESC) -> Result<Vec<Element>, Fail
         .collect()
 }
 
-impl GraphicsState {
-    pub unsafe fn parse(stream: &[u8], console: bool) -> Result<Self, Failure> {
-        let mut state = Self::default();
+pub struct PipelineStream {
+    pub state: GraphicsState,
+    pub root: *const std::ffi::c_void,
+    pub shaders: Vec<(u32, D3D12_SHADER_BYTECODE)>,
+    pub graphics_only_state: bool,
+}
+
+impl PipelineStream {
+    #[doc = include_str!("../../../../docs/PIPELINE-SAFETY.md")]
+    pub unsafe fn decode(stream: &[u8], console: bool) -> Result<Self, Failure> {
+        if stream.len() > MAX_STREAM {
+            return Err(Failure::invalid(Phase::Stream));
+        }
+        let mut state = GraphicsState::default();
+        let mut root = std::ptr::null();
+        let mut shaders = Vec::new();
+        let mut graphics_only_state = false;
         let mut seen = 0u64;
         let mut at = 0;
         while at < stream.len() {
@@ -234,7 +251,10 @@ impl GraphicsState {
             seen |= 1 << group;
             let data = at + data;
             let unsupported = Failure::new(Phase::Stream, E_NOTIMPL);
+            graphics_only_state |= !matches!(kind, ROOT_SIGNATURE | 6 | CACHED | NODE_MASK | FLAGS);
             match kind {
+                ROOT_SIGNATURE => root = unsafe { read(stream, data) },
+                1..=6 | AMPLIFICATION | MESH => shaders.push((kind, unsafe { read(stream, data) })),
                 BLEND => state.blend = unsafe { read(stream, data) },
                 SAMPLE_MASK => state.sample_mask = unsafe { read(stream, data) },
                 RASTERIZER => state.rasterizer = unsafe { read(stream, data) },
@@ -280,6 +300,50 @@ impl GraphicsState {
             }
             at = end.next_multiple_of(ALIGNMENT).min(stream.len());
         }
+        state.validate()?;
+        Ok(Self {
+            state,
+            root,
+            shaders,
+            graphics_only_state,
+        })
+    }
+}
+
+impl GraphicsState {
+    pub(super) unsafe fn parse(stream: &[u8], console: bool) -> Result<Self, Failure> {
+        unsafe { PipelineStream::decode(stream, console) }.map(|request| request.state)
+    }
+
+    #[doc = include_str!("../../../../docs/PIPELINE-SAFETY.md")]
+    pub unsafe fn from_legacy(desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Result<Self, Failure> {
+        if desc.StreamOutput.NumEntries != 0
+            || desc.StreamOutput.NumStrides != 0
+            || desc.NodeMask > 1
+            || desc.Flags.0 != 0
+        {
+            return Err(Failure::new(Phase::State, E_NOTIMPL));
+        }
+        let mut formats = desc.RTVFormats;
+        if desc.NumRenderTargets > formats.len() as u32 {
+            return Err(Failure::invalid(Phase::State).at_subobject(TARGET_FORMATS, usize::MAX));
+        }
+        formats[desc.NumRenderTargets as usize..].fill(DXGI_FORMAT_UNKNOWN);
+        let state = Self {
+            blend: desc.BlendState,
+            sample_mask: desc.SampleMask,
+            rasterizer: desc.RasterizerState,
+            depth: depth1(desc.DepthStencilState),
+            elements: unsafe { elements(desc.InputLayout) }?,
+            strip_cut: desc.IBStripCutValue,
+            topology: desc.PrimitiveTopologyType,
+            targets: D3D12_RT_FORMAT_ARRAY {
+                RTFormats: formats,
+                NumRenderTargets: desc.NumRenderTargets,
+            },
+            depth_format: desc.DSVFormat,
+            samples: desc.SampleDesc,
+        };
         state.validate()?;
         Ok(state)
     }
