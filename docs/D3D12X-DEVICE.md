@@ -32,6 +32,8 @@ List slot 73 waits on a 32-bit value with a mask and slot 74 waits on an unmaske
 
 `ResourceBarrier` receives a 32-byte discriminated record. Transition and UAV descriptors read only the fields of the selected union member. Resource-specific UAV barriers require an unordered-access-capable native resource, while a null resource denotes a global UAV barrier. Both forms are restricted to direct and compute lists. Unsupported flags and aliasing or split barrier requests are diagnosed before recording.
 
+List slot 146 accepts groups of global, texture or whole-buffer barriers on direct and compute lists. The adapter validates the array, group types, resource ownership, texture subresource ranges and supported queue scopes before recording. Textures backed by resources created with legacy states use the corresponding native transitions and accept texture flags of zero. The compute-accessible generic-read layout maps to generic read on a direct list. A same-state UAV group uses a resource-specific UAV barrier. Global dependencies and whole-buffer dependencies use native global barriers when enhanced barriers are available. [D3D12 enhanced barrier specification](https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html)
+
 ## Graphics page pool registration
 
 `RegisterPagePoolX` (device slot 74) accepts a 64 KiB-aligned graphics address, a nonzero 32-bit count of 64 KiB pages and a writable, aligned 64-bit handle output. SXNG validates that XMem maps the entire span. It publishes a distinct nonzero handle on success and preserves the output on failure. Registration records the span in the device and does not allocate another backing store. The caller keeps its XMem mappings live until it unregisters.
