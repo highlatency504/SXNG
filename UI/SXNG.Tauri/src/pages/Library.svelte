@@ -12,15 +12,13 @@
   import Artwork from "../components/Artwork.svelte";
   import GameCard from "../components/GameCard.svelte";
   import Icon from "../components/Icon.svelte";
+  import SortSelect from "../components/SortSelect.svelte";
   import Welcome from "../components/Welcome.svelte";
+  import { matcher } from "../search";
   import type { Game, LibrarySort } from "../types";
 
   const t = app.t;
-  const normalize = (value: string) =>
-    value
-      .normalize("NFD")
-      .replace(/\p{Diacritic}/gu, "")
-      .toLocaleLowerCase();
+  const COVERS = { small: "8.4rem", medium: "11.5rem", large: "16rem" };
   const tests: Record<Filter, (game: Game) => boolean> = {
     all: () => true,
     favorites: (game) => game.IsFavorite,
@@ -46,13 +44,14 @@
           entry.id === "all" || entry.count || entry.id === memory.filter,
       ),
   );
+  let matches = $derived(matcher(memory.query));
   let visible = $derived(
     app
       .sorted(app.preferences.LibrarySort)
       .filter(
         (game) =>
           tests[memory.filter](game) &&
-          normalize(game.Title).includes(normalize(memory.query.trim())),
+          matches(game.Title),
       ),
   );
   function lastSession(game: Game) {
@@ -116,30 +115,18 @@
             bind:value={memory.query}
           />
         </label>
-        <select
-          aria-label={t("Ordenar por", "Sort by")}
-          value={app.preferences.LibrarySort}
-          onchange={(event) =>
-            void app.save({
-              LibrarySort: event.currentTarget.value as LibrarySort,
-            })}
-        >
-          <option value="recent">{t("Jugados hace poco", "Recently played")}</option>
-          <option value="title">{t("Nombre", "Name")}</option>
-          <option value="added">{t("Añadidos hace poco", "Recently added")}</option>
-          <option value="playtime">{t("Tiempo de juego", "Play time")}</option>
-        </select>
+        <SortSelect label={t("Ordenar por", "Sort by")} />
         <div class="segmented" role="group" aria-label={t("Vista", "View")}>
           <button
             aria-label={t("Cuadrícula", "Grid")}
             aria-pressed={!list}
-            onclick={() => void app.save({ LibraryView: "grid" })}
+            onclick={() => app.save({ LibraryView: "grid" })}
             ><Icon name="grid" size={16} /></button
           >
           <button
             aria-label={t("Lista", "List")}
             aria-pressed={list}
-            onclick={() => void app.save({ LibraryView: "list" })}
+            onclick={() => app.save({ LibraryView: "list" })}
             ><Icon name="list" size={16} /></button
           >
         </div>
@@ -213,7 +200,7 @@
       {/each}
     </div>
   {:else}
-    <div class="cards">
+    <div class="cards" style:--cover={COVERS[app.preferences.CoverSize]}>
       {#each visible as game (game.Id)}<GameCard {game} />{/each}
     </div>
   {/if}
@@ -279,7 +266,7 @@
   }
   .cards {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(11.5rem, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(var(--cover), 1fr));
     gap: 1.8rem 1.25rem;
   }
   .head,

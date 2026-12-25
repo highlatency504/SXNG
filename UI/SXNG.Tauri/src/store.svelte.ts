@@ -2,6 +2,7 @@ import { api } from "./bridge";
 import { failure } from "./failure";
 import { describe } from "./messages";
 import type { IconName } from "./icons";
+import { SETTINGS, type SettingId } from "./settings";
 import { host } from "./window";
 import type {
   Activity,
@@ -42,22 +43,29 @@ export interface MenuItem {
 
 const MAX_TOASTS = 4;
 const HISTORY_DEPTH = 40;
+const INITIAL: Preferences = {
+  Language: "es",
+  UseGlass: true,
+  Animations: true,
+  StartupPage: 0,
+  StartMaximized: false,
+  LibraryView: "grid",
+  LibrarySort: "recent",
+  ControllerOnConnect: false,
+  ButtonPrompts: "auto",
+  InterfaceScale: 100,
+  AmbientArtwork: true,
+  MinimizeOnLaunch: false,
+  Accent: "aqua",
+  AmbientIntensity: 100,
+  CoverSize: "medium",
+  BackupBeforeSession: false,
+};
 
 class Launcher {
-  preferences = $state<Preferences>({
-    Language: "es",
-    UseGlass: true,
-    Animations: true,
-    StartupPage: 0,
-    StartMaximized: false,
-    LibraryView: "grid",
-    LibrarySort: "recent",
-    ControllerOnConnect: false,
-    ButtonPrompts: "auto",
-    InterfaceScale: 100,
-    AmbientArtwork: true,
-    MinimizeOnLaunch: false,
-  });
+  preferences = $state.raw(INITIAL);
+  defaults = $state.raw(INITIAL);
+  spotlight = $state<SettingId | null>(null);
   games = $state.raw<Game[]>([]);
   unavailable = $state.raw<ReadonlySet<string>>(new Set());
   folders = $state.raw<LibraryFolders>({ scanOnStart: false, folders: [] });
@@ -75,6 +83,7 @@ class Launcher {
   busy = $state(false);
   controller = $state(false);
   palette = $state(false);
+  space = $state<string | null>(null);
   launching = $state.raw<Game | null>(null);
   confirmation = $state.raw<Confirmation | null>(null);
   menu = $state.raw<{ x: number; y: number; items: MenuItem[] } | null>(null);
@@ -107,6 +116,9 @@ class Launcher {
   #sequence = 0;
   #refresh = 0;
   #artwork = new Map<string, Promise<string | null>>();
+  #stored = INITIAL;
+  #saving = false;
+  #unsaved = false;
 
   t = (es: string, en: string) =>
     this.preferences.Language === "es" ? es : en;
@@ -140,6 +152,7 @@ class Launcher {
     if (JSON.stringify(route) === JSON.stringify(this.route)) return;
     this.back = [...this.back, this.route].slice(-HISTORY_DEPTH);
     this.route = route;
+    this.spotlight = null;
   }
   open(page: Section) {
     if (page === "settings") {
@@ -147,10 +160,18 @@ class Launcher {
     } else this.navigate({ page });
   }
   openSettings(section: SettingsSection) {
-    this.navigate({ page: "settings", section });
+    if (this.route.page === "settings") this.showSection(section);
+    else this.navigate({ page: "settings", section });
   }
   showSection(section: SettingsSection) {
-    if (this.route.page === "settings") this.route = { page: "settings", section };
+    if (this.route.page !== "settings") return;
+    this.route = { page: "settings", section };
+    this.spotlight = null;
+  }
+  openSetting(id: SettingId) {
+    const { section } = SETTINGS[id];
+    this.openSettings(section);
+    this.spotlight = id;
   }
   openGame(id: string, tab: GameTab = "overview") {
     this.navigate({ page: "game", id, tab });
@@ -203,7 +224,8 @@ class Launcher {
       const result = await api.bootstrap();
       this.games = result.games;
       this.unavailable = new Set(result.unavailable);
-      this.preferences = result.preferences;
+      this.preferences = this.#stored = result.preferences;
+      this.defaults = result.defaultPreferences;
       this.runner = result.runnerAvailable;
       this.version = result.version;
       this.dataDirectory = result.dataDirectory;
@@ -410,9 +432,9 @@ class Launcher {
           run: () => this.openFolder("installation", game.Id),
         },
         {
-          label: this.t("Abrir partidas guardadas", "Open saves folder"),
+          label: this.t("Partidas y copias", "Saves and copies"),
           icon: "save",
-          run: () => this.openFolder("saves", game.Id),
+          run: () => (this.space = game.Id),
         },
         {
           label: this.t("Actualizar datos", "Refresh data"),
@@ -588,7 +610,7 @@ class Launcher {
   openFolder(folder: Folder, id?: string) {
     void this.task(
       () => api.openFolder(folder, id),
-      folder === "saves" || folder === "logs"
+      folder === "saves" || folder === "logs" || folder === "backups"
         ? this.t(
             "La carpeta se crea con la primera sesión",
             "The folder is created by the first session",
@@ -610,18 +632,47 @@ class Launcher {
     return pending;
   }
 
-  async save(change: Partial<Preferences>) {
-    const previous = this.preferences;
-    this.preferences = { ...previous, ...change };
+  save(change: Partial<Preferences>) {
+    this.preferences = { ...this.preferences, ...change };
+    this.#unsaved = true;
+    if (!this.#saving) void this.#persist();
+  }
+  async #persist() {
+    this.#saving = true;
     try {
-      this.preferences = await api.preferences(this.preferences);
+      while (this.#unsaved) {
+        this.#unsaved = false;
+        this.#stored = await api.preferences(this.preferences);
+      }
+      this.preferences = this.#stored;
     } catch (reason) {
-      this.preferences = previous;
+      this.#unsaved = false;
+      this.preferences = this.#stored;
       this.report(
         reason,
         this.t("No se pudo guardar el ajuste", "The setting was not saved"),
       );
+    } finally {
+      this.#saving = false;
     }
+  }
+  modified(keys: (keyof Preferences)[]) {
+    return keys.some((key) => this.preferences[key] !== this.defaults[key]);
+  }
+  restore(keys: (keyof Preferences)[], text?: string) {
+    const pick = (source: Preferences) =>
+      Object.fromEntries(keys.map((key) => [key, source[key]]));
+    const previous = pick(this.preferences);
+    this.save(pick(this.defaults));
+    if (text)
+      this.toast({
+        tone: "success",
+        text,
+        action: {
+          label: this.t("Deshacer", "Undo"),
+          run: () => this.save(previous),
+        },
+      });
   }
 }
 

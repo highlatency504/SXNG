@@ -7,6 +7,10 @@ const REASONS: Record<string, [es: string, en: string]> = {
     "El motor no reconoce las opciones del launcher. Comprueba que ambos sean de la misma versión.",
     "The engine does not recognize the launcher options. Check that both come from the same version.",
   ],
+  backup: [
+    "No se pudo copiar las partidas, así que el juego no se inició. Puedes desactivar la copia en Ajustes, Almacenamiento.",
+    "The saves could not be copied, so the game did not start. You can turn the copy off in Settings, Storage.",
+  ],
   busy: [
     "Este título ya tiene una sesión abierta. Ciérrala antes de volver a iniciarlo.",
     "This title already has an open session. Close it before starting again.",

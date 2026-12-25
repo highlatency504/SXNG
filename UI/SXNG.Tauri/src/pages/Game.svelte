@@ -167,8 +167,11 @@
         <button
           class="button ghost"
           disabled={app.busy}
-          onclick={() => app.openFolder("saves", game.Id)}
-          ><Icon name="save" size={16} />{t("Partidas", "Saves")}</button
+          onclick={() => (app.space = game.Id)}
+          ><Icon name="save" size={16} />{t(
+            "Partidas y copias",
+            "Saves and copies",
+          )}</button
         >
       </div>
     </section>

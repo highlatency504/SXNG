@@ -1,12 +1,40 @@
 <script lang="ts">
   import Icon from "../../components/Icon.svelte";
-  import Setting from "../../components/Setting.svelte";
-  import Toggle from "../../components/Toggle.svelte";
+  import { anchor } from "../../anchor";
+  import { api } from "../../bridge";
+  import Preference from "../../components/Preference.svelte";
+  import SortSelect from "../../components/SortSelect.svelte";
+  import Switch from "../../components/Switch.svelte";
+  import { SETTINGS } from "../../settings";
   import { app } from "../../store.svelte";
+  import type { RemovedTitle } from "../../types";
   const t = app.t;
+  const views = [
+    ["grid", "grid", "Cuadrícula", "Grid"],
+    ["list", "list", "Lista", "List"],
+  ] as const;
+  const sizes = [
+    ["small", "Pequeño", "Small"],
+    ["medium", "Mediano", "Medium"],
+    ["large", "Grande", "Large"],
+  ] as const;
+  let removed = $state.raw<RemovedTitle[]>([]);
+  $effect(() => {
+    void app.games;
+    let live = true;
+    api.removed().then(
+      (titles) => {
+        if (live) removed = titles;
+      },
+      (reason) => app.report(reason),
+    );
+    return () => {
+      live = false;
+    };
+  });
 </script>
 
-<div class="panel">
+<div class="panel" {@attach anchor("folders")}>
   {#each app.folders.folders as path (path)}
     <div class="row">
       <div class="folder">
@@ -54,45 +82,73 @@
 </div>
 
 <div class="panel">
-  <Toggle
-    label={t("Buscar al abrir SXNG", "Search when SXNG opens")}
-    help={t(
-      "Revisa estas carpetas en segundo plano. Lo que quitaste de la biblioteca no vuelve a aparecer.",
-      "Checks these folders in the background. Titles you removed do not come back.",
-    )}
-    checked={app.folders.scanOnStart}
-    onchange={(enabled) =>
-      void app.changeFolders({ type: "scanOnStart", enabled })}
-  />
+  <Preference id="scanOnStart">
+    {#snippet children(label)}<Switch
+        {label}
+        checked={app.folders.scanOnStart}
+        onchange={(enabled) =>
+          void app.changeFolders({ type: "scanOnStart", enabled })}
+      />{/snippet}
+  </Preference>
 </div>
 
-<h3 class="group">{t("Datos", "Data")}</h3>
+<h3 class="group">{t("Aspecto de la biblioteca", "Library layout")}</h3>
 <div class="panel">
-  <Setting
-    label={t("Carpeta de datos", "Data folder")}
-    help={app.dataDirectory}
-  >
-    <button
-      class="button ghost"
-      disabled={app.busy}
-      onclick={() => app.openFolder("data")}
-      ><Icon name="folder" size={16} />{t("Abrir", "Open")}</button
-    >
-  </Setting>
-  <Setting
-    label={t("Historial de sesiones", "Session history")}
-    help={t(
-      "El tiempo total de cada título se conserva.",
-      "The total time of each title is kept.",
-    )}
-  >
-    <button
-      class="button ghost"
-      disabled={app.busy || !app.finished.length}
-      onclick={() => app.requestHistoryClear()}
-      ><Icon name="trash" size={16} />{t("Borrar", "Clear")}</button
-    >
-  </Setting>
+  <Preference id="libraryView">
+    {#snippet children(label)}
+      <div class="segmented" role="group" aria-label={label}>
+        {#each views as [id, icon, es, en] (id)}
+          <button
+            aria-pressed={app.preferences.LibraryView === id}
+            onclick={() => app.save({ LibraryView: id })}
+            ><Icon name={icon} size={16} />{t(es, en)}</button
+          >
+        {/each}
+      </div>
+    {/snippet}
+  </Preference>
+  <Preference id="coverSize">
+    {#snippet children(label)}
+      <div class="segmented" role="group" aria-label={label}>
+        {#each sizes as [id, es, en] (id)}
+          <button
+            aria-pressed={app.preferences.CoverSize === id}
+            onclick={() => app.save({ CoverSize: id })}>{t(es, en)}</button
+          >
+        {/each}
+      </div>
+    {/snippet}
+  </Preference>
+  <Preference id="librarySort">
+    {#snippet children(label)}<SortSelect {label} />{/snippet}
+  </Preference>
+</div>
+
+<h3 class="group">{t(...SETTINGS.removedTitles.label)}</h3>
+<div class="panel" {@attach anchor("removedTitles")}>
+  {#each removed as title (title.id)}
+    <div class="row">
+      <div>
+        <strong>{title.title}</strong>
+        <small class="selectable path">{title.executablePath}</small>
+      </div>
+      <button
+        class="button ghost"
+        disabled={app.busy || !title.available}
+        onclick={() => app.drop([title.executablePath])}
+        ><Icon name="undo" size={16} />{title.available
+          ? t("Devolver", "Bring back")
+          : t("No se encuentra", "Not found")}</button
+      >
+    </div>
+  {:else}
+    <p class="muted none">
+      {t(
+        "Los títulos que quites de la biblioteca aparecerán aquí con sus partidas y su configuración.",
+        "Titles you remove from the library appear here with their saves and configuration.",
+      )}
+    </p>
+  {/each}
 </div>
 
 <style>
@@ -112,5 +168,8 @@
     justify-content: flex-start;
     gap: 0.7rem;
     flex-wrap: wrap;
+  }
+  .path {
+    overflow-wrap: anywhere;
   }
 </style>

@@ -1,17 +1,11 @@
-<script lang="ts" module>
-  import type { SystemInfo } from "../types";
-  let cached = $state.raw<SystemInfo | null>(null);
-</script>
-
 <script lang="ts">
   import { app } from "../store.svelte";
-  import { api } from "../bridge";
+  import { computer } from "../system.svelte";
   import { bytes, date } from "../format";
   import type { IconName } from "../icons";
   import Icon from "../components/Icon.svelte";
   const t = app.t;
-  let failure = $state("");
-  let pending = $state(false);
+  let cached = $derived(computer.info);
   let adapters = $derived(
     (cached?.adapters ?? []).filter(
       (adapter, _, all) =>
@@ -69,20 +63,8 @@
     },
   );
 
-  async function load() {
-    pending = true;
-    failure = "";
-    try {
-      cached = await api.system();
-      app.runner = cached.runner.available;
-    } catch (reason) {
-      failure = app.describe(reason);
-    } finally {
-      pending = false;
-    }
-  }
   $effect(() => {
-    void load();
+    void computer.load();
   });
   async function copy() {
     if (!cached) return;
@@ -115,13 +97,14 @@
     <button class="button ghost" disabled={!cached} onclick={copy}
       ><Icon name="copy" size={16} />{t("Copiar informe", "Copy report")}</button
     >
-    <button class="button ghost" disabled={pending} onclick={load}
+    <button class="button ghost" disabled={computer.pending}
+      onclick={() => computer.load()}
       ><Icon name="refresh" size={16} />{t("Actualizar", "Refresh")}</button
     >
   </div>
 </header>
-{#if failure}<div class="notice" role="alert">
-    <Icon name="warning" /><span class="selectable">{failure}</span>
+{#if computer.failure}<div class="notice" role="alert">
+    <Icon name="warning" /><span class="selectable">{computer.failure}</span>
   </div>{/if}
 
 {#if cached}
@@ -195,7 +178,7 @@
       </div>
     {/each}
   </dl>
-{:else if !failure}
+{:else if !computer.failure}
   <p class="muted" role="status">
     {t("Leyendo el equipo…", "Reading this PC…")}
   </p>

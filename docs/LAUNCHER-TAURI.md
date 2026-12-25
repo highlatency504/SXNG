@@ -31,13 +31,15 @@ The window has no system frame. The launcher draws its own title area, which dra
 | Title | Launch, play totals and three tabs: summary, assigned profiles with title overrides, and executable inspection |
 | Activity | Weekly chart, retained totals and a session history filtered by result |
 | System | Engine runner state, graphics adapters, processor, memory, storage and a copyable report |
-| Settings | Seven sections with their own navigation: general, appearance, library, controls, engine, shortcuts and about |
+| Settings | Eight sections with their own navigation and search: general, appearance, library, storage, controls, engine, shortcuts and about |
 
-Sizes derive from the root font size, which grows with the window so the layout keeps its proportions on large displays. Layout changes depend on the page width measured in that size, so they also follow the interface size setting. The smallest window is 760 by 560. Controller mode opens full screen, raises that size further, shows button hints, hides the desktop window controls and keeps the focus on a usable control after every page change. The top bar holds the wordmark, the five sections, search, controller mode and the window controls. On narrow windows only the current section keeps its label, and the smallest ones show icons only. It reports the engine only when the runner is unavailable. Titles without declared artwork use a generated placeholder with stable colors. Animations follow the launcher setting and the Windows reduced motion preference.
+Sizes derive from the root font size, which grows with the window so the layout keeps its proportions on large displays. Layout changes depend on the page width measured in that size, so they also follow the interface size setting. Chromium only evaluates a container query again when its container changes size, so the shell watches an element of one `rem` and measures itself again when that unit changes. The smallest window is 760 by 560. Controller mode opens full screen, raises that size further, shows button hints, hides the desktop window controls and keeps the focus on a usable control after every page change. The top bar holds the wordmark, the five sections, search, controller mode and the window controls. On narrow windows only the current section keeps its label, and the smallest ones show icons only. It reports the engine only when the runner is unavailable. Titles without declared artwork use a generated placeholder with stable colors. Animations follow the launcher setting and the Windows reduced motion preference.
 
 | Input | Action |
 | --- | --- |
-| `Ctrl+K` | Search titles, pages and commands |
+| `Ctrl+K` | Search titles, pages, commands and settings |
+| `Ctrl+F` | Focus the search of the library or the settings |
+| `Ctrl+,` | Open the settings |
 | `Ctrl+1` to `Ctrl+5` | Open a page |
 | `Alt+Left`, mouse back button | Return to the previous page |
 | `F11` | Toggle full screen |
@@ -52,18 +54,28 @@ Controller input uses the WebView Gamepad API and is ignored while the launcher 
 
 The interface size can be set between 80% and 130%. Button icons follow the connected controller through its USB vendor identifier, or stay on Xbox, PlayStation or Nintendo names when one is chosen. With `MinimizeOnLaunch` the window is minimized while a session runs and restored when it ends.
 
+### Settings catalog
+
+`src/settings.ts` lists every setting with its section, its names in both languages, additional search words and the preference it edits. The settings rows, both searches and the reset actions read that list. A search ignores case and accents, and choosing a result opens its section, focuses the control and highlights it. A row whose value differs from its default shows a reset action. A section and the whole set can also be reset, with an undo in the notice. The defaults come from the backend, and resets leave out the language, presets, folders and title data.
+
+Changes apply to the interface at once. The launcher sends one write at a time and always finishes with the latest values, so dragging a slider cannot leave an older value stored. A failed write restores the last stored values and reports the reason.
+
 ## Visual identity
 
 | Element | Definition |
 | --- | --- |
 | Display type | Saira variable, used for the wordmark, headings and the session clock |
 | Text type | Archivo variable, used for every other text |
-| Wordmark | The text `SXNG` in Saira, weight 900 and width 125%, with `skewX(-20deg) scaleX(1.16)`, a light gradient and the X in the accent color |
+| Wordmark | The text `SXNG` in Saira, weight 900 and width 125%, with `skewX(-20deg) scaleX(1.16)`, a light gradient and the X in the default accent color |
 | Icons | Phosphor regular, duotone for the current section and fill for active or transport controls |
-| Accent | `#22e3dd`, reserved for the primary action, the current section and live state |
+| Accent | `#22e3dd` by default, reserved for the primary action, the current section and live state |
 | Slant | The 20 degree angle of the wordmark repeats in the artwork edge, the primary action and the current section |
 
-The Glass theme lights the window with a blurred copy of the title artwork. Panels, the scrolled top bar, menus, dialogs and the session dock are translucent and blur what lies behind them. Graphite uses opaque surfaces without blur. A web page can reuse the two families, the wordmark definition and the accent without image assets.
+The Glass theme lights the window with a blurred copy of the title artwork. Panels, the scrolled top bar, menus, dialogs and the session dock are translucent and blur what lies behind them. Graphite uses opaque surfaces without blur. The intensity of the artwork light can be set between 20% and 140%.
+
+The accent can be one of six colors or follow the artwork. In that mode the launcher reduces the square artwork of the current title to 32 by 32 pixels, finds its strongest hue in OKLab and uses it with a fixed lightness and chroma, so every result keeps the same contrast. Artwork without a clear hue uses the default accent. The remaining accent tones are derived in CSS from that single color. The wordmark keeps its own colors, and the storage chart uses fixed colors that do not depend on the accent.
+
+A web page can reuse the two families, the wordmark definition and the default accent without image assets.
 
 `backdrop-filter` only samples content up to the nearest ancestor with opacity, a mask, a filter, a clip path or the matching `will-change`. The page container therefore animates position only, and scroll fading is applied to the backdrop rather than to the content.
 
@@ -73,11 +85,34 @@ The Rust catalog consumes the existing PascalCase schema 1 `game-library.json` i
 
 Writers use the existing exclusive `game-library.lock` and replace the JSON document with a flushed temporary file. An unknown schema or malformed document produces an error and stays intact. The UI requests artwork by catalog identity; the backend resolves declared PNG, JPEG or WebP images within the installation and bounds each returned payload. Images load when their cards enter the viewport.
 
-Removing a title deletes only its catalog entry. Game files, saves, cache and profile stay in place. The removed GUID, executable path and first import date are kept in `launcher-removed.json` (schema 1); importing the same executable again restores that identity and therefore its profile, saves and play totals. The favorite flag is not restored. A title with a running session cannot be removed.
+Removing a title deletes only its catalog entry. Game files, saves, cache and profile stay in place. The removed GUID, title, executable path and first import date are kept in `launcher-removed.json` (schema 1); importing the same executable again restores that identity and therefore its profile, saves and play totals. The library settings list the removed titles and can bring back the ones whose executable is available. Entries written before the title was recorded show the executable name. The favorite flag is not restored. A title with a running session cannot be removed.
 
-The launcher reads and writes the existing `launcher-settings.json` fields for language, glass surfaces, animations, startup page and maximized startup. It adds `LibraryView` (`grid` or `list`), `LibrarySort` (`recent`, `title`, `added` or `playtime`), `ControllerOnConnect`, `ButtonPrompts` (`auto`, `xbox`, `playstation` or `nintendo`), `InterfaceScale` (80 to 130), `AmbientArtwork` and `MinimizeOnLaunch`. Unknown values fall back to their defaults. A document that cannot be read moves to `launcher-settings.rejected.json`, the launcher opens with its defaults and says so. The WinUI launcher rewrites the document without the added fields, which then return to their defaults.
+The launcher reads and writes the existing `launcher-settings.json` fields for language, glass surfaces, animations, startup page and maximized startup. It adds `LibraryView` (`grid` or `list`), `LibrarySort` (`recent`, `title`, `added` or `playtime`), `ControllerOnConnect`, `ButtonPrompts` (`auto`, `xbox`, `playstation` or `nintendo`), `InterfaceScale` (80 to 130), `AmbientArtwork`, `AmbientIntensity` (20 to 140), `Accent` (`aqua`, `blue`, `violet`, `pink`, `orange`, `lime` or `artwork`), `CoverSize` (`small`, `medium` or `large`), `MinimizeOnLaunch` and `BackupBeforeSession`. Unknown values fall back to their defaults. A document that cannot be read moves to `launcher-settings.rejected.json`, the launcher opens with its defaults and says so. The WinUI launcher rewrites the document without the added fields, which then return to their defaults.
 
 Importing a folder that contains titles remembers it in `launcher-folders.json` (schema 1, up to 32 folders). The library settings list those folders, forget them without touching their titles, and scan them on request or when the launcher starts. A scan adds new installations and refreshes known ones, but leaves out the ones removed from the catalog; only an explicit import restores those. Folders on a disconnected drive are reported and kept.
+
+## Storage and save copies
+
+The storage settings show the space used by the saves, save copies, conversion cache and logs of each installation, including installations whose title is no longer in the library. The measurement reads directory entries only and does not follow links.
+
+Clearing the cache or the logs removes the content of that directory and keeps the directory. It is available for one title or for all of them, and the installation of the active session is left out when clearing all. The engine creates the converted resources again when they are needed.
+
+A save copy is stored outside the installation space, so it also survives a manual removal of that space:
+
+```text
+backups/<installation GUID>/<copy GUID>/
+  backup.json   schema 1: installation, creation time, origin, file count and size
+  saves/        copy of the guest file root
+```
+
+| Operation | Behavior |
+| --- | --- |
+| Create | Copies `saves/` to a partial directory and renames it once its record is complete. Requires at least one file. |
+| Restore | Creates an automatic copy of the current saves unless an identical one exists, copies the selected one beside `saves/` and exchanges both directories by renaming. A failed exchange puts the current saves back. |
+| Delete | Removes the selected copy after confirmation. |
+| Copy before playing | With `BackupBeforeSession`, creates an automatic copy at the start of a session when no copy matches the current names, sizes and modification times. The latest 5 automatic copies are kept, and the ones created by the user are never removed. |
+
+Clearing, copying and restoring take the `session.lock` described in the [session contract](SESSIONS.md), so they are refused while any runner uses the installation and a session cannot start in the middle of them. Links are never followed: a link in place of `cache/` or `logs/` is refused, a link inside them is removed without touching its target, and saves that contain a link are not copied. When the copy before playing fails, the session ends with an explanation and the title does not start. Copies with a damaged record are not listed and stay on disk.
 
 ## Shared presets
 
@@ -122,7 +157,7 @@ The runner is invoked with validated `--set` arguments built from the title over
 | Input | Control presets apply to controllers, keyboard and mouse in each session. Device selection and F10 shortcuts are pending. |
 | Audio | Output device, volume, channel configuration, buffer, latency and synchronization. |
 | Performance | Memory and streaming budgets, asynchronous queues, compilation workers, prewarming and optional device features. |
-| Data and cache | Conversion cache access is available. Cache budget, eviction and save tools require their corresponding services. |
+| Data and cache | Conversion cache access, storage usage, cache removal and save copies are available. A cache budget and eviction require their corresponding services. |
 | Diagnostics | Logging, crash diagnostics, timing, performance overlay and trace capture with controlled local retention. |
 
 Pending controls are listed for integration planning. Future settings require typed validation, detected hardware capabilities, an effective value with origin/fallback and a defined application phase (live, renderer restart or next session). The runtime F10 overlay uses the same effective setting definitions when the corresponding engine consumers are connected.
@@ -152,4 +187,4 @@ These Win32 calls hold the following invariants:
 
 ## Integration
 
-The conversion has its own build and CI entry point while the shared product build remains on the existing launcher. Switch the shared default after the coordinated integration review. The [synthetic lab kit](https://github.com/highlatency504/SXNG/tree/lab/kits/launcher-tauri) covers discovery, legacy data, persistence, shared presets, library folders, writer serialization, runner outcomes and event ordering. The native runner integration uses the same checked-out engine and synthetic guest fixture. The preview harness in the same kit uses synthetic titles only. Runtime overlay and its F10 controls are subsequent engine integration work.
+The conversion has its own build and CI entry point while the shared product build remains on the existing launcher. Switch the shared default after the coordinated integration review. The [synthetic lab kit](https://github.com/highlatency504/SXNG/tree/lab/kits/launcher-tauri) covers discovery, legacy data, persistence, shared presets, library folders, storage, save copies, writer serialization, runner outcomes and event ordering. The native runner integration uses the same checked-out engine and synthetic guest fixture. The preview harness in the same kit uses synthetic titles only. Runtime overlay and its F10 controls are subsequent engine integration work.

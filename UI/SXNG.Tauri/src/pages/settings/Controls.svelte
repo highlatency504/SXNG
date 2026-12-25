@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { anchor } from "../../anchor";
   import ButtonDialog from "../../components/ButtonDialog.svelte";
   import Icon from "../../components/Icon.svelte";
   import KeyDialog from "../../components/KeyDialog.svelte";
   import PadDiagram from "../../components/PadDiagram.svelte";
   import PadGlyph from "../../components/PadGlyph.svelte";
+  import Preference from "../../components/Preference.svelte";
   import PresetBar from "../../components/PresetBar.svelte";
-  import Setting from "../../components/Setting.svelte";
   import Slider from "../../components/Slider.svelte";
   import StickEditor from "../../components/StickEditor.svelte";
   import Toggle from "../../components/Toggle.svelte";
@@ -22,6 +23,7 @@
   } from "../../controls";
   import { pads } from "../../pad.svelte";
   import { controlPresets } from "../../presets.svelte";
+  import { SETTINGS, type ControlsTab } from "../../settings";
   import { app } from "../../store.svelte";
   import type {
     ButtonPrompts,
@@ -30,9 +32,8 @@
     TriggerSettings,
   } from "../../types";
 
-  type Tab = "buttons" | "sticks" | "triggers" | "keyboard";
   const t = app.t;
-  const tabs: [Tab, string, string][] = [
+  const tabs: [ControlsTab, string, string][] = [
     ["buttons", "Botones", "Buttons"],
     ["sticks", "Sticks", "Sticks"],
     ["triggers", "Gatillos y vibración", "Triggers and vibration"],
@@ -42,7 +43,7 @@
     ["leftTrigger", "Gatillo izquierdo", "Left trigger"],
     ["rightTrigger", "Gatillo derecho", "Right trigger"],
   ] as const;
-  let tab = $state<Tab>("buttons");
+  let tab = $state<ControlsTab>("buttons");
   let highlight = $state<PadButton | null>(null);
   let button = $state<PadButton | null>(null);
   let key = $state<KeyTarget | null>(null);
@@ -58,6 +59,10 @@
       : app.preferences.ButtonPrompts,
   );
 
+  $effect.pre(() => {
+    const target = app.spotlight && SETTINGS[app.spotlight].tab;
+    if (target) tab = target;
+  });
   $effect(() => pads.watch());
   $effect(() => {
     void loadKeyboardLayout().then(() => (layout += 1));
@@ -183,7 +188,7 @@
       {/if}
     </section>
 
-    <section class="panel editor">
+    <section class="panel editor" {@attach anchor(tab)}>
       <div class="segmented" role="tablist">
         {#each tabs as [id, es, en] (id)}
           <button
@@ -378,39 +383,24 @@
 
 <h3 class="group">{t("Mando en SXNG", "Controller in SXNG")}</h3>
 <div class="panel">
-  <Setting
-    label={t("Iconos de los botones", "Button icons")}
-    help={t(
-      "Se ajustan solos al mando conectado si eliges Automático.",
-      "Automatic follows the connected controller.",
-    )}
-  >
-    <select
-      aria-label={t("Iconos de los botones", "Button icons")}
-      value={app.preferences.ButtonPrompts}
-      onchange={(event) =>
-        void app.save({
-          ButtonPrompts: event.currentTarget.value as ButtonPrompts,
-        })}
-    >
-      <option value="auto">{t("Automático", "Automatic")}</option>
-      <option value="xbox">Xbox</option>
-      <option value="playstation">PlayStation</option>
-      <option value="nintendo">Nintendo</option>
-    </select>
-  </Setting>
-  <Toggle
-    label={t(
-      "Entrar en modo mando al conectarlo",
-      "Enter controller mode when connected",
-    )}
-    help={t(
-      "Pantalla completa, textos más grandes y ayuda de botones.",
-      "Full screen, larger text and button hints.",
-    )}
-    checked={app.preferences.ControllerOnConnect}
-    onchange={(ControllerOnConnect) => void app.save({ ControllerOnConnect })}
-  />
+  <Preference id="buttonPrompts">
+    {#snippet children(label)}
+      <select
+        aria-label={label}
+        value={app.preferences.ButtonPrompts}
+        onchange={(event) =>
+          app.save({
+            ButtonPrompts: event.currentTarget.value as ButtonPrompts,
+          })}
+      >
+        <option value="auto">{t("Automático", "Automatic")}</option>
+        <option value="xbox">Xbox</option>
+        <option value="playstation">PlayStation</option>
+        <option value="nintendo">Nintendo</option>
+      </select>
+    {/snippet}
+  </Preference>
+  <Preference id="controllerOnConnect" />
 </div>
 
 {#if button && settings}

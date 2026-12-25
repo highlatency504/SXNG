@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  BackupAction,
   Bootstrap,
   Folder,
   FolderScan,
@@ -15,8 +16,11 @@ import type {
   PresetAction,
   PresetKind,
   PresetState,
+  RemovedTitle,
   Session,
   Sessions,
+  StorageArea,
+  StorageUsage,
   SystemInfo,
 } from "./types";
 
@@ -44,6 +48,12 @@ export const api = {
     invoke<PresetState<T> | null>("import_preset", { kind }),
   library: () => invoke<LibraryState>("library"),
   remove: (id: string) => invoke<Game[]>("remove_game", { id }),
+  removed: () => invoke<RemovedTitle[]>("removed_games"),
+  storage: () => invoke<StorageUsage>("storage_usage"),
+  clearStorage: (area: StorageArea, id?: string) =>
+    invoke<StorageUsage>("clear_storage", { area, id: id ?? null }),
+  backups: (id: string, action: BackupAction) =>
+    invoke<StorageUsage>("backups", { id, action }),
   openFolder: (folder: Folder, id?: string) =>
     invoke<void>("open_folder", { folder, id: id ?? null }),
   system: () => invoke<SystemInfo>("system_info"),
