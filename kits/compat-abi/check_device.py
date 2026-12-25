@@ -302,6 +302,27 @@ class XboxDeviceCheck(unittest.TestCase):
                 last_start = (texture_start + placed_size + (1 << 22) - 1) & -(1 << 22)
                 self.assertEqual(list(guarded), [0xA9, last_start + 65536, 1 << 22, 0xB7])
 
+    def test_resource_allocation_preserves_explicit_small_texture_alignment(self):
+        device = self.own(make_device(self.create))
+        query = method(device, 25, PTR, PTR, U32, U32, PTR)
+        query_extended = method(device, 108, PTR, PTR, U32, U32, PTR, PTR)
+        small = TextureDesc(3, 4096, 128, 72, 1, 7, 41, 1, 0, 0x100, 0x300000)
+        buffer = TextureDesc(1, 0, 65, 1, 1, 1, 0, 1, 0, 1, 0)
+        result = AllocationInfo()
+        query(c.byref(result), device, 0, 1, c.byref(small))
+        self.assertEqual((result.size, result.alignment), (0xE000, 4096))
+        mixed = (TextureDesc * 2)(small, buffer)
+        query(c.byref(result), device, 0, 2, mixed)
+        self.assertEqual((result.size, result.alignment), (131072, 65536))
+        extended = (AllocationDesc * 2)()
+        for item in extended:
+            c.memmove(c.byref(item), c.byref(small), c.sizeof(small))
+        details = (AllocationPlacement * 2)()
+        query_extended(c.byref(result), device, 0, 2, extended, details)
+        self.assertEqual((result.size, result.alignment), (0x1C000, 4096))
+        self.assertEqual([(item.offset, item.alignment, item.size) for item in details],
+                         [(0, 4096, 0xE000), (0xE000, 4096, 0xE000)])
+
     def test_resource_allocation_accounts_for_multisampled_color_and_depth(self):
         device = self.own(make_device(self.create))
         query = method(device, 25, PTR, PTR, U32, U32, PTR)
