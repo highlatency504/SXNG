@@ -1,3 +1,4 @@
+mod barriers;
 mod draw;
 pub(super) mod indirect;
 mod queries;
@@ -287,6 +288,7 @@ static VTABLE: Vtable<160> = {
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
+    slots[barriers::SLOT] = barriers::record as *const ();
     Vtable(slots)
 };
 
@@ -1002,6 +1004,7 @@ const _: () = {
     assert!(std::mem::offset_of!(GuestBarrier, data) == 8);
 };
 
+#[derive(Clone, Copy)]
 enum TranslatedBarrier<'a> {
     Transition(GuestTransition, &'a ID3D12Resource),
     Uav(Option<&'a ID3D12Resource>),
@@ -1088,9 +1091,19 @@ fn record_transitions(list: &List, barriers: &[GuestBarrier]) -> Option<()> {
     for host in translated.iter().filter_map(TranslatedBarrier::resource) {
         recording.allocator.hold_upload(host).ok()?;
     }
-    native.extend(translated.into_iter().map(TranslatedBarrier::native));
-    unsafe { recording.native.list.ResourceBarrier(&native) };
-    for barrier in native {
+    emit_transitions(&recording.native.list, &translated, &mut native);
+    recording.pending_cache_sync = false;
+    Some(())
+}
+
+fn emit_transitions(
+    list: &ID3D12GraphicsCommandList,
+    translated: &[TranslatedBarrier<'_>],
+    native: &mut Vec<D3D12_RESOURCE_BARRIER>,
+) {
+    native.extend(translated.iter().copied().map(TranslatedBarrier::native));
+    unsafe { list.ResourceBarrier(native) };
+    for barrier in native.drain(..) {
         let resource = if barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
             unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) }.pResource
         } else {
@@ -1098,8 +1111,6 @@ fn record_transitions(list: &List, barriers: &[GuestBarrier]) -> Option<()> {
         };
         drop(ManuallyDrop::into_inner(resource));
     }
-    recording.pending_cache_sync = false;
-    Some(())
 }
 
 unsafe extern "system" fn resource_barrier(

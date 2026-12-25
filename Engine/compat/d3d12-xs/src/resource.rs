@@ -711,6 +711,11 @@ unsafe fn buffer_for_copy<'a>(
     (buffer.is_buffer() && end <= buffer.desc.Width).then_some(buffer)
 }
 
+pub(super) unsafe fn buffer_size(object: *const c_void, parent: *mut Device) -> Option<u64> {
+    let resource = unsafe { acquire(object, parent) }?;
+    resource.is_buffer().then_some(resource.desc.Width)
+}
+
 pub(super) unsafe fn buffer_input(
     object: *const c_void,
     parent: *mut Device,
