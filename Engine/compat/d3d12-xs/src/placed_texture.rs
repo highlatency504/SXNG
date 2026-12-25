@@ -181,11 +181,7 @@ impl View {
         } else {
             u8::try_from(words[5]).ok()?
         };
-        if view_mips == 0
-            || view_mips > available
-            || (!matches!(shape, Shape::Plane | Shape::Array { .. })
-                && (mips, first_mip, view_mips) != (1, 0, 1))
-        {
+        if view_mips == 0 || view_mips > available {
             return None;
         }
         Some(Self {
@@ -355,6 +351,13 @@ impl View {
             .checked_shr(first_mip)
             .unwrap_or(0)
             .max(1);
+        if matches!(self.shape, Shape::Volume) {
+            native_desc.DepthOrArraySize = native_desc
+                .DepthOrArraySize
+                .checked_shr(first_mip)
+                .unwrap_or(0)
+                .max(1);
+        }
         native_desc.MipLevels = u16::from(self.view_mips);
         let heap = resource::heap_properties(D3D12_HEAP_TYPE_DEFAULT);
         texture::validate(device, heap.Type, &native_desc, state.0, None)?;
