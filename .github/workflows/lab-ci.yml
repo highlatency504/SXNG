@@ -61,6 +61,8 @@ jobs:
         if: ${{ hashFiles('sxng/Engine/src/session.rs') != '' }}
         working-directory: sxng
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State
+      - name: Verify launcher catalogue and native runner sessions
+        run: ./sxng-lab/kits/launcher-tauri/check.ps1 -ProductRoot ./sxng -EngineRunner ./sxng/Engine/target/x86_64-pc-windows-msvc/release/sxng-runner.exe
       - name: Verify ray tracing structures on WARP
         if: ${{ hashFiles('sxng/Engine/compat/raytracing/Cargo.toml') != '' }}
         run: ./sxng-lab/kits/raytracing/check.ps1 -SxngRoot ./sxng -Warp
