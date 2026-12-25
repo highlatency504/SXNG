@@ -1,22 +1,127 @@
 use std::{
     collections::HashMap,
     ops::Range,
+    slice,
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use windows_sys::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_OK};
+use windows_sys::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_OK};
 
 use super::device::Device;
 
 const PAGE_BYTES: usize = 64 * 1024;
+const MAX_PAGES: usize = 1 << 21;
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 #[link(name = "xmem", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SxngValidateGraphicsRange(address: usize, bytes: usize, mapped_only: i32) -> i32;
+    fn SxngAliasGraphicsPages(ranges: *const AliasRange, count: usize) -> i32;
+}
+
+#[repr(C)]
+pub(super) struct MappingBatch {
+    destination: usize,
+    range_count: u32,
+    ranges: *const MappingRange,
+}
+
+#[repr(C)]
+struct MappingRange {
+    kind: u32,
+    first_page: u32,
+    page_count: u32,
+}
+
+const _: () = {
+    assert!(size_of::<MappingBatch>() == 24);
+    assert!(std::mem::offset_of!(MappingBatch, ranges) == 16);
+    assert!(size_of::<MappingRange>() == 12);
+    assert!(std::mem::offset_of!(MappingRange, first_page) == 4);
+    assert!(std::mem::offset_of!(MappingRange, page_count) == 8);
+};
+
+#[repr(C)]
+struct AliasRange {
+    destination: usize,
+    source: usize,
+    pages: usize,
+}
+
+pub(super) struct PageMappings(Vec<AliasRange>);
+
+impl PageMappings {
+    pub(super) unsafe fn read(
+        batches: *const MappingBatch,
+        count: u32,
+        pool: usize,
+        pool_pages: u32,
+    ) -> Result<Self, i32> {
+        let count = count as usize;
+        if count == 0 {
+            return Ok(Self(Vec::new()));
+        }
+        if batches.is_null()
+            || !batches.is_aligned()
+            || count > MAX_PAGES
+            || pool == 0
+            || !pool.is_multiple_of(PAGE_BYTES)
+            || pool.checked_add(pool_pages as usize * PAGE_BYTES).is_none()
+        {
+            return Err(E_INVALIDARG);
+        }
+        let mut aliases = Vec::new();
+        let mut total = 0usize;
+        for batch in unsafe { slice::from_raw_parts(batches, count) } {
+            let count = batch.range_count as usize;
+            if count == 0
+                || batch.ranges.is_null()
+                || !batch.ranges.is_aligned()
+                || count > MAX_PAGES
+                || batch.destination == 0
+                || !batch.destination.is_multiple_of(PAGE_BYTES)
+            {
+                return Err(E_INVALIDARG);
+            }
+            aliases.try_reserve(count).map_err(|_| E_OUTOFMEMORY)?;
+            let mut destination = batch.destination;
+            for range in unsafe { slice::from_raw_parts(batch.ranges, count) } {
+                if range.kind != 1 {
+                    return Err(E_NOTIMPL);
+                }
+                let pages = range.page_count as usize;
+                total = total.checked_add(pages).ok_or(E_INVALIDARG)?;
+                if pages == 0
+                    || total > MAX_PAGES
+                    || range
+                        .first_page
+                        .checked_add(range.page_count)
+                        .is_none_or(|end| end > pool_pages)
+                {
+                    return Err(E_INVALIDARG);
+                }
+                let end = destination
+                    .checked_add(pages * PAGE_BYTES)
+                    .ok_or(E_INVALIDARG)?;
+                let source = pool + range.first_page as usize * PAGE_BYTES;
+                aliases.push(AliasRange {
+                    destination,
+                    source,
+                    pages,
+                });
+                destination = end;
+            }
+        }
+        Ok(Self(aliases))
+    }
+
+    pub(super) fn apply(self) -> Result<(), i32> {
+        let status = unsafe { SxngAliasGraphicsPages(self.0.as_ptr(), self.0.len()) };
+        if status == S_OK { Ok(()) } else { Err(status) }
+    }
 }
 
 #[derive(Default)]

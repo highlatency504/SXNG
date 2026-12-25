@@ -7,7 +7,7 @@ use super::{
     AllocatorId, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, FenceValues, HANDLE, ListId, NativeQueue,
     QueueId, Runtime, SignalPoint, SignalVisibility, SubmissionList, hresult,
 };
-use crate::command_list::CapturedWait;
+use crate::{command_list::CapturedWait, page_pool::PageMappings};
 
 type PresentResult = Result<(), i32>;
 
@@ -16,6 +16,7 @@ pub(super) enum Action {
     WaitValue(ValueGate),
     Signal(Arc<FenceValues>, u64),
     WaitFence(Arc<FenceValues>, u64),
+    MapPages(PageMappings, Option<(SignalPoint, u64)>),
     Present(mpsc::SyncSender<PresentResult>),
 }
 
@@ -64,6 +65,18 @@ impl NativeQueue {
 }
 
 impl Runtime {
+    pub(crate) fn map_pages(
+        &mut self,
+        id: QueueId,
+        mappings: PageMappings,
+        event: HANDLE,
+    ) -> Result<(), i32> {
+        let queue = self.queues.get_mut(&id).ok_or(E_INVALIDARG)?;
+        queue.defer(Action::MapPages(mappings, None))?;
+        self.advance_queue(id, event)
+            .inspect_err(|&error| self.fail_deferred(error))
+    }
+
     pub(crate) fn list_queued(&self, id: ListId) -> bool {
         lists(&self.queues).any(|list| list.id == id)
     }
@@ -216,6 +229,40 @@ impl Runtime {
                 Some(Action::WaitFence(fence, value)) if self.signal_deferred(fence, *value) => {
                     return Ok(());
                 }
+                Some(Action::MapPages(_, _)) => {
+                    let queue = self.queues.get_mut(&id).unwrap();
+                    let Some(Action::MapPages(_, gate)) = queue.actions.front_mut() else {
+                        unreachable!()
+                    };
+                    let (point, marker) = if let Some(gate) = gate {
+                        gate
+                    } else {
+                        let point = self.tracker.signal_point(id).map_err(hresult)?;
+                        let marker = queue
+                            .signal_serial
+                            .checked_add(1)
+                            .filter(|&value| value != u64::MAX)
+                            .ok_or(E_FAIL)?;
+                        unsafe { queue.host.Signal(&queue.signal_completion, marker) }
+                            .map_err(|error| error.code().0)?;
+                        queue.signal_serial = marker;
+                        let _ =
+                            unsafe { queue.signal_completion.SetEventOnCompletion(marker, event) };
+                        gate.insert((point, marker))
+                    };
+                    let completed = unsafe { queue.signal_completion.GetCompletedValue() };
+                    if completed == u64::MAX {
+                        return Err(E_FAIL);
+                    }
+                    if completed < *marker {
+                        return Ok(());
+                    }
+                    match self.tracker.signal_visibility(point).map_err(hresult)? {
+                        SignalVisibility::Pending => return Ok(()),
+                        SignalVisibility::PublicationFailed(_) => return Err(E_FAIL),
+                        SignalVisibility::Ready => {}
+                    }
+                }
                 _ => {}
             }
             let queue = self.queues.get_mut(&id).unwrap();
@@ -227,6 +274,7 @@ impl Runtime {
                         .inspect_err(|&error| fence.retire(Err(error)))?;
                 }
                 Action::WaitFence(fence, value) => self.submit_wait(id, &host, &fence, value)?,
+                Action::MapPages(mappings, _) => mappings.apply()?,
                 Action::Present(ready) => {
                     queue.presenting = ready.send(Ok(())).is_ok();
                 }

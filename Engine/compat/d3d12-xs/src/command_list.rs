@@ -343,6 +343,47 @@ unsafe fn validate_request(iid: *const GUID, out: *mut *mut c_void) -> i32 {
     }
 }
 
+fn new_recording(
+    device: &Device,
+    nodes: u32,
+    kind: D3D12_COMMAND_LIST_TYPE,
+    allocator: &AllocatorRef,
+    commands: Option<&mut submission::Runtime>,
+) -> Result<NativeRecording, i32> {
+    let mut commands = commands;
+    let id = match (
+        commands.as_deref_mut(),
+        submission::kind(kind),
+        allocator.id(),
+    ) {
+        (Some(commands), Some(kind), Some(allocator)) => Some(
+            commands
+                .tracker
+                .create_list(kind, allocator)
+                .map_err(submission::hresult)?,
+        ),
+        _ => None,
+    };
+    let host: ID3D12GraphicsCommandList = match unsafe {
+        device
+            .host
+            .CreateCommandList(nodes, kind, allocator.host(), None::<&ID3D12PipelineState>)
+    } {
+        Ok(host) => host,
+        Err(error) => {
+            if let (Some(commands), Some(id)) = (commands, id) {
+                commands.retire_list(id);
+            }
+            return Err(error.code().0);
+        }
+    };
+    let enhanced_barriers = matches!(
+        kind,
+        D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+    ) && device.supports_enhanced_barriers();
+    Ok(NativeRecording::new(host, enhanced_barriers, id))
+}
+
 pub(super) unsafe extern "system" fn create_x(
     parent: *mut Device,
     desc: *const ListDescX,
@@ -380,37 +421,17 @@ pub(super) unsafe extern "system" fn create_x(
     } else {
         None
     };
-    let id = if let (Some(commands), Some(kind), Some(allocator_id)) =
-        (&mut commands, submission::kind(desc.kind), allocator.id())
-    {
-        match commands.tracker.create_list(kind, allocator_id) {
-            Ok(id) => Some(id),
-            Err(error) => return submission::hresult(error),
-        }
-    } else {
-        None
-    };
-    let host: ID3D12GraphicsCommandList = match unsafe {
-        device.host.CreateCommandList(
-            desc.nodes,
-            desc.kind,
-            allocator.host(),
-            None::<&ID3D12PipelineState>,
-        )
-    } {
-        Ok(host) => host,
-        Err(error) => {
-            if let (Some(commands), Some(id)) = (&mut commands, id) {
-                let _ = commands.tracker.release_list(id);
-            }
-            return error.code().0;
-        }
+    let native = match new_recording(
+        device,
+        desc.nodes,
+        desc.kind,
+        &allocator,
+        commands.as_deref_mut(),
+    ) {
+        Ok(native) => native,
+        Err(error) => return error,
     };
     drop(commands);
-    let enhanced_barriers = matches!(
-        desc.kind,
-        D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
-    ) && device.supports_enhanced_barriers();
     let list = Box::new(List {
         guest: GuestList {
             object: Header::new(&VTABLE),
@@ -420,7 +441,7 @@ pub(super) unsafe extern "system" fn create_x(
             inline_state: UnsafeCell::new([0; 0x920]),
         },
         recording: Mutex::new(Recording {
-            native: NativeRecording::new(host, enhanced_barriers, id),
+            native,
             earlier: Vec::new(),
             allocator,
             bindings: Bindings::default(),
@@ -538,51 +559,11 @@ unsafe extern "system" fn reset(
     let Ok(mut recording) = list.recording.lock() else {
         return E_FAIL;
     };
-    let Some(generation) = recording.native.generation.checked_add(1) else {
-        return E_FAIL;
-    };
-    let mut commands = if let (Some(id), Some(next_id)) = (recording.native.id, next.id()) {
-        let commands = match unsafe { &*list.parent.as_ptr() }.commands.lock() {
-            Ok(commands) => commands,
-            Err(error) => return error,
-        };
-        if recording
-            .segments()
-            .filter_map(|segment| segment.id)
-            .any(|id| commands.list_queued(id))
-        {
-            return E_INVALIDARG;
-        }
-        if let Err(error) = commands.tracker.can_reset_list(id, next_id) {
-            return submission::hresult(error);
-        }
-        Some(commands)
-    } else {
-        None
-    };
-    if let Err(error) = unsafe {
-        recording
-            .native
-            .list
-            .Reset(next.host(), None::<&ID3D12PipelineState>)
-    } {
-        return error.code().0;
+    let device = unsafe { &*list.parent.as_ptr() };
+    if let Err(error) = recording.restart(device, list.nodes, list.guest.kind, &next) {
+        return error;
     }
-    if let (Some(commands), Some(id), Some(next)) = (&mut commands, recording.native.id, next.id())
-        && let Err(error) = commands.tracker.reset_list(id, next)
-    {
-        return submission::hresult(error);
-    }
-    if let Some(commands) = &mut commands {
-        for id in recording.earlier.iter().filter_map(|segment| segment.id) {
-            let _ = commands.tracker.release_list(id);
-        }
-    }
-    drop(commands);
     recording.allocator = next;
-    recording.native.clear();
-    recording.native.split_allocator = None;
-    recording.native.wait_before = None;
     recording.earlier.clear();
     recording.bindings = Bindings::default();
     recording.graphics_bindings = Bindings::default();
@@ -593,7 +574,6 @@ unsafe extern "system" fn reset(
     recording.queries = queries::Queries::default();
     recording.pending_cache_sync = false;
     recording.closed = false;
-    recording.native.generation = generation;
     S_OK
 }
 
@@ -718,6 +698,62 @@ pub(super) unsafe fn append_for_execution(
 }
 
 impl Recording {
+    fn restart(
+        &mut self,
+        device: &Device,
+        nodes: u32,
+        kind: D3D12_COMMAND_LIST_TYPE,
+        next: &AllocatorRef,
+    ) -> Result<(), i32> {
+        let mut runtime = if self.native.id.is_some() {
+            Some(device.commands.lock()?)
+        } else {
+            None
+        };
+        let tracked = self.native.id.zip(next.id());
+        if let (Some(commands), Some((id, next_id))) = (&mut runtime, tracked) {
+            commands
+                .tracker
+                .can_reset_list(id, next_id)
+                .map_err(submission::hresult)?;
+            if self
+                .segments()
+                .filter_map(|segment| segment.id)
+                .any(|id| commands.list_queued(id))
+            {
+                let fresh = new_recording(device, nodes, kind, next, Some(commands))?;
+                for id in self.segments().filter_map(|segment| segment.id) {
+                    commands.retire_list(id);
+                }
+                drop(runtime);
+                self.native = fresh;
+                return Ok(());
+            }
+        }
+        let generation = self.native.generation.checked_add(1).ok_or(E_FAIL)?;
+        unsafe {
+            self.native
+                .list
+                .Reset(next.host(), None::<&ID3D12PipelineState>)
+        }
+        .map_err(|error| error.code().0)?;
+        if let (Some(commands), Some((id, next_id))) = (&mut runtime, tracked) {
+            commands
+                .tracker
+                .reset_list(id, next_id)
+                .map_err(submission::hresult)?;
+            for id in self.earlier.iter().filter_map(|segment| segment.id) {
+                commands.retire_list(id);
+            }
+        }
+        drop(runtime);
+        self.native.clear();
+        self.native.split_allocator = None;
+        self.native.wait_before = None;
+        self.native.generation = generation;
+        Ok(())
+    }
+
     fn segments(&self) -> impl Iterator<Item = &NativeRecording> {
         self.earlier.iter().chain(std::iter::once(&self.native))
     }

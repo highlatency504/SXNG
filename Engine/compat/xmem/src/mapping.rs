@@ -32,6 +32,13 @@ pub(super) struct SectionPage {
     pub index: usize,
 }
 
+#[repr(C)]
+pub(super) struct AliasRange {
+    pub destination: usize,
+    pub source: usize,
+    pub pages: usize,
+}
+
 pub(super) struct Section {
     pub handle: OwnedHandle,
     pub pages: usize,
@@ -505,6 +512,41 @@ impl Mappings {
             installed.push(base);
         }
         Ok(())
+    }
+
+    pub(super) fn alias_ranges(&mut self, ranges: &[AliasRange]) -> Result<(), u32> {
+        let mut changes = BTreeMap::new();
+        for range in ranges {
+            let bytes = range.pages.checked_mul(PAGE).ok_or(ERROR_INVALID_ADDRESS)?;
+            let end = range
+                .source
+                .checked_add(bytes)
+                .ok_or(ERROR_INVALID_ADDRESS)?;
+            if bytes == 0
+                || !range.destination.is_multiple_of(PAGE)
+                || range.destination.checked_add(bytes).is_none()
+                || !range.source.is_multiple_of(PAGE)
+                || !self.validate(range.source, end - range.source, true)
+            {
+                return Err(ERROR_INVALID_ADDRESS);
+            }
+            let mut source = range.source;
+            let mut destination = range.destination;
+            while source < end {
+                let (base, view) = self.view_at(source).ok_or(ERROR_INVALID_ADDRESS)?;
+                let index = (source - base) / PAGE;
+                let count = (view.pages - index).min((end - source) / PAGE);
+                for page in 0..count {
+                    changes.insert(
+                        destination + page * PAGE,
+                        Some(view.first.following(index + page)),
+                    );
+                }
+                source += count * PAGE;
+                destination += count * PAGE;
+            }
+        }
+        self.update(changes)
     }
 
     fn restore(&mut self, previous: impl IntoIterator<Item = (usize, View)>) {
