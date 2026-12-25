@@ -268,7 +268,7 @@ unsafe extern "system" fn execute_x(
     _token: u64,
     flags: u32,
 ) {
-    if flags != 0 {
+    if !matches!(flags, 0 | 3) {
         unsupported_slot::<QUEUE, 35>();
     }
     unsafe { submit::<35>(this, count, lists) };
