@@ -535,8 +535,8 @@ class GpuReadback(views.DescriptorCompute):
         self.assertEqual(contents[:guest.GUARD], guest.expected[:guest.GUARD])
         self.assertEqual(contents[guest.GUARD + 65 * 8:], guest.expected[guest.GUARD + 65 * 8:])
 
-    def exercise_address(self, separate_queues, invalidate=False):
-        guest = GuestMemory(self)
+    def exercise_address(self, separate_queues, invalidate=False, *, private=False):
+        guest = GuestMemory(self, private=private)
         c.memset(guest.address - guest.GUARD, 0xA7, guest.COVERAGE + 2 * guest.GUARD)
         desc = views.AddressBufferDesc(1, 0, guest.COVERAGE, 1, 1, 1, 0, 1, 0, 1, 0x20004)
         output = self.create_object(133, views.RESOURCE, (views.ADDRESS, PTR, c.c_int32, PTR),
@@ -640,6 +640,9 @@ class GpuReadback(views.DescriptorCompute):
 
     def test_address_uav_automatically_publishes_to_guest_memory(self):
         self.exercise_address(False)
+
+    def test_address_uav_publishes_to_registered_private_graphics_memory(self):
+        self.exercise_address(False, private=True)
 
     def test_address_uav_cross_queue_publication_detects_stale_mapping(self):
         self.exercise_address(True, invalidate=True)
@@ -880,6 +883,7 @@ if __name__ == "__main__":
         GpuReadback("test_value_wait_rejects_replaced_memory_instead_of_running_its_suffix"),
         GpuReadback("test_completion_timestamps_use_the_native_gpu_clock"),
         GpuReadback("test_address_uav_automatically_publishes_to_guest_memory"),
+        GpuReadback("test_address_uav_publishes_to_registered_private_graphics_memory"),
         GpuReadback("test_address_uav_cross_queue_publication_detects_stale_mapping"),
         GpuReadback("test_address_uav_uses_pending_gpu_bytes_for_the_next_batch"),
         GpuReadback("test_address_uav_publication_order_across_queues"),
