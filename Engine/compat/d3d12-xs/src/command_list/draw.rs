@@ -20,6 +20,7 @@ use super::{
     },
     List, Recording,
     indirect::{self, IndexBuffer},
+    shading_rate,
 };
 
 #[derive(Default)]
@@ -31,6 +32,7 @@ pub(super) struct Raster {
     stencil: u32,
     targets: Targets,
     pub(super) index: Option<Arc<IndexBuffer>>,
+    pub(super) shading_rate: Option<shading_rate::Rate>,
 }
 
 #[derive(Default)]
@@ -60,7 +62,10 @@ impl Raster {
             && self.viewports.len() == self.scissors.len()
     }
 
-    pub(super) fn restore(&self, native: &ID3D12GraphicsCommandList) {
+    pub(super) fn restore(&self, native: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        if let Some(rate) = self.shading_rate {
+            rate.bind(native)?;
+        }
         unsafe {
             if let Some(topology) = self.topology {
                 native.IASetPrimitiveTopology(topology);
@@ -81,6 +86,7 @@ impl Raster {
         if self.targets.count != 0 || self.targets.depth.is_some() {
             self.targets.bind(native);
         }
+        Ok(())
     }
 }
 
@@ -94,7 +100,7 @@ fn replace<T: Copy>(target: &mut Vec<T>, values: &[T]) -> Option<()> {
 }
 
 impl List {
-    fn record_graphics(&self, set: impl FnOnce(&mut Recording) -> Option<()>) -> bool {
+    pub(super) fn record_graphics(&self, set: impl FnOnce(&mut Recording) -> Option<()>) -> bool {
         self.guest.kind == D3D12_COMMAND_LIST_TYPE_DIRECT && self.record_shader_state(set)
     }
 }

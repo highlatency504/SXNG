@@ -2,6 +2,7 @@ mod barriers;
 mod draw;
 pub(super) mod indirect;
 mod queries;
+pub(super) mod shading_rate;
 mod values;
 
 pub(super) use values::CapturedWait;
@@ -285,6 +286,7 @@ static VTABLE: Vtable<160> = {
     slots[values::WRITE64] = values::write64 as *const ();
     slots[values::WAIT32] = values::wait32 as *const ();
     slots[values::WAIT64] = values::wait64 as *const ();
+    slots[shading_rate::SLOT] = shading_rate::set as *const ();
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
@@ -755,14 +757,17 @@ impl List {
             )
         }
         .map_err(|error| error.code().0)?;
+        if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
+            recording
+                .raster
+                .restore(&host)
+                .map_err(|error| error.code().0)?;
+        }
         unsafe { recording.native.list.Close() }.map_err(|error| error.code().0)?;
         let id = split.commit();
         let mut next = NativeRecording::new(host, recording.native.barriers.is_some(), Some(id));
         next.split_allocator = Some(allocator);
         next.wait_before = Some(condition);
-        if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
-            recording.raster.restore(&next.list);
-        }
         let prefix = std::mem::replace(&mut recording.native, next);
         recording.earlier.push(prefix);
         Ok(())
