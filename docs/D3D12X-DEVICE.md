@@ -98,6 +98,8 @@ The layout 2 direct list sets the base shading rate through slot 126. Its option
 
 The layout 2 depth-order setter (slot 75) accepts mode 0 on an open direct list and leaves depth testing order to the native pipeline and shader. Other modes raise the command-list diagnostic.
 
+The layout 2 quad mask (slot 142) has four 16-bit pixel masks. The native pipeline already supplies equivalent coverage when all four masks enable exactly the same active samples as its pipeline sample mask. SXNG accepts that equivalent case, including full masks on the usual unrestricted pipeline. Before a graphics pipeline is bound, the setter accepts the full mask. Masks that would change active coverage raise the command-list diagnostic.
+
 The legacy description borrows standard descriptor fields during creation. Its guest root field is a pointer to an SXNG guest object. It never transfers ownership of a native COM pointer. The stream subobjects start at eight-byte boundaries. Shader bytecode, input elements and semantic names remain readable until PSO creation returns. The allocator owns the resources needed after the guest releases its pipeline and descriptors. The platform serializer is resolved once from the system D3D12 runtime for both the standalone pipeline library and the guest ABI.
 
 ## Guest acceleration structures

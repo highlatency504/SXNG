@@ -24,6 +24,7 @@ use super::{
 };
 
 pub(super) const DEPTH_ORDER_SLOT: usize = 75;
+pub(super) const QUAD_MASK_SLOT: usize = 142;
 
 #[derive(Default)]
 pub(super) struct Raster {
@@ -229,6 +230,26 @@ pub(super) unsafe extern "system" fn depth_order(this: *const List, mode: u32) {
     let list = unsafe { &*this };
     if mode != 0 || !list.record_graphics(|_| Some(())) {
         unsupported_slot::<COMMAND_LIST, DEPTH_ORDER_SLOT>();
+    }
+}
+
+pub(super) unsafe extern "system" fn quad_mask(this: *const List, mask: u64) {
+    let list = unsafe { &*this };
+    if !list.record_graphics(|recording| {
+        let program = recording
+            .program
+            .as_ref()
+            .filter(|program| program.kind != super::PipelineKind::Compute);
+        let equivalent = match program {
+            Some(program) => program
+                .quad_coverage
+                .as_ref()
+                .is_some_and(|native| native.matches(mask)),
+            None => mask == u64::MAX,
+        };
+        equivalent.then_some(())
+    }) {
+        unsupported_slot::<COMMAND_LIST, QUAD_MASK_SLOT>();
     }
 }
 

@@ -61,6 +61,7 @@ pub(super) struct Program {
     layout: Arc<Layout>,
     guest: Option<guest_program::Plan>,
     pub(super) kind: PipelineKind,
+    pub(super) quad_coverage: Option<super::graphics::QuadCoverage>,
 }
 
 enum State {
@@ -170,6 +171,7 @@ pub(super) unsafe fn publish_pipeline(
     layout: Arc<Layout>,
     guest: Option<guest_program::Plan>,
     kind: PipelineKind,
+    quad_coverage: Option<super::graphics::QuadCoverage>,
     out: Output,
 ) -> i32 {
     unsafe {
@@ -180,6 +182,7 @@ pub(super) unsafe fn publish_pipeline(
                 layout,
                 guest,
                 kind,
+                quad_coverage,
             })),
             out,
         )
@@ -419,7 +422,7 @@ pub(super) unsafe fn create_compute(
     unsafe { ManuallyDrop::drop(&mut request.pRootSignature) };
     match result {
         Ok(host) => unsafe {
-            publish_pipeline(parent, host, root, guest, PipelineKind::Compute, out)
+            publish_pipeline(parent, host, root, guest, PipelineKind::Compute, None, out)
         },
         Err(e) => e.code().0,
     }

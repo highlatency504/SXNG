@@ -291,6 +291,7 @@ static VTABLE: Vtable<160> = {
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
+    slots[draw::QUAD_MASK_SLOT] = draw::quad_mask as *const ();
     slots[barriers::SLOT] = barriers::record as *const ();
     Vtable(slots)
 };
