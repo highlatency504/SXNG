@@ -78,7 +78,8 @@
        "shape": "(flags u32, control u32, address u64, size u64)"},
       {"method": "extended reset", "slots": [137, 139], "adapter": ["reset_x"]},
       {"method": "quad sample mask", "slots": [null, 142], "adapter": []},
-      {"method": "barrier groups", "slots": [null, 146], "adapter": []},
+      {"method": "barrier groups", "slots": [null, 146], "adapter": ["barriers::record"],
+       "shape": "(group count u32, group array pointer)"},
       {"method": "upload allocation", "slots": [null, 148], "adapter": []}
     ]
   },
