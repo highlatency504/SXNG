@@ -181,11 +181,7 @@ impl Commands {
     pub(super) fn retired_lists(&self, lists: impl Iterator<Item = ListId>) {
         if let Ok(mut state) = self.shared.state.lock() {
             for id in lists {
-                if state.list_queued(id) {
-                    state.retired_lists.insert(id);
-                } else {
-                    let _ = state.tracker.release_list(id);
-                }
+                state.retire_list(id);
             }
             state.poll(self.signal_event());
         }
@@ -274,6 +270,14 @@ impl Shared {
 }
 
 impl Runtime {
+    pub(super) fn retire_list(&mut self, id: ListId) {
+        if self.list_queued(id) {
+            self.retired_lists.insert(id);
+        } else {
+            let _ = self.tracker.release_list(id);
+        }
+    }
+
     fn pending(&self) -> bool {
         !self.ready_flights.is_empty()
             || self.queues.values().any(|queue| {

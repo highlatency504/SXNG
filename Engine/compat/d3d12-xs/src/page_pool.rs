@@ -32,14 +32,16 @@ pub(super) struct MappingBatch {
 #[repr(C)]
 struct MappingRange {
     kind: u32,
-    page_count: u32,
     first_page: u32,
+    page_count: u32,
 }
 
 const _: () = {
     assert!(size_of::<MappingBatch>() == 24);
     assert!(std::mem::offset_of!(MappingBatch, ranges) == 16);
     assert!(size_of::<MappingRange>() == 12);
+    assert!(std::mem::offset_of!(MappingRange, first_page) == 4);
+    assert!(std::mem::offset_of!(MappingRange, page_count) == 8);
 };
 
 #[repr(C)]
