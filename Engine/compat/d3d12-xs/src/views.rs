@@ -18,7 +18,7 @@ use std::{
 };
 use windows::Win32::Graphics::{
     Direct3D12::*,
-    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT},
+    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R16_UINT},
 };
 
 const TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -413,14 +413,22 @@ fn srv_span(
     stride: u32,
     flags: i32,
 ) -> Option<(u64, u64, u64)> {
-    if format == DXGI_FORMAT_R16_UINT {
-        if count == 0 || stride != 0 || flags != 0 {
-            return None;
+    let element_size = match format {
+        DXGI_FORMAT_R8_UINT => 1,
+        DXGI_FORMAT_R16_UINT => 2,
+        _ => {
+            let (offset, bytes) = buffer_span(format.0, first, count, stride, flags)?;
+            return Some((offset, bytes, 4));
         }
-        return Some((first.checked_mul(2)?, u64::from(count) * 2, 2));
+    };
+    if count == 0 || stride != 0 || flags != 0 {
+        return None;
     }
-    let (offset, bytes) = buffer_span(format.0, first, count, stride, flags)?;
-    Some((offset, bytes, 4))
+    Some((
+        first.checked_mul(element_size)?,
+        u64::from(count) * element_size,
+        element_size,
+    ))
 }
 
 fn buffer_span(format: i32, first: u64, count: u32, stride: u32, flags: i32) -> Option<(u64, u64)> {
