@@ -626,6 +626,11 @@ class FirstFrame(views.DescriptorCompute):
             combiners = (U32 * 2)(0, 0) if len(rates) == 1 else None
             method(commands, 126, None, U32, PTR)(commands, rate, combiners)
         if split:
+            depth_order = method(commands, 75, None, U32)
+            depth_order(commands, 0)
+            with self.assertRaises(OSError) as diagnostic:
+                depth_order(commands, 1)
+            self.assertEqual(diagnostic.exception.winerror & 0xFFFFFFFF, UNSUPPORTED_SLOT)
             guest = GuestMemory(self, private=True)
             write = method(commands, 72, None, U64, U64, U32, U32)
             write(commands, guest.address, 1, 0, 0)
