@@ -5,6 +5,11 @@
   const t = app.t;
   let keys = $derived<[string[], string][]>([
     [["Ctrl", "K"], t("Buscar títulos y acciones", "Search titles and actions")],
+    [
+      ["Ctrl", "F"],
+      t("Buscar en la biblioteca o en los ajustes", "Search the library or the settings"),
+    ],
+    [["Ctrl", ","], t("Abrir los ajustes", "Open the settings")],
     [["Ctrl", "1–5"], t("Cambiar de sección", "Change section")],
     [["↑", "↓", "←", "→"], t("Moverse por la pantalla", "Move around the screen")],
     [["Alt", "←"], t("Volver", "Go back")],

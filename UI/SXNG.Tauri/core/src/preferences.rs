@@ -21,6 +21,10 @@ pub struct Preferences {
     pub interface_scale: u32,
     pub ambient_artwork: bool,
     pub minimize_on_launch: bool,
+    pub accent: String,
+    pub ambient_intensity: u32,
+    pub cover_size: String,
+    pub backup_before_session: bool,
 }
 
 impl Default for Preferences {
@@ -38,6 +42,10 @@ impl Default for Preferences {
             interface_scale: 100,
             ambient_artwork: true,
             minimize_on_launch: false,
+            accent: "aqua".into(),
+            ambient_intensity: 100,
+            cover_size: "medium".into(),
+            backup_before_session: false,
         }
     }
 }
@@ -59,6 +67,14 @@ impl Preferences {
         if !["xbox", "playstation", "nintendo"].contains(&self.button_prompts.as_str()) {
             self.button_prompts = "auto".into();
         }
+        if !["artwork", "blue", "violet", "pink", "orange", "lime"].contains(&self.accent.as_str())
+        {
+            self.accent = "aqua".into();
+        }
+        if !["small", "large"].contains(&self.cover_size.as_str()) {
+            self.cover_size = "medium".into();
+        }
+        self.ambient_intensity = self.ambient_intensity.clamp(20, 140);
         self.interface_scale = self.interface_scale.clamp(80, 130);
         self
     }

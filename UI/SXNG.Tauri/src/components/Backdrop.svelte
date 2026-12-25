@@ -50,7 +50,7 @@
     background:
       radial-gradient(
         70rem 46rem at 92% -12%,
-        rgb(34 227 221 / 0.2),
+        rgb(from var(--accent) r g b / 0.2),
         transparent 70%
       ),
       radial-gradient(
@@ -70,7 +70,8 @@
     width: 12.5vw;
     height: 12.5vh;
     margin: -6.25vh 0 0 -6.25vw;
-    filter: blur(0.75rem) saturate(1.6) brightness(0.5);
+    filter: blur(0.75rem) saturate(1.6)
+      brightness(calc(0.5 * var(--ambient, 1)));
     scale: 10.5;
     will-change: transform;
   }

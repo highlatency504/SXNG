@@ -47,15 +47,19 @@ import playFill from "@phosphor-icons/core/fill/play-fill.svg?raw";
 import starFill from "@phosphor-icons/core/fill/star-fill.svg?raw";
 import stopFill from "@phosphor-icons/core/fill/stop-fill.svg?raw";
 import counterClockwise from "@phosphor-icons/core/regular/arrow-counter-clockwise.svg?raw";
+import bug from "@phosphor-icons/core/regular/bug.svg?raw";
+import history from "@phosphor-icons/core/regular/clock-counter-clockwise.svg?raw";
 import downloadSimple from "@phosphor-icons/core/regular/download-simple.svg?raw";
 import engine from "@phosphor-icons/core/regular/engine.svg?raw";
 import exportIcon from "@phosphor-icons/core/regular/export.svg?raw";
+import graphicsCard from "@phosphor-icons/core/regular/graphics-card.svg?raw";
 import keyboard from "@phosphor-icons/core/regular/keyboard.svg?raw";
 import mouse from "@phosphor-icons/core/regular/mouse.svg?raw";
 import palette from "@phosphor-icons/core/regular/palette.svg?raw";
 import pencil from "@phosphor-icons/core/regular/pencil-simple.svg?raw";
 import pin from "@phosphor-icons/core/regular/push-pin.svg?raw";
 import sliders from "@phosphor-icons/core/regular/sliders.svg?raw";
+import speaker from "@phosphor-icons/core/regular/speaker-high.svg?raw";
 import vibrate from "@phosphor-icons/core/regular/vibrate.svg?raw";
 import engineDuotone from "@phosphor-icons/core/duotone/engine-duotone.svg?raw";
 import keyboardDuotone from "@phosphor-icons/core/duotone/keyboard-duotone.svg?raw";
@@ -112,6 +116,10 @@ const regular = {
   pin: content(pin),
   sliders: content(sliders),
   vibrate: content(vibrate),
+  bug: content(bug),
+  graphics: content(graphicsCard),
+  history: content(history),
+  speaker: content(speaker),
 };
 
 export type IconName = keyof typeof regular;

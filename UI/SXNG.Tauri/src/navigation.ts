@@ -23,6 +23,7 @@ export const settingsSections: {
   { id: "general", icon: "sliders", es: "General", en: "General" },
   { id: "appearance", icon: "palette", es: "Apariencia", en: "Appearance" },
   { id: "library", icon: "library", es: "Biblioteca", en: "Library" },
+  { id: "storage", icon: "disk", es: "Almacenamiento", en: "Storage" },
   { id: "controls", icon: "gamepad", es: "Controles", en: "Controls" },
   { id: "engine", icon: "engine", es: "Motor", en: "Engine" },
   { id: "shortcuts", icon: "keyboard", es: "Atajos", en: "Shortcuts" },

@@ -35,12 +35,15 @@ pub struct SystemInfo {
     pub data_directory: PathBuf,
 }
 
+pub(crate) fn volume(root: &Path) -> Option<(u64, u64)> {
+    root.ancestors()
+        .find(|path| path.is_dir())
+        .and_then(host::storage)
+}
+
 pub fn system_info(root: &Path, runner: &Runner) -> SystemInfo {
     let memory = host::memory();
-    let storage = root
-        .ancestors()
-        .find(|path| path.is_dir())
-        .and_then(host::storage);
+    let storage = volume(root);
     SystemInfo {
         windows: host::windows(),
         processor: host::processor(),

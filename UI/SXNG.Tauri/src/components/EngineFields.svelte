@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { anchor } from "../anchor";
   import { app } from "../store.svelte";
   import type { CacheMode, TitleProfile } from "../types";
   import { cacheLabel, limitLabel, seconds } from "../engine";
@@ -54,6 +55,7 @@
 </script>
 
 <Setting
+  attach={anchor("sessionLimit")}
   label={t("Límite de sesión", "Session limit")}
   help={limit === "seconds"
     ? t(
@@ -99,6 +101,7 @@
   </div>
 </Setting>
 <Setting
+  attach={anchor("conversionCache")}
   label={t("Caché de conversiones", "Conversion cache")}
   help={t(
     "Guarda los recursos ya convertidos para acelerar los siguientes inicios.",

@@ -3,6 +3,7 @@
   import { host } from "./window";
   import { moveFocus, focusFirst, watchGamepads } from "./focus";
   import { navigation } from "./navigation";
+  import { ACCENTS, artworkAccent } from "./accent";
   import CommandPalette from "./components/CommandPalette.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
   import Icon from "./components/Icon.svelte";
@@ -10,6 +11,7 @@
   import Menu from "./components/Menu.svelte";
   import PadHints from "./components/PadHints.svelte";
   import SessionDock from "./components/SessionDock.svelte";
+  import StorageDialog from "./components/StorageDialog.svelte";
   import Backdrop from "./components/Backdrop.svelte";
   import Toasts from "./components/Toasts.svelte";
   import TopBar from "./components/TopBar.svelte";
@@ -48,6 +50,31 @@
     root.dataset.motion = app.preferences.Animations ? "on" : "off";
     root.dataset.input = app.controller ? "controller" : "pointer";
     root.style.setProperty("--scale", `${app.preferences.InterfaceScale / 100}`);
+    root.style.setProperty(
+      "--ambient",
+      `${app.preferences.AmbientIntensity / 100}`,
+    );
+  });
+  let muse = $derived((app.stage ?? app.featured)?.Id);
+  $effect(() => {
+    const choice = app.preferences.Accent;
+    const apply = (value: string) =>
+      document.documentElement.style.setProperty("--accent", value);
+    if (choice !== "artwork" || !muse) {
+      apply(ACCENTS[choice === "artwork" ? "aqua" : choice]);
+      return;
+    }
+    let live = true;
+    void app
+      .artwork(muse, false)
+      .then((source) => (source ? artworkAccent(source) : null))
+      .catch(() => null)
+      .then((color) => {
+        if (live) apply(color ?? ACCENTS.aqua);
+      });
+    return () => {
+      live = false;
+    };
   });
   let entered = false;
   $effect(() => {
@@ -94,6 +121,17 @@
     };
   });
 
+  function remeasure(unit: HTMLElement) {
+    const observer = new ResizeObserver(() => {
+      const shell = unit.parentElement;
+      if (!shell) return;
+      shell.style.width = "99%";
+      void shell.offsetWidth;
+      shell.style.width = "";
+    });
+    observer.observe(unit);
+    return () => observer.disconnect();
+  }
   function keydown(event: KeyboardEvent) {
     const editing =
       (event.target instanceof HTMLInputElement &&
@@ -103,6 +141,14 @@
     if (event.ctrlKey && event.key.toLowerCase() === "k") {
       event.preventDefault();
       if (!modal && app.ready) app.palette = true;
+    } else if (event.ctrlKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      if (!modal)
+        document.querySelector<HTMLInputElement>('main input[type="search"]')
+          ?.select();
+    } else if (event.ctrlKey && event.key === ",") {
+      event.preventDefault();
+      if (!modal && app.ready) app.open("settings");
     } else if (event.key === "F11") {
       event.preventDefault();
       void host.fullscreen().then((value) => host.setFullscreen(!value));
@@ -148,6 +194,7 @@
 />
 
 <div class="shell">
+  <span class="unit" aria-hidden="true" {@attach remeasure}></span>
   <Backdrop
     game={app.stage ?? app.featured}
     stage={app.stage}
@@ -219,6 +266,7 @@
   </div>
 {/if}
 {#if app.palette}<CommandPalette />{/if}
+{#if app.space}{#key app.space}<StorageDialog id={app.space} />{/key}{/if}
 {#if app.launching}{#key app.launching}<LaunchDialog game={app.launching} />{/key}{/if}
 {#if app.confirmation}{#key app.confirmation}<ConfirmDialog
       request={app.confirmation}
@@ -236,6 +284,11 @@
       "hints" auto / minmax(0, 1fr);
     height: 100dvh;
     background: var(--ink-1);
+  }
+  .unit {
+    position: absolute;
+    width: 1rem;
+    visibility: hidden;
   }
   main {
     container: page / inline-size;

@@ -2,9 +2,14 @@
   let {
     label,
     checked,
+    disabled = false,
     onchange,
-  }: { label: string; checked: boolean; onchange: (value: boolean) => void } =
-    $props();
+  }: {
+    label: string;
+    checked: boolean;
+    disabled?: boolean;
+    onchange: (value: boolean) => void;
+  } = $props();
 </script>
 
 <button
@@ -12,6 +17,7 @@
   role="switch"
   aria-label={label}
   aria-checked={checked}
+  {disabled}
   onclick={() => onchange(!checked)}><span></span></button
 >
 

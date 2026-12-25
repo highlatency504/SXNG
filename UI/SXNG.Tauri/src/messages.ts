@@ -1,6 +1,8 @@
 import { reportedReason } from "./failure";
 
 const SPANISH: Record<string, string> = {
+  "A data folder is a link or a file.":
+    "Una carpeta de datos es un enlace o un archivo. SXNG no la modifica.",
   "A controller setting is outside its supported range.":
     "Un ajuste del mando está fuera de su rango.",
   "A preset name needs # to # characters.":
@@ -27,6 +29,7 @@ const SPANISH: Record<string, string> = {
     "El perfil predeterminado no se puede eliminar.",
   "The base preset keeps its name.":
     "El perfil predeterminado conserva su nombre.",
+  "The copy no longer exists.": "La copia ya no existe.",
   "The destination folder does not exist.": "La carpeta de destino no existe.",
   "The destination name is invalid.": "El nombre del archivo no es válido.",
   "The file is not a compatible preset.":
@@ -44,7 +47,10 @@ const SPANISH: Record<string, string> = {
   "The preset no longer exists.": "El perfil ya no existe.",
   "The runner is unavailable.": "El motor no está disponible.",
   "The runner operation timed out.": "El motor tardó demasiado en responder.",
+  "The saves contain a link.":
+    "Las partidas contienen un enlace a otra carpeta y no se pueden copiar.",
   "The session is no longer active.": "La sesión ya ha terminado.",
+  "There are no saves to copy.": "Todavía no hay partidas que copiar.",
   "Unsupported activity schema.":
     "El registro de actividad es de otra versión de SXNG.",
   "Unsupported game library format.":

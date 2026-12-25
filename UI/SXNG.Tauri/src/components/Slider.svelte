@@ -10,6 +10,7 @@
     max,
     step = 1,
     unit = "%",
+    disabled = false,
     oninput,
   }: {
     label: string;
@@ -20,6 +21,7 @@
     max: number;
     step?: number;
     unit?: string;
+    disabled?: boolean;
     oninput: (value: number) => void;
   } = $props();
   const id = $props.id();
@@ -47,6 +49,7 @@
       {max}
       {step}
       {value}
+      {disabled}
       aria-describedby={help ? `${id}-help` : undefined}
       aria-valuetext={`${value}${unit}`}
       style:--fill={`${((value - min) / (max - min)) * 100}%`}

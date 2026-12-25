@@ -2,6 +2,8 @@
   import { app } from "../store.svelte";
   import { api } from "../bridge";
   import { navigation, settingsSections } from "../navigation";
+  import { matcher } from "../search";
+  import { SETTINGS, searchable, settingIds } from "../settings";
   import Artwork from "./Artwork.svelte";
   import Dialog from "./Dialog.svelte";
   import type { IconName } from "../icons";
@@ -17,16 +19,11 @@
     run: () => void;
   }
   const MAX_GAMES = 8;
+  const MAX_SETTINGS = 8;
   const t = app.t;
   let query = $state("");
   let index = $state(0);
   let list: HTMLDivElement;
-
-  const normalize = (value: string) =>
-    value
-      .normalize("NFD")
-      .replace(/\p{Diacritic}/gu, "")
-      .toLocaleLowerCase();
 
   let commands = $derived<Command[]>([
     ...navigation.map((item) => ({
@@ -81,15 +78,11 @@
     },
   ]);
   let results = $derived.by<Command[]>(() => {
-    const words = normalize(query).split(/\s+/).filter(Boolean);
-    const matches = (text: string) => {
-      const value = normalize(text);
-      return words.every((word) => value.includes(word));
-    };
+    const matches = matcher(query);
     const games = app
       .sorted("recent")
       .filter((game) => matches(game.Title))
-      .slice(0, words.length ? MAX_GAMES : 4)
+      .slice(0, matches.empty ? 4 : MAX_GAMES)
       .map((game) => ({
         key: game.Id,
         label: game.Title,
@@ -97,7 +90,27 @@
         game,
         run: () => app.openGame(game.Id),
       }));
-    return [...games, ...commands.filter((command) => matches(command.label))];
+    const settings = matches.empty
+      ? []
+      : settingIds
+          .filter((id) => matches(searchable(SETTINGS[id])))
+          .slice(0, MAX_SETTINGS)
+          .map((id) => {
+            const { label, section } = SETTINGS[id];
+            const place = settingsSections.find((item) => item.id === section);
+            return {
+              key: `setting:${id}`,
+              label: t(...label),
+              hint: place && `${t("Ajustes", "Settings")} · ${t(place.es, place.en)}`,
+              icon: place?.icon,
+              run: () => app.openSetting(id),
+            };
+          });
+    return [
+      ...games,
+      ...commands.filter((command) => matches(command.label)),
+      ...settings,
+    ];
   });
   $effect(() => {
     void query;

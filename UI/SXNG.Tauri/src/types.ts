@@ -23,7 +23,14 @@ export interface Preferences {
   InterfaceScale: number;
   AmbientArtwork: boolean;
   MinimizeOnLaunch: boolean;
+  Accent: Accent;
+  AmbientIntensity: number;
+  CoverSize: CoverSize;
+  BackupBeforeSession: boolean;
 }
+export type Accent =
+  "aqua" | "blue" | "violet" | "pink" | "orange" | "lime" | "artwork";
+export type CoverSize = "small" | "medium" | "large";
 export type ButtonPrompts = "auto" | PadFamily;
 export type PadFamily = "xbox" | "playstation" | "nintendo";
 export type LibrarySort = "recent" | "title" | "added" | "playtime";
@@ -33,6 +40,7 @@ export interface LibraryState {
 }
 export interface Bootstrap extends LibraryState {
   preferences: Preferences;
+  defaultPreferences: Preferences;
   preferencesError: string | null;
   runnerAvailable: boolean;
   version: string;
@@ -183,13 +191,45 @@ export interface SystemInfo {
   runner: { available: boolean; path: string; modifiedAt: string | null };
   dataDirectory: string;
 }
-export type Folder = "installation" | "saves" | "logs" | "data";
+export interface RemovedTitle {
+  id: string;
+  title: string;
+  executablePath: string;
+  available: boolean;
+}
+export interface Backup {
+  id: string;
+  createdAt: string;
+  automatic: boolean;
+  files: number;
+  bytes: number;
+}
+export interface InstallationUsage {
+  id: string;
+  title: string | null;
+  saves: number;
+  cache: number;
+  logs: number;
+  backups: Backup[];
+}
+export interface StorageUsage {
+  installations: InstallationUsage[];
+  freeBytes: number | null;
+  totalBytes: number | null;
+}
+export type StorageArea = "cache" | "logs";
+export type BackupAction =
+  | { type: "create" }
+  | { type: "restore"; backup: string }
+  | { type: "remove"; backup: string };
+export type Folder = "installation" | "saves" | "logs" | "backups" | "data";
 export type Section = "home" | "library" | "activity" | "system" | "settings";
 export type GameTab = "overview" | "profile" | "executable";
 export type SettingsSection =
   | "general"
   | "appearance"
   | "library"
+  | "storage"
   | "controls"
   | "engine"
   | "shortcuts"

@@ -7,11 +7,13 @@ use std::{
     sync::{Arc, mpsc},
 };
 use sxng_launcher_core::{
-    Activities, ControlSettings, EffectiveProfile, FolderScan, FolderStore, GameInstallation,
-    ImportResult, Inspection, Library, LibraryFolders, Preferences, PresetAction, PresetSettings,
-    PresetState, Presets, Runner, Session, SessionSupervisor, SystemInfo, TitleProfile,
-    TitleProfiles, data_directory, has_isolated_data, installation_directory, launch_profile,
-    load_preferences, recover_preferences, save_preferences, system_info as host_information,
+    Activities, Backups, ControlSettings, EffectiveProfile, FolderScan, FolderStore,
+    GameInstallation, ImportResult, Inspection, Library, LibraryFolders, Preferences, PresetAction,
+    PresetSettings, PresetState, Presets, RemovedTitle, Runner, Session, SessionSupervisor,
+    StorageArea, StorageUsage, SystemInfo, TitleProfile, TitleProfiles,
+    clear_storage as clear_area, data_directory, has_isolated_data, installation_directory,
+    launch_profile, load_preferences, recover_preferences, save_preferences,
+    storage_usage as measure_storage, system_info as host_information,
 };
 use tauri::{Manager, State, ipc::Channel};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder};
@@ -30,6 +32,7 @@ struct Bootstrap {
     games: Vec<GameInstallation>,
     unavailable: Vec<Uuid>,
     preferences: Preferences,
+    default_preferences: Preferences,
     preferences_error: Option<String>,
     runner_available: bool,
     version: &'static str,
@@ -49,6 +52,7 @@ enum Folder {
     Installation,
     Saves,
     Logs,
+    Backups,
     Data,
 }
 
@@ -65,6 +69,14 @@ struct Sessions {
 enum PresetKind {
     Controls,
     Engine,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", tag = "type")]
+enum BackupAction {
+    Create,
+    Restore { backup: Uuid },
+    Remove { backup: Uuid },
 }
 
 #[derive(Deserialize)]
@@ -90,6 +102,7 @@ async fn bootstrap(state: State<'_, Launcher>) -> Result<Bootstrap, String> {
             games: library.games,
             unavailable: library.unavailable,
             preferences,
+            default_preferences: Preferences::default(),
             preferences_error,
             runner_available: runner.available(),
             version: env!("CARGO_PKG_VERSION"),
@@ -136,6 +149,71 @@ async fn remove_game(
 }
 
 #[tauri::command]
+async fn removed_games(state: State<'_, Launcher>) -> Result<Vec<RemovedTitle>, String> {
+    let library = Library::new(&state.root);
+    tauri::async_runtime::spawn_blocking(move || library.removed_titles().map_err(error))
+        .await
+        .map_err(error)?
+}
+
+#[tauri::command]
+async fn storage_usage(state: State<'_, Launcher>) -> Result<StorageUsage, String> {
+    let root = state.root.clone();
+    tauri::async_runtime::spawn_blocking(move || measure_storage(&root).map_err(error))
+        .await
+        .map_err(error)?
+}
+
+#[tauri::command]
+async fn clear_storage(
+    area: StorageArea,
+    id: Option<Uuid>,
+    state: State<'_, Launcher>,
+) -> Result<StorageUsage, String> {
+    let root = state.root.clone();
+    let active = state.sessions.active_installation();
+    tauri::async_runtime::spawn_blocking(move || {
+        let targets = match id {
+            Some(id) => vec![id],
+            None => measure_storage(&root)
+                .map_err(error)?
+                .installations
+                .into_iter()
+                .map(|usage| usage.id)
+                .filter(|id| Some(*id) != active)
+                .collect(),
+        };
+        for target in targets {
+            clear_area(&root, target, area).map_err(error)?;
+        }
+        measure_storage(&root).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command]
+async fn backups(
+    id: Uuid,
+    action: BackupAction,
+    state: State<'_, Launcher>,
+) -> Result<StorageUsage, String> {
+    let root = state.root.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let backups = Backups::new(&root, id);
+        match action {
+            BackupAction::Create => backups.create().map(|_| ()),
+            BackupAction::Restore { backup } => backups.restore(backup),
+            BackupAction::Remove { backup } => backups.remove(backup),
+        }
+        .map_err(error)?;
+        measure_storage(&root).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command]
 async fn open_folder(
     folder: Folder,
     id: Option<Uuid>,
@@ -155,6 +233,7 @@ async fn open_folder(
             }
             Folder::Saves => installation_directory(&root, installation()?).join("saves"),
             Folder::Logs => installation_directory(&root, installation()?).join("logs"),
+            Folder::Backups => Backups::new(&root, installation()?).directory(),
             Folder::Data => root,
         };
         if !path.is_dir() {
@@ -556,6 +635,10 @@ fn main() {
             export_preset,
             import_preset,
             remove_game,
+            removed_games,
+            storage_usage,
+            clear_storage,
+            backups,
             open_folder,
             system_info,
             favorite,

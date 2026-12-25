@@ -7,6 +7,10 @@ use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
 
+const LOCK_ATTEMPTS: u32 = 30;
+const LOCK_INTERVAL: Duration = Duration::from_millis(50);
+const SHARING_VIOLATION: i32 = 32;
+
 #[derive(Debug)]
 pub struct LauncherError(pub String);
 
@@ -77,34 +81,34 @@ pub(crate) fn write<T: Serialize>(root: &Path, name: &str, value: &T) -> Result<
     Ok(())
 }
 
-pub(crate) fn lock(root: &Path, name: &str) -> Result<File> {
-    fs::create_dir_all(root)?;
-    let path = root.join(name);
+pub(crate) fn open_exclusive(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(0);
+        options.open(path)
     }
-    for attempt in 0..=30 {
-        #[cfg(windows)]
-        let opened = options.open(&path);
-        #[cfg(not(windows))]
-        let opened = options.open(&path).and_then(|file| {
-            file.try_lock().map_err(io::Error::from)?;
-            Ok(file)
-        });
-        match opened {
-            Ok(file) => return Ok(file),
-            Err(error)
-                if (error.raw_os_error() == Some(32)
-                    || error.kind() == io::ErrorKind::WouldBlock)
-                    && attempt < 30 =>
-            {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(error) => return Err(error.into()),
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+}
+
+pub(crate) fn is_shared(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(SHARING_VIOLATION) || error.kind() == io::ErrorKind::WouldBlock
+}
+
+pub(crate) fn lock(root: &Path, name: &str) -> Result<File> {
+    fs::create_dir_all(root)?;
+    let path = root.join(name);
+    for _ in 0..LOCK_ATTEMPTS {
+        match open_exclusive(&path) {
+            Err(error) if is_shared(&error) => thread::sleep(LOCK_INTERVAL),
+            opened => return Ok(opened?),
         }
     }
     Err(LauncherError("The launcher data is busy.".into()))
