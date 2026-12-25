@@ -21,6 +21,8 @@ $acphalArguments = @((Join-Path $PSScriptRoot 'acphal/check.py'), $acphal)
 if ($RequireCodec) { $acphalArguments += '--require-codec' }
 python -B @acphalArguments
 if ($LASTEXITCODE -ne 0) { throw 'ACP HAL verification failed' }
+python -B (Join-Path $PSScriptRoot 'acphal/check.py') $acphal --large-heap
+if ($LASTEXITCODE -ne 0) { throw 'ACP HAL large heap verification failed' }
 
 $dspArguments = @((Join-Path $PSScriptRoot 'chad/check.py'), $chad)
 if ($Benchmark) { $dspArguments += '--benchmark' }

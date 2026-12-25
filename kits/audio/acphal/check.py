@@ -348,12 +348,37 @@ class AcpHalCheck(unittest.TestCase):
         self.assertEqual(hal.count(hal.handle), 0)
 
 
+class LargeHeapCheck(unittest.TestCase):
+    def test_large_pool_budgets_are_available_for_allocations(self):
+        create = bind("ApuCreateHeap", HR, U32, U32)
+        allocate = bind("ApuAlloc", HR, c.POINTER(PTR), c.POINTER(U32), U32, U32, U32)
+        free = bind("ApuFree", None, PTR)
+        heap_state = bind("ApuHeapGetState", HR, c.POINTER(HeapState), U32)
+        cached, non_cached = 512 << 20, 2 << 20
+        self.assertEqual(create(cached, non_cached), OK)
+        self.assertEqual(create(cached, non_cached), ALREADY_CREATED)
+        device_addresses = []
+        for pool, capacity in ((1, cached), (2, non_cached)):
+            state = HeapState()
+            self.assertEqual(heap_state(c.byref(state), pool), OK)
+            self.assertEqual(tuple(getattr(state, name) for name, _ in state._fields_),
+                             (capacity, 0, 0, capacity, 0))
+            host, device = PTR(), U32()
+            self.assertEqual(allocate(c.byref(host), c.byref(device), 256, 256, pool), OK)
+            self.addCleanup(free, host)
+            self.assertEqual(c.string_at(host, 256), bytes(256))
+            device_addresses.append(device.value)
+        self.assertEqual(device_addresses[1] - device_addresses[0], cached)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("dll", type=Path)
     parser.add_argument("--require-codec", action="store_true")
+    parser.add_argument("--large-heap", action="store_true")
     args = parser.parse_args()
     REQUIRE_CODEC = args.require_codec
     DLL = c.WinDLL(str(args.dll.resolve(strict=True)), use_last_error=True)
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(AcpHalCheck)
+    case = LargeHeapCheck if args.large_heap else AcpHalCheck
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(case)
     raise SystemExit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)

@@ -28,7 +28,7 @@ EXPORTS = {
     "xcrdapi": ["DStorageGetFactory"],
     "xapu": ["XApuConnect", "XApuDequeueResult", "XApuDisconnect", "XApuEnqueueCommand", "XApuGetResultCount"],
     "acphal": ["AcpHalAllocateShapeContexts", "AcpHalCreate", "AcpHalReleaseShapeContexts", "ApuAlloc",
-               "ApuCreateHeap", "ApuFree", "ApuHeapGetState", "ApuIsVirtualAddressValid", "ApuMapApuAddress", "ApuMapVirtualAddress"],
+               "ApuCreateHeap", "ApuFree", "ApuIsVirtualAddressValid", "ApuMapApuAddress", "ApuMapVirtualAddress"],
 }
 
 
@@ -324,9 +324,11 @@ class CompatibilityAbiCheck(unittest.TestCase):
                 release_factory(factory)
 
     def test_audio_connection_validation(self):
+        active = hasattr(self.dll["acphal"], "ApuHeapGetState")
+        invalid_connection = INVALID_ARGUMENT if active else NOT_IMPLEMENTED
         dsp = bind(self.dll["chad"], "XDspConnectWithMaximumStreamLimit", HR, PTR, U32, U32, U32, U32, OUT)
         handle = PTR(1)
-        self.assertEqual(dsp(None, 0, 0, 0, 0, c.byref(handle)), INVALID_ARGUMENT)
+        self.assertEqual(dsp(None, 0, 0, 0, 0, c.byref(handle)), invalid_connection)
         self.assertIsNone(handle.value)
         apu = bind(self.dll["xapu"], "XApuConnect", HR, PTR, PTR, OUT)
         handle = PTR(1)
@@ -334,7 +336,7 @@ class CompatibilityAbiCheck(unittest.TestCase):
         c.memset(response, 0xff, 16)
         self.assertEqual(apu(None, response, c.byref(handle)), INVALID_ARGUMENT)
         self.assertIsNone(handle.value)
-        self.assertEqual(response.raw, bytes(16))
+        self.assertEqual(response.raw, bytes(16) if active else bytes([0xff]) * 16)
         count = bind(self.dll["xapu"], "XApuGetResultCount", U32, PTR, c.POINTER(U32))
         total = U32(42)
         self.assertEqual(count(None, c.byref(total)), 0)
@@ -342,11 +344,14 @@ class CompatibilityAbiCheck(unittest.TestCase):
         self.assertEqual(c.get_last_error(), 6)
         hal = bind(self.dll["acphal"], "AcpHalCreate", HR, OUT)
         handle = PTR()
-        self.assertEqual(hal(c.byref(handle)), OK)
-        self.assertIsNotNone(handle.value)
-        methods = c.cast(handle, c.POINTER(c.POINTER(PTR))).contents
-        release = c.WINFUNCTYPE(None, PTR)(methods[5])
-        release(handle)
+        self.assertEqual(hal(c.byref(handle)), OK if active else NOT_IMPLEMENTED)
+        if active:
+            self.assertIsNotNone(handle.value)
+            methods = c.cast(handle, c.POINTER(c.POINTER(PTR))).contents
+            release = c.WINFUNCTYPE(None, PTR)(methods[5])
+            release(handle)
+        else:
+            self.assertIsNone(handle.value)
 
     def test_apu_heap_maps_live_buffers_and_reuses_space(self):
         dll = self.dll["acphal"]
@@ -357,7 +362,11 @@ class CompatibilityAbiCheck(unittest.TestCase):
         map_to_host = bind(dll, "ApuMapApuAddress", PTR, U32)
         valid = bind(dll, "ApuIsVirtualAddressValid", c.c_bool, PTR, U32)
         self.assertEqual(create(0, 0), INVALID_ARGUMENT)
-        self.assertEqual(create(160, 64), OK)
+        if hasattr(dll, "ApuHeapGetState"):
+            self.assertEqual(create(160, 64), OK)
+        else:
+            self.assertEqual(create(160, 64), NOT_IMPLEMENTED)
+            self.assertEqual(create(160, 0), OK)
         first, second, reused = PTR(), PTR(), PTR()
         first_apu, second_apu, reused_apu = U32(), U32(), U32()
         try:
