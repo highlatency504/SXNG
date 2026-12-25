@@ -16,6 +16,7 @@
 | SxngQueryXMemStatistics | Host-only allocation, backing and readiness telemetry. |
 | SxngValidateGraphicsMapRange | Host-only validation of CPU access to a mapped graphics range or a committed, writable range in a registered private graphics allocation. |
 | SxngAliasGraphicsPages | Host-only transaction that aliases mapped pages into tracked graphics reservations without copying their contents. |
+| SxngUpdateGraphicsPageMappings | Host-only transaction for consecutive aliases, repeated aliases and unmapping within tracked graphics reservations. |
 | SxngCaptureGraphicsWriteRange, SxngValidateGraphicsWriteCapture, SxngPublishGraphicsWriteRange, SxngCancelGraphicsWriteRange | Host-only single-use writeback tickets tied to the generation of a mapped view or a registered private graphics allocation. |
 | SxngCaptureGraphicsValue, SxngReadCapturedGraphicsValue, SxngPublishGraphicsValue | Host-only access to aligned 32-bit or 64-bit values in captured graphics memory. |
 

@@ -39,6 +39,18 @@ pub(super) struct AliasRange {
     pub pages: usize,
 }
 
+pub(super) struct PageUpdate {
+    pub destination: usize,
+    pub pages: usize,
+    pub source: PageSource,
+}
+
+pub(super) enum PageSource {
+    Consecutive(usize),
+    Repeated(usize),
+    Unmapped,
+}
+
 pub(super) struct Section {
     pub handle: OwnedHandle,
     pub pages: usize,
@@ -514,39 +526,73 @@ impl Mappings {
         Ok(())
     }
 
-    pub(super) fn alias_ranges(&mut self, ranges: &[AliasRange]) -> Result<(), u32> {
+    pub(super) fn update_page_ranges(
+        &mut self,
+        ranges: impl Iterator<Item = Result<PageUpdate, u32>>,
+    ) -> Result<(), u32> {
         let mut changes = BTreeMap::new();
         for range in ranges {
-            let bytes = range.pages.checked_mul(PAGE).ok_or(ERROR_INVALID_ADDRESS)?;
-            let end = range
-                .source
+            let PageUpdate {
+                destination,
+                pages,
+                source,
+            } = range?;
+            let bytes = pages.checked_mul(PAGE).ok_or(ERROR_INVALID_ADDRESS)?;
+            let end = destination
                 .checked_add(bytes)
                 .ok_or(ERROR_INVALID_ADDRESS)?;
-            if bytes == 0
-                || !range.destination.is_multiple_of(PAGE)
-                || range.destination.checked_add(bytes).is_none()
-                || !range.source.is_multiple_of(PAGE)
-                || !self.validate(range.source, end - range.source, true)
-            {
+            if pages == 0 || !destination.is_multiple_of(PAGE) {
                 return Err(ERROR_INVALID_ADDRESS);
             }
-            let mut source = range.source;
-            let mut destination = range.destination;
-            while source < end {
-                let (base, view) = self.view_at(source).ok_or(ERROR_INVALID_ADDRESS)?;
-                let index = (source - base) / PAGE;
-                let count = (view.pages - index).min((end - source) / PAGE);
-                for page in 0..count {
-                    changes.insert(
-                        destination + page * PAGE,
-                        Some(view.first.following(index + page)),
-                    );
+            match source {
+                PageSource::Consecutive(source) => {
+                    self.stage_consecutive(&mut changes, source, destination, bytes)?;
                 }
-                source += count * PAGE;
-                destination += count * PAGE;
+                PageSource::Repeated(source) => {
+                    if !source.is_multiple_of(PAGE) || !self.validate(source, PAGE, true) {
+                        return Err(ERROR_INVALID_ADDRESS);
+                    }
+                    let (base, view) = self.view_at(source).ok_or(ERROR_INVALID_ADDRESS)?;
+                    let first = view.first.following((source - base) / PAGE);
+                    for address in (destination..end).step_by(PAGE) {
+                        changes.insert(address, Some(first.clone()));
+                    }
+                }
+                PageSource::Unmapped => {
+                    for address in (destination..end).step_by(PAGE) {
+                        changes.insert(address, None);
+                    }
+                }
             }
         }
         self.update(changes)
+    }
+
+    fn stage_consecutive(
+        &mut self,
+        changes: &mut BTreeMap<usize, Option<SectionPage>>,
+        mut source: usize,
+        mut destination: usize,
+        bytes: usize,
+    ) -> Result<(), u32> {
+        let end = source.checked_add(bytes).ok_or(ERROR_INVALID_ADDRESS)?;
+        if !source.is_multiple_of(PAGE) || !self.validate(source, bytes, true) {
+            return Err(ERROR_INVALID_ADDRESS);
+        }
+        while source < end {
+            let (base, view) = self.view_at(source).ok_or(ERROR_INVALID_ADDRESS)?;
+            let index = (source - base) / PAGE;
+            let count = (view.pages - index).min((end - source) / PAGE);
+            for page in 0..count {
+                changes.insert(
+                    destination + page * PAGE,
+                    Some(view.first.following(index + page)),
+                );
+            }
+            source += count * PAGE;
+            destination += count * PAGE;
+        }
+        Ok(())
     }
 
     fn restore(&mut self, previous: impl IntoIterator<Item = (usize, View)>) {
