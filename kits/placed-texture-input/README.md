@@ -12,6 +12,8 @@ The device check also needs the matching Release engine build and a Windows D3D1
 
 The 1D case reads a 256-texel linear sRGB texture. It compares all 256 GPU results against a committed sRGB texture uploaded directly through the desktop copy path on the same adapter. A 1D declaration with more than one row preserves the existing descriptor.
 
+The addressed-resource case creates a linear 2D texture with seven mip levels, uses a resource SRV and verifies a distinct sample from every level. Executing the same list after replacing the mapped pages must produce the new sample values and preserve the resource's guest address.
+
 ```powershell
 python -B kits/placed-texture-input/gpu_check.py $binaries
 ```
