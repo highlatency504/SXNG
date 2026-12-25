@@ -59,6 +59,29 @@ impl Raster {
             && !self.viewports.is_empty()
             && self.viewports.len() == self.scissors.len()
     }
+
+    pub(super) fn restore(&self, native: &ID3D12GraphicsCommandList) {
+        unsafe {
+            if let Some(topology) = self.topology {
+                native.IASetPrimitiveTopology(topology);
+            }
+            if !self.viewports.is_empty() {
+                native.RSSetViewports(&self.viewports);
+            }
+            if !self.scissors.is_empty() {
+                native.RSSetScissorRects(&self.scissors);
+            }
+            if let Some(blend) = &self.blend {
+                native.OMSetBlendFactor(Some(blend));
+            }
+            if self.stencil != 0 {
+                native.OMSetStencilRef(self.stencil);
+            }
+        }
+        if self.targets.count != 0 || self.targets.depth.is_some() {
+            self.targets.bind(native);
+        }
+    }
 }
 
 fn replace<T: Copy>(target: &mut Vec<T>, values: &[T]) -> Option<()> {

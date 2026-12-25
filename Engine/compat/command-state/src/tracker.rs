@@ -106,6 +106,21 @@ struct ListRecord {
     last_execution: Option<CompletionPoint>,
 }
 
+impl ListRecord {
+    fn recording(kind: QueueKind, allocator: AllocatorId, allocator_generation: u64) -> Self {
+        Self {
+            kind,
+            allocator,
+            allocator_generation,
+            generation: 1,
+            open: true,
+            cache_pending: false,
+            commands: Vec::new(),
+            last_execution: None,
+        }
+    }
+}
+
 struct AllocatorRecord {
     kind: QueueKind,
     generation: u64,
@@ -164,6 +179,29 @@ pub struct PreparedSubmission<'a, P> {
     readback_plan: Vec<PlannedReadback>,
     readbacks: Vec<ReadbackTicket>,
     publication_required: bool,
+}
+
+pub struct PreparedListSplit<'a, P> {
+    device: &'a mut DeviceState<P>,
+    prefix: ListId,
+    continuation: ListId,
+}
+
+impl<P> PreparedListSplit<'_, P> {
+    pub fn commit(self) -> ListId {
+        let prefix = self.device.lists.get_mut(&self.prefix).unwrap();
+        let allocator = prefix.allocator;
+        let mut next = ListRecord::recording(prefix.kind, allocator, prefix.allocator_generation);
+        next.cache_pending = std::mem::take(&mut prefix.cache_pending);
+        prefix.open = false;
+        self.device.lists.insert(self.continuation, next);
+        self.device
+            .allocators
+            .get_mut(&allocator)
+            .unwrap()
+            .recording = Some(self.continuation);
+        self.continuation
+    }
 }
 
 impl<P> DeviceState<P> {
@@ -453,16 +491,7 @@ impl<P> DeviceState<P> {
         };
         self.lists.insert(
             id,
-            ListRecord {
-                kind,
-                allocator: allocator_id,
-                allocator_generation,
-                generation: 1,
-                open: true,
-                cache_pending: false,
-                commands: Vec::new(),
-                last_execution: None,
-            },
+            ListRecord::recording(kind, allocator_id, allocator_generation),
         );
         self.allocators.get_mut(&allocator_id).unwrap().recording = Some(id);
         Ok(id)
@@ -498,6 +527,22 @@ impl<P> DeviceState<P> {
         self.lists.get_mut(&id).unwrap().open = false;
         self.allocators.get_mut(&allocator).unwrap().recording = None;
         Ok(())
+    }
+
+    pub fn prepare_list_split(
+        &mut self,
+        prefix: ListId,
+    ) -> Result<PreparedListSplit<'_, P>, Error> {
+        self.open_list(prefix)?;
+        let continuation = ListId {
+            device: self.device,
+            serial: self.serial()?,
+        };
+        Ok(PreparedListSplit {
+            device: self,
+            prefix,
+            continuation,
+        })
     }
 
     pub fn can_reset_list(&self, id: ListId, allocator: AllocatorId) -> Result<(), Error> {
