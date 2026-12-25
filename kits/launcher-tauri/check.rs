@@ -174,6 +174,76 @@ fn existing_schema_and_unknown_version_are_preserved() {
 }
 
 #[test]
+fn imports_are_validated_and_artwork_falls_back() {
+    let fixture = Fixture::new();
+    let package = fixture.join("Fixture");
+    let exe = fixture.exe("Fixture/bin/synthetic.exe");
+    let undeclared = fixture.exe("Fixture/undeclared.exe");
+    let renamed = fixture.exe("Fixture/bin/synthetic.dat");
+    let foreign = fixture.exe("Fixture/bin/other-machine.exe");
+    let mut image = fs::read(&foreign).unwrap();
+    let header = u32::from_le_bytes(image[60..64].try_into().unwrap()) as usize;
+    image[header + 4..header + 6].copy_from_slice(&0xaa64u16.to_le_bytes());
+    fs::write(&foreign, image).unwrap();
+    let outside = fixture.exe("Standalone Fixture/launch.exe");
+    for name in ["tile.png", "store.png", "landscape.png"] {
+        fs::write(package.join(name), b"\x89PNG\r\n\x1a\n").unwrap();
+    }
+    let declare = |executables: &str| {
+        fs::write(package.join("MicrosoftGame.config"), format!(r#"
+            <Game><TitleId>1234ABCD</TitleId>
+                <ShellVisuals DefaultDisplayName="Fixture x64" StoreLogo="store.png" Square480x480Logo="tile.png" SplashScreenImage="landscape.png"/>
+                <ExecutableList>{executables}</ExecutableList>
+            </Game>
+        "#)).unwrap();
+    };
+    declare(
+        r#"<Executable Name="bin\synthetic.exe"/><Executable Name="bin\synthetic.dat"/><Executable Name="bin\other-machine.exe"/>"#,
+    );
+    let library = Library::new(fixture.join("data"));
+    for rejected in [&renamed, &foreign] {
+        assert_eq!(library.import(rejected).unwrap().added, 0);
+    }
+    let scan = library.import(&package).unwrap();
+    assert_eq!(scan.added, 1);
+    assert_eq!(scan.games[0].executable_path, exe);
+    let tile = |game: &GameInstallation| game.artwork.as_ref().unwrap().tile_path.clone();
+    assert_eq!(tile(&scan.games[0]), Some(package.join("tile.png")));
+    assert_eq!(
+        library.import(outside.parent().unwrap()).unwrap().added,
+        0,
+        "a folder without a manifest declares nothing"
+    );
+    let standalone = library.import(&outside).unwrap().imported.remove(0);
+    assert_eq!(standalone.title, "Standalone Fixture");
+    let detached = library.import(&undeclared).unwrap().imported.remove(0);
+    assert!(detached.title_id.is_none() && tile(&detached).is_none());
+
+    let earlier = fixture.join("earlier");
+    fs::create_dir(&earlier).unwrap();
+    let id = "4bf598c3-d530-412c-a3f0-a54bb5bc8d43";
+    fs::write(earlier.join("game-library.json"), format!(
+        r#"{{"Version":1,"Games":[{{"Id":"{id}","Title":"Fixture x64","ExecutablePath":{:?},"TitleId":null,"Version":null,"ArtworkPath":{:?},"ImportedAt":"2026-01-01T10:00:00.1234567+00:00","IsFavorite":true}}]}}"#,
+        scan.games[0].executable_path.to_string_lossy(),
+        package.join("store.png").to_string_lossy()
+    ))
+    .unwrap();
+    let upgraded = Library::new(&earlier).list().unwrap().remove(0);
+    assert_eq!(upgraded.id.to_string(), id);
+    assert_eq!(tile(&upgraded), Some(package.join("tile.png")));
+
+    fs::remove_file(package.join("tile.png")).unwrap();
+    let fallback = Library::new(fixture.join("fallback")).import(&exe).unwrap();
+    assert_eq!(tile(&fallback.games[0]), Some(package.join("store.png")));
+
+    declare(r#"<Executable Name="..\Standalone Fixture\launch.exe"/>"#);
+    let escaped = Library::new(fixture.join("escaped"))
+        .import(&package)
+        .unwrap();
+    assert_eq!(escaped.added, 0);
+}
+
+#[test]
 fn rejected_manifest_and_concurrent_writers() {
     let fixture = Fixture::new();
     let first = fixture.exe("first.exe");
@@ -237,7 +307,9 @@ fn existing_preferences_round_trip() {
     assert_eq!(prefs.ambient_intensity, 100);
     assert_eq!(prefs.cover_size, "medium");
     assert!(!prefs.backup_before_session);
-    for accent in ["blue", "violet", "pink", "orange", "lime", "artwork", "aqua"] {
+    for accent in [
+        "blue", "violet", "pink", "orange", "lime", "artwork", "aqua",
+    ] {
         prefs.accent = accent.into();
         let saved = save_preferences(&fixture.0, prefs.clone()).unwrap();
         assert_eq!(saved.accent, accent);
@@ -835,7 +907,10 @@ fn storage_is_measured_and_cleared_by_installation() {
 
     let session = hold(&space);
     let refused = clear_storage(&root, game.id, StorageArea::Cache).unwrap_err();
-    assert_eq!(refused.to_string(), "The installation has a running session.");
+    assert_eq!(
+        refused.to_string(),
+        "The installation has a running session."
+    );
     assert_eq!(find(&own).cache, 1000);
     drop(session);
     clear_storage(&root, game.id, StorageArea::Cache).unwrap();
@@ -885,7 +960,11 @@ fn save_copies_restore_earlier_states() {
     fs::write(&slot, "second state").unwrap();
     fs::write(space.join("saves/extra.bin"), "x").unwrap();
     let session = hold(&space);
-    for refused in [backups.create().map(|_| ()), backups.protect(), backups.restore(first.id)] {
+    for refused in [
+        backups.create().map(|_| ()),
+        backups.protect(),
+        backups.restore(first.id),
+    ] {
         assert_eq!(
             refused.unwrap_err().to_string(),
             "The installation has a running session."
@@ -925,9 +1004,16 @@ fn save_copies_restore_earlier_states() {
     assert_eq!(listed.iter().filter(|copy| copy.automatic).count(), 5);
     assert!(listed.contains(&first));
     assert_eq!(listed[0].bytes, 45 + 1);
-    assert_eq!(storage_usage(&root).unwrap().installations[0].backups, listed);
+    assert_eq!(
+        storage_usage(&root).unwrap().installations[0].backups,
+        listed
+    );
 
-    fs::write(folder.join(listed[1].id.to_string()).join("backup.json"), "{").unwrap();
+    fs::write(
+        folder.join(listed[1].id.to_string()).join("backup.json"),
+        "{",
+    )
+    .unwrap();
     fs::create_dir(folder.join("partial")).unwrap();
     assert_eq!(backups.list().unwrap().len(), listed.len() - 1);
     assert_eq!(
