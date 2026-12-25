@@ -540,7 +540,7 @@
         "compat"
       ],
       "title": "Launcher and runtime menu integration",
-      "summary": "Integrate UI/SXNG.Launcher/MainWindow.xaml.cs, the library launch flow, presentation and runtime settings. Coordinate shared contracts with B02 and B03.4.",
+      "summary": "Integrate UI/SXNG.Tauri, the library launch flow, presentation and runtime settings. Coordinate shared contracts with B02 and B03.4.",
       "acceptance": [
         "A synthetic workload launches from the library and presents its stable scene",
         "F10 displays the SXNG menu with coherent effective settings",
@@ -592,7 +592,7 @@
         "infra"
       ],
       "title": "Reproducible distribution",
-      "summary": "Planned scope: tools/package and lab/kits/package. Package the runner, compatibility adapters and WinUI with pinned runtime requirements and applicable notices.",
+      "summary": "Planned scope: tools/package and lab/kits/package. Package the runner, compatibility adapters and Tauri launcher with pinned runtime requirements and applicable notices.",
       "acceptance": [
         "A new package starts a synthetic guest on a clean Windows host",
         "Binaries, dependencies, architecture and notices have reproducible provenance",

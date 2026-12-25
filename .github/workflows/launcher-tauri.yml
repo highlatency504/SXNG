@@ -6,12 +6,14 @@ on:
     paths:
       - 'UI/SXNG.Tauri/**'
       - 'Engine/**'
+      - 'dev.ps1'
       - '.github/workflows/launcher-tauri.yml'
   pull_request:
     branches: [main]
     paths:
       - 'UI/SXNG.Tauri/**'
       - 'Engine/**'
+      - 'dev.ps1'
       - '.github/workflows/launcher-tauri.yml'
   workflow_dispatch:
 

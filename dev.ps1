@@ -7,7 +7,7 @@ param(
     [string] $Area = 'All',
     [ValidateSet('Debug', 'Release')]
     [string] $Profile = 'Debug',
-    [ValidateSet('Metadata', 'Library', 'Guest', 'State', 'Memory', 'CommandState', 'Graphics')]
+    [ValidateSet('Metadata', 'Guest', 'State', 'Memory', 'CommandState', 'Graphics')]
     [string] $Suite,
     [switch] $Apply
 )
@@ -20,7 +20,7 @@ $engine = Join-Path $root 'Engine'
 $target = 'x86_64-pc-windows-msvc'
 $targetDir = Join-Path $engine 'target'
 $built = Join-Path $targetDir "$target/$($Profile.ToLowerInvariant())"
-$launcher = Join-Path $root 'UI/SXNG.Launcher/SXNG.Launcher.csproj'
+$launcher = Join-Path $root 'UI/SXNG.Tauri/dev.ps1'
 $lab = if ($env:SXNG_LAB_ROOT) {
     [IO.Path]::GetFullPath($env:SXNG_LAB_ROOT, $root)
 } else {
@@ -65,7 +65,7 @@ function Show-Workspace {
         Invoke-Checked git @('log', '-1', '--format=%h %s') $lab
         Invoke-Checked git @('worktree', 'list') $lab
     }
-    foreach ($name in 'rustup', 'cargo', 'dotnet', 'node', 'python') {
+    foreach ($name in 'rustup', 'cargo', 'node', 'pnpm', 'python') {
         $located = Find-Application $name
         if (!$located) { $located = 'unavailable' }
         Write-Output "$name $located"
@@ -73,13 +73,9 @@ function Show-Workspace {
 }
 
 function Invoke-ProductBuild {
-    $manifestExists = Test-Path -LiteralPath (Join-Path $engine 'Cargo.toml') -PathType Leaf
-    if (!$manifestExists -and $Area -eq 'Engine') { throw 'Engine/Cargo.toml is missing.' }
-
-    if ($manifestExists) {
+    if ($Area -ne 'Launcher') {
         Invoke-Checked rustup @('show', 'active-toolchain') $engine
-        $scope = if ($Area -eq 'Launcher') { @('--package', 'sxng-engine') } else { @('--workspace') }
-        $options = @($scope) + @('--locked', '--target', $target, '--target-dir', $targetDir)
+        $options = @('--workspace', '--locked', '--target', $target, '--target-dir', $targetDir)
         if ($Profile -eq 'Release') { $options += '--release' }
         if ($Action -eq 'verify') {
             Invoke-Checked cargo @('fmt', '--all', '--', '--check') $engine
@@ -91,14 +87,7 @@ function Invoke-ProductBuild {
     }
 
     if ($Area -ne 'Engine') {
-        Invoke-Checked dotnet @('--version')
-        $options = @('build', $launcher, '-p:Platform=x64', '-c', $Profile, '--nologo')
-        if ($manifestExists) {
-            $runner = Join-Path $built 'sxng-runner.exe'
-            if (!(Test-Path -LiteralPath $runner -PathType Leaf)) { throw "Built runner is missing at $runner." }
-            $options += @('-p:SxngUsePrebuiltRunner=true', "-p:SxngRunnerExe=$runner")
-        }
-        Invoke-Checked dotnet $options
+        & $launcher -Action $Action -Profile $Profile -LabRoot $lab
     }
 }
 
@@ -111,9 +100,6 @@ function Invoke-LabSuite {
         } finally {
             $env:SXNG_ROOT = $previousRoot
         }
-    } elseif ($Suite -eq 'Library') {
-        $catalog = Join-Path $lab 'kits/library-catalog/LibraryCatalogCheck.csproj'
-        Invoke-Checked dotnet @('run', '--project', $catalog, '-c', $Profile, "-p:SxngRoot=$root")
     } elseif ($Suite -eq 'Guest') {
         $runner = Join-Path $built 'sxng-runner.exe'
         foreach ($kit in 'pe-inspection', 'guest-execution') {
@@ -164,7 +150,7 @@ function Clear-BuildOutputs {
     $paths = @()
     if ($Area -ne 'Launcher') { $paths += 'Engine/target' }
     if ($Area -ne 'Engine') {
-        $paths += 'UI/SXNG.Launcher/bin', 'UI/SXNG.Launcher/obj', 'UI/SXNG.Library/bin', 'UI/SXNG.Library/obj'
+        $paths += 'UI/SXNG.Tauri/target', 'UI/SXNG.Tauri/dist'
     }
     $remove = @()
     foreach ($path in $paths) {
@@ -179,7 +165,7 @@ function Clear-BuildOutputs {
         }
         if ($null -eq $entry) { continue }
         if (Invoke-Checked git @('ls-files', '--', "$path/")) { throw "$path contains tracked files." }
-        if ($path -eq 'Engine/target') {
+        if ($path.EndsWith('/target')) {
             $marker = Get-Item -LiteralPath (Join-Path $cursor 'CACHEDIR.TAG') -Force -ErrorAction SilentlyContinue
             if (!$marker) { throw "Cargo marker is missing at $cursor." }
             Assert-RegularPath $marker
@@ -202,7 +188,8 @@ function Clear-BuildOutputs {
 if ($Apply -and $Action -ne 'clean') { throw '-Apply is supported only with clean.' }
 if ($Suite -and $Action -ne 'verify') { throw '-Suite is supported only with verify.' }
 if ($Suite -in 'Guest', 'State', 'Memory', 'CommandState', 'Graphics' -and $Area -eq 'Launcher') { throw 'The suite requires the full engine.' }
-if ($Suite -and !(Test-Path -LiteralPath $lab -PathType Container)) { throw "Could not find the lab at $lab." }
+$needsLab = $Suite -or ($Action -eq 'verify' -and $Area -ne 'Engine')
+if ($needsLab -and !(Test-Path -LiteralPath $lab -PathType Container)) { throw "Could not find the lab at $lab." }
 
 if ($Action -eq 'status') {
     Show-Workspace
