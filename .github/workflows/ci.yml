@@ -40,11 +40,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7
-        with:
-          dotnet-version: 10.0.x
-      - name: Verify product
-        run: ./dev.ps1 verify
+      - name: Verify engine
+        run: ./dev.ps1 verify -Area Engine
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: lab
@@ -65,8 +62,17 @@ jobs:
         env:
           SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite State
+      - name: Verify memory ownership and writeback
+        if: ${{ hashFiles('Engine/compat/xmem/src/budget.rs') != '' }}
+        env:
+          SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
+        run: ./dev.ps1 verify -Area Engine -Profile Release -Suite Memory
+      - name: Verify command dependencies and publication
+        if: ${{ hashFiles('Engine/compat/command-state/src/lib.rs') != '' }}
+        env:
+          SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
+        run: ./dev.ps1 verify -Area Engine -Profile Release -Suite CommandState
       - name: Verify audio adapters
-        if: ${{ hashFiles('Engine/compat/acphal/src/memory.rs') != '' }}
         env:
           SXNG_LAB_ROOT: ${{ github.workspace }}/.sxng-lab
         run: ./dev.ps1 verify -Area Engine -Profile Release -Suite Audio

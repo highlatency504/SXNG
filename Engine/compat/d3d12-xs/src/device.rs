@@ -5,7 +5,8 @@ use windows::{
         Direct3D::{D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_12_0},
         Direct3D12::{
             D3D12_FEATURE, D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_D3D12_OPTIONS,
-            D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+            D3D12_FEATURE_D3D12_OPTIONS2, D3D12_FEATURE_D3D12_OPTIONS12,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS2, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
             D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_FEATURE_LEVELS,
             D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
             D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM,
@@ -29,7 +30,7 @@ use windows_sys::{
 use super::{
     allocator, command_list, compute, descriptor, fence, frame,
     object::{DEVICE, Header, IUNKNOWN, Vtable, same_interface, unsupported_slots},
-    queue, resource, views,
+    page_pool, queue, resource, samplers, submission, views,
 };
 
 const XBOX_DEVICE11: GUID = GUID::from_u128(0x5405c344_d457_444e_b4dd_2366e45aee39);
@@ -57,12 +58,35 @@ pub(super) struct Device {
     guest: GuestHeader,
     pub(super) host: ID3D12Device,
     enhanced_barriers: OnceLock<bool>,
+    depth_bounds: OnceLock<bool>,
+    pub(super) shading_rate: OnceLock<command_list::shading_rate::Capabilities>,
+    pub(super) pipeline_factory: OnceLock<Result<sxng_pipeline::Factory, i32>>,
     pub(super) frame_clock: frame::FrameClock,
+    pub(super) display_budget: super::display_budget::Pool,
+    pub(super) page_pools: page_pool::Pools,
+    pub(super) presentation: super::presentation::Presentation,
     pub(super) descriptors: descriptor::DescriptorHeaps,
     pub(super) views: views::ViewBook,
+    pub(super) samplers: samplers::SamplerBook,
+    pub(super) commands: submission::Commands,
+    pub(super) bvh: OnceLock<super::bvh::Raytracing>,
 }
 
 impl Device {
+    pub(super) fn supports_depth_bounds(&self) -> bool {
+        *self.depth_bounds.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+            let result = unsafe {
+                self.host.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS2,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            result.is_ok() && options.DepthBoundsTestSupported.as_bool()
+        })
+    }
+
     pub(super) fn supports_enhanced_barriers(&self) -> bool {
         *self.enhanced_barriers.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -81,6 +105,15 @@ impl Device {
 pub(super) struct DeviceRef(*mut Device);
 
 impl DeviceRef {
+    pub(super) unsafe fn acquire(device: *mut Device) -> Option<Self> {
+        let vtable = device.cast::<*const Vtable<160>>();
+        if vtable.is_null() || !vtable.is_aligned() || unsafe { vtable.read() } != &raw const VTABLE
+        {
+            return None;
+        }
+        Some(unsafe { Self::retain(device) })
+    }
+
     pub(super) unsafe fn retain(device: *mut Device) -> Self {
         unsafe { retain(device) };
         Self(device)
@@ -132,6 +165,7 @@ static VTABLE: Vtable<160> = {
     slots[7] = node_count as *const ();
     slots[8] = queue::create as *const ();
     slots[9] = allocator::create as *const ();
+    slots[10] = super::graphics::create_pipeline as *const ();
     slots[11] = compute::create_pipeline as *const ();
     slots[13] = check_feature as *const ();
     slots[14] = descriptor::create_heap as *const ();
@@ -139,20 +173,37 @@ static VTABLE: Vtable<160> = {
     slots[16] = compute::create_root as *const ();
     slots[17] = views::create_cbv as *const ();
     slots[18] = views::create_srv as *const ();
+    slots[70] = views::create_placed_srv as *const ();
     slots[19] = views::create_uav as *const ();
+    slots[20] = views::create_rtv as *const ();
+    slots[21] = views::create_dsv as *const ();
+    slots[22] = samplers::create as *const ();
     slots[23] = descriptor::copy_ranges as *const ();
     slots[24] = descriptor::copy_simple as *const ();
+    slots[25] = super::allocation::resource_info as *const ();
     slots[26] = custom_heap_properties as *const ();
     slots[27] = resource::create_committed as *const ();
     slots[36] = fence::create as *const ();
+    slots[38] = resource::copyable_footprints as *const ();
+    slots[39] = super::query_heap::create as *const ();
+    slots[41] = super::signature::create as *const ();
     slots[37] = removed_reason as *const ();
     slots[43] = adapter_luid as *const ();
     slots[48] = queue::create_x as *const ();
+    slots[57] = compute::precompiled_unavailable as *const ();
+    slots[61] = samplers::create_x as *const ();
+    slots[62] = compute::create_pipeline_x as *const ();
+    slots[67] = compute::precompiled_unavailable as *const ();
     slots[73] = command_list::create_x as *const ();
+    slots[74] = page_pool::register as *const ();
+    slots[75] = page_pool::unregister as *const ();
     slots[78] = frame::set_interval as *const ();
     slots[79] = frame::schedule as *const ();
     slots[80] = frame::wait as *const ();
     slots[81] = frame::statistics as *const ();
+    slots[86] = super::graphics::create_stream as *const ();
+    slots[108] = super::allocation::resource_info2 as *const ();
+    slots[127] = resource::create_committed3 as *const ();
     slots[133] = resource::create_at_address as *const ();
     Vtable(slots)
 };
@@ -229,6 +280,10 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
     }
     let mut out_of_line = [0; 16];
     out_of_line[0] = 1;
+    let commands = match submission::Commands::new(&host) {
+        Ok(commands) => commands,
+        Err(error) => return error,
+    };
     let device = Box::new(Device {
         guest: GuestHeader {
             object: Header::new(&VTABLE),
@@ -237,9 +292,18 @@ pub(super) unsafe fn create(parameters: *const u32, iid: *const GUID, out: Outpu
         },
         host,
         enhanced_barriers: OnceLock::new(),
+        depth_bounds: OnceLock::new(),
+        shading_rate: OnceLock::new(),
+        pipeline_factory: OnceLock::new(),
         frame_clock: frame::FrameClock::default(),
+        display_budget: super::display_budget::Pool::default(),
+        page_pools: page_pool::Pools::default(),
+        presentation: super::presentation::Presentation::default(),
         descriptors: descriptor::DescriptorHeaps::default(),
         views: views::ViewBook::default(),
+        samplers: samplers::SamplerBook::default(),
+        commands,
+        bvh: OnceLock::new(),
     });
     unsafe { out.write(Box::into_raw(device).cast()) };
     S_OK

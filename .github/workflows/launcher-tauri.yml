@@ -1,0 +1,47 @@
+name: Tauri Launcher CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'UI/SXNG.Tauri/**'
+      - 'Engine/**'
+      - 'dev.ps1'
+      - '.github/workflows/launcher-tauri.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'UI/SXNG.Tauri/**'
+      - 'Engine/**'
+      - 'dev.ps1'
+      - '.github/workflows/launcher-tauri.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tauri-launcher-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-launcher:
+    name: Tauri Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: lab
+          path: .sxng-lab
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.15.0'
+      - name: Install pinned frontend package manager
+        run: npm install --global pnpm@10.7.0
+      - name: Verify native launcher and synthetic sessions
+        run: ./UI/SXNG.Tauri/dev.ps1 verify -LabRoot .sxng-lab

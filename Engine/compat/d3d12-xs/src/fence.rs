@@ -1,10 +1,17 @@
-use std::{ffi::c_void, ptr};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
+    },
+};
 
 use windows::{
     Win32::{
         Foundation::HANDLE,
         Graphics::Direct3D12::{
-            D3D12_FENCE_FLAG_NON_MONITORED, D3D12_FENCE_FLAG_SHARED,
+            D3D12_FENCE_FLAG_NON_MONITORED, D3D12_FENCE_FLAG_NONE, D3D12_FENCE_FLAG_SHARED,
             D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER, D3D12_FENCE_FLAGS, ID3D12Fence,
         },
     },
@@ -29,8 +36,65 @@ const HOST_FLAGS: u32 = (D3D12_FENCE_FLAG_SHARED.0
 struct Fence {
     object: Header<24>,
     flags: u32,
-    host: ID3D12Fence,
+    values: Arc<FenceValues>,
     parent: DeviceRef,
+}
+
+pub(super) struct FenceValues {
+    pub gpu: ID3D12Fence,
+    cpu: ID3D12Fence,
+    completion: AtomicU64,
+    pending: AtomicUsize,
+    failed: AtomicI32,
+}
+
+impl FenceValues {
+    pub(super) fn status(&self) -> Result<(), i32> {
+        let error = self.failed.load(Ordering::Acquire);
+        if error == S_OK { Ok(()) } else { Err(error) }
+    }
+
+    pub(super) fn queued(&self) {
+        self.pending.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn retire(&self, result: Result<u64, i32>) {
+        match result {
+            Ok(value) if self.status().is_ok() => self.publish(value),
+            Err(error) => self.fail(error),
+            _ => {}
+        }
+        if self.pending.fetch_sub(1, Ordering::Relaxed) == 1 && self.status().is_ok() {
+            self.publish(unsafe { self.gpu.GetCompletedValue() });
+        }
+    }
+
+    fn publish(&self, value: u64) {
+        self.completion.store(value, Ordering::Release);
+        if unsafe { self.cpu.GetCompletedValue() } != value
+            && let Err(error) = unsafe { self.cpu.Signal(value) }
+        {
+            self.fail(error.code().0);
+        }
+    }
+
+    pub(super) fn fail(&self, error: i32) {
+        if self
+            .failed
+            .compare_exchange(S_OK, error, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.completion.store(u64::MAX, Ordering::Release);
+            let _ = unsafe { self.cpu.Signal(u64::MAX) };
+        }
+    }
+
+    fn signal(&self, value: u64) -> Result<(), i32> {
+        self.status()?;
+        unsafe { self.gpu.Signal(value) }.map_err(|error| error.code().0)?;
+        self.publish(value);
+        self.status()
+    }
 }
 
 const _: () = assert!(std::mem::offset_of!(Fence, object) == 0);
@@ -48,6 +112,7 @@ static VTABLE: Vtable<24> = {
     slots[9] = set_event_on_completion as *const ();
     slots[10] = signal as *const ();
     slots[11] = creation_flags as *const ();
+    slots[12] = completion_address as *const ();
     Vtable(slots)
 };
 
@@ -76,26 +141,37 @@ pub(super) unsafe extern "system" fn create(
         Ok(host) => host,
         Err(error) => return error.code().0,
     };
+    let cpu: ID3D12Fence =
+        match unsafe { (*parent).host.CreateFence(initial, D3D12_FENCE_FLAG_NONE) } {
+            Ok(cpu) => cpu,
+            Err(error) => return error.code().0,
+        };
     let fence = Box::new(Fence {
         object: Header::new(&VTABLE),
         flags,
-        host,
+        values: Arc::new(FenceValues {
+            gpu: host,
+            cpu,
+            completion: AtomicU64::new(initial),
+            pending: AtomicUsize::new(0),
+            failed: AtomicI32::new(S_OK),
+        }),
         parent: unsafe { DeviceRef::retain(parent) },
     });
     unsafe { out.write(Box::into_raw(fence).cast()) };
     S_OK
 }
 
-pub(super) unsafe fn native_for<'a>(
+pub(super) unsafe fn values_for<'a>(
     object: *const c_void,
     device: &DeviceRef,
-) -> Option<&'a ID3D12Fence> {
+) -> Option<&'a Arc<FenceValues>> {
     let vtable = object.cast::<*const Vtable<24>>();
     if vtable.is_null() || !vtable.is_aligned() || unsafe { vtable.read() } != &raw const VTABLE {
         return None;
     }
     let fence = unsafe { &*object.cast::<Fence>() };
-    (fence.parent.as_ptr() == device.as_ptr()).then_some(&fence.host)
+    (fence.parent.as_ptr() == device.as_ptr()).then_some(&fence.values)
 }
 
 unsafe extern "system" fn query(this: *mut Fence, iid: *const GUID, out: *mut *mut c_void) -> i32 {
@@ -132,7 +208,8 @@ unsafe extern "system" fn set_name(this: *const Fence, name: *const u16) -> i32 
     if name.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { (*this).host.SetName(PCWSTR(name)) }.map_or_else(|error| error.code().0, |()| S_OK)
+    let fence = unsafe { &*this };
+    unsafe { fence.values.gpu.SetName(PCWSTR(name)) }.map_or_else(|error| error.code().0, |()| S_OK)
 }
 
 unsafe extern "system" fn get_device(
@@ -144,7 +221,12 @@ unsafe extern "system" fn get_device(
 }
 
 unsafe extern "system" fn completed_value(this: *const Fence) -> u64 {
-    unsafe { (*this).host.GetCompletedValue() }
+    let fence = unsafe { &*this };
+    let device = unsafe { &*fence.parent.as_ptr() };
+    if device.commands.lock().is_err() || fence.values.status().is_err() {
+        return u64::MAX;
+    }
+    unsafe { fence.values.cpu.GetCompletedValue() }
 }
 
 unsafe extern "system" fn set_event_on_completion(
@@ -152,14 +234,36 @@ unsafe extern "system" fn set_event_on_completion(
     value: u64,
     event: HANDLE,
 ) -> i32 {
-    unsafe { (*this).host.SetEventOnCompletion(value, event) }
-        .map_or_else(|error| error.code().0, |()| S_OK)
+    let fence = unsafe { &*this };
+    let device = unsafe { &*fence.parent.as_ptr() };
+    if let Err(error) = device.commands.lock() {
+        return error;
+    }
+    if let Err(error) = fence.values.status() {
+        return error;
+    }
+    match unsafe { fence.values.cpu.SetEventOnCompletion(value, event) } {
+        Ok(()) => fence.values.status().err().unwrap_or(S_OK),
+        Err(error) => error.code().0,
+    }
 }
 
 unsafe extern "system" fn signal(this: *const Fence, value: u64) -> i32 {
-    unsafe { (*this).host.Signal(value) }.map_or_else(|error| error.code().0, |()| S_OK)
+    let fence = unsafe { &*this };
+    let commands = &unsafe { &*fence.parent.as_ptr() }.commands;
+    let result = match commands.lock() {
+        Ok(_runtime) => fence.values.signal(value),
+        Err(error) => Err(error),
+    };
+    commands.wake();
+    result.err().unwrap_or(S_OK)
 }
 
 unsafe extern "system" fn creation_flags(this: *const Fence) -> u32 {
     unsafe { (*this).flags }
+}
+
+unsafe extern "system" fn completion_address(this: *const Fence) -> u64 {
+    let fence = unsafe { &*this };
+    fence.values.completion.as_ptr().addr() as u64
 }

@@ -1,28 +1,30 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+mod allocation_hooks;
+mod budget;
 mod graphics;
+mod host;
 mod mapping;
 mod physical;
+mod statistics;
+mod virtual_allocations;
 
 use std::{
     alloc::{Layout, alloc, dealloc},
     collections::HashMap,
     ffi::c_void,
     ptr,
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{LazyLock, Mutex},
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-        ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+        ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
+        ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
     },
-    System::{
-        LibraryLoader::{GetModuleHandleW, GetProcAddress},
-        Memory::{
-            MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY,
-            PAGE_READWRITE, VirtualAlloc, VirtualQuery,
-        },
+    System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS,
+        PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
     },
 };
 
@@ -43,7 +45,6 @@ const _: () = assert!(size_of::<MemoryQuery>() == 64);
 
 static CPU_ALLOCATIONS: LazyLock<Mutex<HashMap<usize, Layout>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static TITLE_HAS_ALLOCATION_HOOKS: OnceLock<bool> = OnceLock::new();
 
 fn error<T: Default>(code: u32) -> T {
     unsafe { SetLastError(code) };
@@ -52,6 +53,12 @@ fn error<T: Default>(code: u32) -> T {
 
 #[unsafe(export_name = "XMemAllocDefault")]
 pub extern "system" fn alloc_default(size: usize, attributes: u64) -> *mut c_void {
+    if size == 0 {
+        return error(ERROR_INVALID_PARAMETER);
+    }
+    if let Some(large) = allocation_hooks::default_graphics_pages(attributes) {
+        return graphics::allocate_default_graphics(size, large);
+    }
     let exponent = (attributes & ALIGNMENT_MASK) >> ALIGNMENT_SHIFT;
     if attributes & !ALIGNMENT_MASK != 0 || exponent == 1 || exponent > MAX_ALIGNMENT_EXPONENT {
         return error(ERROR_NOT_SUPPORTED);
@@ -59,9 +66,6 @@ pub extern "system" fn alloc_default(size: usize, attributes: u64) -> *mut c_voi
     let Ok(layout) = Layout::from_size_align(size, 1 << exponent.max(4)) else {
         return error(ERROR_INVALID_PARAMETER);
     };
-    if size == 0 {
-        return error(ERROR_INVALID_PARAMETER);
-    }
     let mut allocations = CPU_ALLOCATIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -87,34 +91,30 @@ pub extern "system" fn free_default(address: *mut c_void, _: u64) {
         .remove(&(address as usize));
     if let Some(layout) = layout {
         unsafe { dealloc(address.cast(), layout) };
-    } else {
-        error::<()>(ERROR_INVALID_ADDRESS);
+    } else if let Err(code) = virtual_allocations::release_default_graphics(address.addr()) {
+        error::<()>(code);
     }
-}
-
-fn title_has_allocation_hooks() -> bool {
-    *TITLE_HAS_ALLOCATION_HOOKS.get_or_init(|| {
-        let module = unsafe { GetModuleHandleW(ptr::null()) };
-        !module.is_null()
-            && unsafe { GetProcAddress(module, c"__XMemAllocationHooks__".as_ptr().cast()) }
-                .is_some()
-    })
 }
 
 #[unsafe(export_name = "XMemAlloc")]
 pub extern "system" fn alloc_for_title(size: usize, attributes: u64) -> *mut c_void {
-    if title_has_allocation_hooks() {
-        return error(ERROR_NOT_SUPPORTED);
+    match allocation_hooks::hooks() {
+        Ok(Some(hooks)) => unsafe { (hooks.allocate)(size, attributes) },
+        Ok(None) => alloc_default(size, attributes),
+        Err(_) => error(ERROR_INVALID_PARAMETER),
     }
-    alloc_default(size, attributes)
 }
 
 #[unsafe(export_name = "XMemFree")]
-pub extern "system" fn free_for_title(address: *mut c_void, attributes: u64) {
-    if title_has_allocation_hooks() {
-        return error(ERROR_NOT_SUPPORTED);
+unsafe extern "system" fn free_for_title(address: *mut c_void, attributes: u64) {
+    if address.is_null() {
+        return;
     }
-    free_default(address, attributes);
+    match allocation_hooks::hooks() {
+        Ok(Some(hooks)) => unsafe { (hooks.free)(address, attributes) },
+        Ok(None) => free_default(address, attributes),
+        Err(_) => error(ERROR_INVALID_PARAMETER),
+    }
 }
 
 #[unsafe(export_name = "XMemVirtualAlloc")]
@@ -140,7 +140,14 @@ pub extern "system" fn virtual_alloc(
     {
         return error(ERROR_NOT_SUPPORTED);
     }
-    unsafe { VirtualAlloc(ptr::null(), size, kind, protection) }
+    let address = unsafe { VirtualAlloc(ptr::null(), size, kind, protection) };
+    if !address.is_null()
+        && let Err(code) = virtual_allocations::register(address.addr(), size, false, false)
+    {
+        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        return error(code);
+    }
+    address
 }
 
 #[unsafe(export_name = "XMemIsToolsMemAvailable")]
@@ -211,14 +218,4 @@ unsafe extern "system" fn map_scattered_physical_pages(
         Ok(()) => 1,
         Err(code) => error(code),
     }
-}
-
-#[unsafe(export_name = "XMemGetWorkingSetStatistics")]
-pub extern "system" fn working_set_statistics(_: u32, _: *mut c_void) -> i32 {
-    error(ERROR_NOT_SUPPORTED)
-}
-
-#[unsafe(export_name = "XMemTransferMemory")]
-pub extern "system" fn transfer_memory(_: u32, _: usize) -> i32 {
-    error(ERROR_NOT_SUPPORTED)
 }

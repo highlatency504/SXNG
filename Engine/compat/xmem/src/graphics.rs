@@ -8,9 +8,9 @@ use windows_sys::Win32::{
     System::{
         Memory::{
             MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0,
-            MEM_EXTENDED_PARAMETER_1, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+            MEM_EXTENDED_PARAMETER_1, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
             MEM_RESERVE_PLACEHOLDER, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
-            PAGE_READONLY, PAGE_READWRITE, VirtualAlloc2,
+            PAGE_READONLY, PAGE_READWRITE, VirtualAlloc2, VirtualFree,
         },
         SystemInformation::{GetSystemInfo, SYSTEM_INFO},
     },
@@ -69,6 +69,29 @@ pub(super) fn allocate(
     kind: u32,
     flags: u64,
     protection: u32,
+) -> *mut c_void {
+    allocate_with_owner(base, size, kind, flags, protection, false)
+}
+
+pub(super) fn allocate_default_graphics(size: usize, large: bool) -> *mut c_void {
+    let kind = MEM_RESERVE | MEM_COMMIT | if large { XBOX_LARGE_PAGES } else { 0 };
+    allocate_with_owner(
+        ptr::null_mut(),
+        size,
+        kind,
+        SHARED_GRAPHICS | WRITE_COMBINED_HEAP,
+        PAGE_READWRITE,
+        true,
+    )
+}
+
+fn allocate_with_owner(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protection: u32,
+    default_allocator: bool,
 ) -> *mut c_void {
     let reserve_and_commit = MEM_RESERVE | MEM_COMMIT;
     let page_options = kind & XBOX_PAGE_OPTIONS;
@@ -163,8 +186,17 @@ pub(super) fn allocate(
             1,
         )
     };
-    if placeholder && !address.is_null() {
-        super::physical::register_reservation(address.addr(), size);
+    if !address.is_null() {
+        let registered = if placeholder {
+            super::physical::register_reservation(address.addr(), size)
+        } else {
+            let shared = flags & SHARED_GRAPHICS == SHARED_GRAPHICS;
+            super::virtual_allocations::register(address.addr(), size, shared, default_allocator)
+        };
+        if let Err(code) = registered {
+            unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+            return super::error(code);
+        }
     }
     address
 }

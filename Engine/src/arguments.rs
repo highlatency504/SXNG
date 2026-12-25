@@ -4,6 +4,9 @@ pub(crate) enum Command {
     Inspect {
         image: PathBuf,
     },
+    Link {
+        image: PathBuf,
+    },
     Session {
         image: PathBuf,
         installation: Installation,
@@ -24,6 +27,7 @@ pub(crate) struct Installation {
     pub(crate) data_dir: PathBuf,
     pub(crate) id: String,
     pub(crate) settings: Vec<String>,
+    pub(crate) input_profile: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -32,6 +36,7 @@ struct Options {
     data_dir: Option<PathBuf>,
     installation: Option<String>,
     settings: Vec<String>,
+    input_profile: Option<PathBuf>,
     trace: bool,
 }
 
@@ -42,6 +47,7 @@ impl Command {
         let options = Options::parse(arguments)?;
         match operation.to_str()? {
             "inspect" if options.is_empty() => Some(Self::Inspect { image }),
+            "link" if options.is_empty() => Some(Self::Link { image }),
             "session" if options.state_dir.is_none() && !options.trace => Some(Self::Session {
                 image,
                 installation: options.installation()?,
@@ -77,6 +83,10 @@ impl Options {
                     &mut options.installation,
                     arguments.next()?.into_string().ok()?,
                 )?,
+                "--input-profile" => assign(
+                    &mut options.input_profile,
+                    filled(arguments.next()?)?.into(),
+                )?,
                 _ => return None,
             }
         }
@@ -88,12 +98,15 @@ impl Options {
             && self.data_dir.is_none()
             && self.installation.is_none()
             && self.settings.is_empty()
+            && self.input_profile.is_none()
             && !self.trace
     }
 
     fn directory(self) -> Option<PathBuf> {
-        let exclusive =
-            self.data_dir.is_none() && self.installation.is_none() && self.settings.is_empty();
+        let exclusive = self.data_dir.is_none()
+            && self.installation.is_none()
+            && self.settings.is_empty()
+            && self.input_profile.is_none();
         self.state_dir.filter(|_| exclusive)
     }
 
@@ -102,6 +115,7 @@ impl Options {
             data_dir: self.data_dir?,
             id: self.installation?,
             settings: self.settings,
+            input_profile: self.input_profile,
         })
     }
 }

@@ -1,6 +1,6 @@
 # PE inspection
 
-`sxng-runner inspect <image>` opens the image read-only and writes UTF-8 JSON to standard output. WinUI consumes the same contract with a 15-second deadline. Inspection never executes the image.
+`sxng-runner inspect <image>` opens the image read-only and writes UTF-8 JSON to standard output. The launcher consumes the same contract with a 15-second deadline. Inspection never executes the image.
 
 | Exit code | Result |
 | --- | --- |
