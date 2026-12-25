@@ -6,8 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 use sxng_launcher_core::{
-    CacheMode, Library, Preferences, Runner, Session, SessionPhase, SessionSupervisor,
-    TitleProfile, TitleProfiles, load_preferences, save_preferences,
+    BASE_PRESET, CacheMode, ControlSettings, FolderStore, KeyTarget, Library, PadButton,
+    Preferences, PresetAction, Presets, Runner, Session, SessionPhase, SessionSupervisor,
+    StickCurve, TitleProfile, TitleProfiles, launch_profile, load_preferences, save_preferences,
+    system_info,
 };
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -209,9 +211,335 @@ fn existing_preferences_round_trip() {
     assert!(!prefs.use_glass);
     assert!(!prefs.animations);
     assert_eq!(prefs.startup_page, 1);
+    assert_eq!(prefs.library_view, "grid");
+    assert_eq!(prefs.library_sort, "recent");
+    assert!(!prefs.controller_on_connect);
     prefs.language = "es".into();
+    prefs.library_view = "list".into();
+    prefs.library_sort = "playtime".into();
+    prefs.controller_on_connect = true;
     assert_eq!(save_preferences(&fixture.0, prefs.clone()).unwrap(), prefs);
     assert_eq!(load_preferences(&fixture.0).unwrap(), prefs);
+    assert_eq!(prefs.button_prompts, "auto");
+    assert_eq!(prefs.interface_scale, 100);
+    assert!(prefs.ambient_artwork);
+    assert!(!prefs.minimize_on_launch);
+    prefs.library_view = "unknown".into();
+    prefs.library_sort = "unknown".into();
+    prefs.button_prompts = "unknown".into();
+    prefs.interface_scale = 900;
+    let normalized = save_preferences(&fixture.0, prefs).unwrap();
+    assert_eq!(normalized.button_prompts, "auto");
+    assert_eq!(normalized.interface_scale, 130);
+    assert_eq!(normalized.library_view, "grid");
+    assert_eq!(normalized.library_sort, "recent");
+}
+
+#[test]
+fn removed_installations_recover_their_identity() {
+    let fixture = Fixture::new();
+    let root = fixture.join("data");
+    let library = Library::new(&root);
+    let first = fixture.exe("first.exe");
+    let second = fixture.exe("second.exe");
+    let removed = library.import(&first).unwrap().imported.remove(0);
+    let kept = library.import(&second).unwrap().imported.remove(0);
+    let profile = TitleProfile {
+        cache_mode: Some(CacheMode::Off),
+        session_timeout_ms: None,
+    };
+    let profiles = TitleProfiles::new(&root);
+    profiles.save(removed.id, profile.clone()).unwrap();
+    let remaining = library.remove(removed.id).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, kept.id);
+    assert!(library.get(removed.id).is_err());
+    assert!(library.remove(removed.id).is_err());
+    assert!(first.is_file());
+    let restored = Library::new(&root).import(&first).unwrap();
+    assert_eq!(restored.added, 1);
+    assert_eq!(restored.imported[0].id, removed.id);
+    assert_eq!(restored.imported[0].imported_at, removed.imported_at);
+    assert_eq!(profiles.get(removed.id).unwrap(), profile);
+    let document = fixture.join("data/launcher-removed.json");
+    let unsupported = r#"{"schemaVersion":2,"installations":[]}"#;
+    fs::write(&document, unsupported).unwrap();
+    assert!(library.remove(kept.id).is_err());
+    assert_eq!(library.list().unwrap().len(), 2);
+    assert_eq!(fs::read_to_string(&document).unwrap(), unsupported);
+}
+
+#[test]
+fn control_presets_are_shared_between_titles() {
+    let fixture = Fixture::new();
+    let root = fixture.join("data");
+    let library = Library::new(&root);
+    let first = library
+        .import(&fixture.exe("first.exe"))
+        .unwrap()
+        .imported
+        .remove(0)
+        .id;
+    let second = library
+        .import(&fixture.exe("second.exe"))
+        .unwrap()
+        .imported
+        .remove(0)
+        .id;
+    let store = Presets::<ControlSettings>::new(&root);
+    let initial = store.apply(PresetAction::List).unwrap();
+    assert!(!fixture.join("data/launcher-control-presets.json").exists());
+    assert_eq!(initial.default_preset, BASE_PRESET);
+    assert_eq!(initial.for_installation(first), ControlSettings::default());
+
+    let mut racing = ControlSettings::default();
+    racing.buttons.insert(PadButton::A, Some(PadButton::X));
+    racing.buttons.insert(PadButton::X, Some(PadButton::A));
+    racing
+        .keys
+        .insert(KeyTarget::MoveUp, Some("ArrowUp".into()));
+    racing.keys.insert(KeyTarget::Up, None);
+    racing.left_stick.curve = StickCurve::Precise;
+    racing.left_stick.dead_zone = 4;
+    racing.vibration.triggers = 40;
+    let create = |name: &str| PresetAction::Create {
+        name: name.into(),
+        settings: Some(racing.clone()),
+    };
+    let state = store.apply(create("  Racing ")).unwrap();
+    let id = state.presets[1].id;
+    assert_eq!(state.presets[1].name, "Racing");
+    let state = store.apply(create("racing")).unwrap();
+    let copy = state.presets[2].id;
+    assert_eq!(state.presets[2].name, "racing 2");
+    assert!(
+        store
+            .apply(PresetAction::Rename {
+                id: copy,
+                name: "RACING".into()
+            })
+            .is_err()
+    );
+    assert!(store.apply(create(" ")).is_err());
+    assert!(store.apply(create(&"n".repeat(41))).is_err());
+
+    store
+        .apply(PresetAction::Assign {
+            installation: first,
+            id: Some(id),
+        })
+        .unwrap();
+    let state = Presets::<ControlSettings>::new(&root).load().unwrap();
+    assert_eq!(state.for_installation(first), racing);
+    assert_eq!(state.for_installation(second), ControlSettings::default());
+
+    let mut invalid = racing.clone();
+    invalid.right_stick.dead_zone = 90;
+    assert!(
+        store
+            .apply(PresetAction::Update {
+                id,
+                settings: invalid
+            })
+            .is_err()
+    );
+    let mut invalid = racing.clone();
+    invalid.keys.insert(KeyTarget::A, Some("Key A".into()));
+    assert!(
+        store
+            .apply(PresetAction::Update {
+                id,
+                settings: invalid
+            })
+            .is_err()
+    );
+    assert_eq!(store.load().unwrap(), state);
+
+    assert!(
+        store
+            .apply(PresetAction::Remove { id: BASE_PRESET })
+            .is_err()
+    );
+    assert!(
+        store
+            .apply(PresetAction::Rename {
+                id: BASE_PRESET,
+                name: "Mine".into()
+            })
+            .is_err()
+    );
+    store.apply(PresetAction::SetDefault { id }).unwrap();
+    assert_eq!(store.load().unwrap().for_installation(second), racing);
+    let state = store.apply(PresetAction::Remove { id }).unwrap();
+    assert_eq!(state.default_preset, BASE_PRESET);
+    assert!(state.assignments.is_empty());
+    assert!(
+        store
+            .apply(PresetAction::Assign {
+                installation: first,
+                id: Some(id)
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn presets_travel_as_files() {
+    let fixture = Fixture::new();
+    let source = Presets::<ControlSettings>::new(fixture.join("source"));
+    let mut settings = ControlSettings::default();
+    settings.mouse.sensitivity = 180;
+    let state = source
+        .apply(PresetAction::Create {
+            name: "Shooter".into(),
+            settings: Some(settings.clone()),
+        })
+        .unwrap();
+    let file = fixture.join("shooter.json");
+    source.export(state.presets[1].id, &file).unwrap();
+    assert!(
+        source
+            .export(state.presets[1].id, &fixture.join("missing/file.json"))
+            .is_err()
+    );
+
+    let target = Presets::<ControlSettings>::new(fixture.join("target"));
+    target.import(&file).unwrap();
+    let state = target.import(&file).unwrap();
+    assert_eq!(state.presets[1].name, "Shooter");
+    assert_eq!(state.presets[2].name, "Shooter 2");
+    assert_ne!(state.presets[1].id, state.presets[2].id);
+    assert_eq!(state.presets[2].settings, settings);
+    assert!(
+        Presets::<TitleProfile>::new(fixture.join("target"))
+            .import(&file)
+            .is_err()
+    );
+
+    let partial = fixture.join("partial.json");
+    fs::write(&partial, r#"{"format":"sxng-control-preset","version":1,"name":"Partial","settings":{"swapSticks":true}}"#).unwrap();
+    let state = target.import(&partial).unwrap();
+    let imported = &state.presets.last().unwrap().settings;
+    assert!(imported.swap_sticks);
+    assert_eq!(imported.left_stick, ControlSettings::default().left_stick);
+
+    let before = target.load().unwrap();
+    for content in [
+        r#"{"format":"sxng-control-preset","version":2,"name":"Newer","settings":{}}"#.to_owned(),
+        r#"{"format":"sxng-control-preset","version":1,"name":"Extra","settings":{"unknown":1}}"#.to_owned(),
+        r#"{"format":"sxng-control-preset","version":1,"name":"Range","settings":{"mouse":{"sensitivity":9000}}}"#.to_owned(),
+        "not json".to_owned(),
+        " ".repeat(65 * 1024),
+    ] {
+        let rejected = fixture.join("rejected.json");
+        fs::write(&rejected, content).unwrap();
+        assert!(target.import(&rejected).is_err());
+    }
+    assert_eq!(target.load().unwrap(), before);
+}
+
+#[test]
+fn launch_profiles_combine_title_and_engine_presets() {
+    let fixture = Fixture::new();
+    let root = fixture.join("data");
+    let game = Library::new(&root)
+        .import(&fixture.exe("first.exe"))
+        .unwrap()
+        .imported
+        .remove(0)
+        .id;
+    let presets = Presets::<TitleProfile>::new(&root);
+    assert_eq!(
+        launch_profile(&root, game).unwrap(),
+        TitleProfile::default()
+    );
+    let profile = |cache_mode, session_timeout_ms| TitleProfile {
+        cache_mode,
+        session_timeout_ms,
+    };
+    presets
+        .apply(PresetAction::Update {
+            id: BASE_PRESET,
+            settings: profile(None, Some(90_000)),
+        })
+        .unwrap();
+    assert_eq!(
+        launch_profile(&root, game).unwrap(),
+        profile(None, Some(90_000))
+    );
+    let state = presets
+        .apply(PresetAction::Create {
+            name: "Long".into(),
+            settings: Some(profile(Some(CacheMode::ReadOnly), Some(300_000))),
+        })
+        .unwrap();
+    presets
+        .apply(PresetAction::Assign {
+            installation: game,
+            id: Some(state.presets[1].id),
+        })
+        .unwrap();
+    TitleProfiles::new(&root)
+        .save(game, profile(Some(CacheMode::Off), None))
+        .unwrap();
+    assert_eq!(
+        launch_profile(&root, game).unwrap(),
+        profile(Some(CacheMode::Off), Some(300_000))
+    );
+    assert!(
+        presets
+            .apply(PresetAction::Update {
+                id: BASE_PRESET,
+                settings: profile(None, Some(1))
+            })
+            .is_err()
+    );
+
+    let document = fixture.join("data/launcher-engine-presets.json");
+    let unsupported = r#"{"schemaVersion":9,"defaultPreset":"00000000-0000-0000-0000-000000000001","presets":[],"assignments":{}}"#;
+    fs::write(&document, unsupported).unwrap();
+    assert!(launch_profile(&root, game).is_err());
+    assert!(
+        presets
+            .apply(PresetAction::Remove { id: BASE_PRESET })
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&document).unwrap(), unsupported);
+}
+
+#[test]
+fn library_folders_find_new_titles_only() {
+    let fixture = Fixture::new();
+    let root = fixture.join("data");
+    let shelf = fixture.join("shelf");
+    let library = Library::new(&root);
+    let store = FolderStore::new(&root);
+    for title in ["one", "two"] {
+        fixture.exe(&format!("shelf/{title}/bin/synthetic.exe"));
+        manifest(&shelf.join(title), title);
+    }
+    assert!(store.add(&fixture.join("absent")).is_err());
+    store.add(&shelf).unwrap();
+    assert_eq!(store.add(&shelf).unwrap().folders.len(), 1);
+    assert!(!store.load().unwrap().scan_on_start);
+    assert!(store.set_scan_on_start(true).unwrap().scan_on_start);
+    let scan = store.scan().unwrap();
+    assert_eq!(scan.library.added, 2);
+    assert!(scan.missing.is_empty());
+
+    library.remove(scan.library.games[0].id).unwrap();
+    fixture.exe("shelf/three/bin/synthetic.exe");
+    manifest(&shelf.join("three"), "three");
+    let scan = store.scan().unwrap();
+    assert_eq!(scan.library.added, 1);
+    assert_eq!(library.list().unwrap().len(), 2);
+
+    fs::rename(&shelf, fixture.join("moved")).unwrap();
+    let scan = store.scan().unwrap();
+    assert_eq!(scan.library.added, 0);
+    assert_eq!(scan.missing.len(), 1);
+    assert_eq!(library.list().unwrap().len(), 2);
+    assert!(store.remove(&shelf).unwrap().folders.is_empty());
 }
 
 fn terminal(supervisor: &SessionSupervisor, id: impl std::fmt::Display) -> Session {
@@ -316,4 +644,91 @@ fn missing_runner_is_reported() {
     let supervisor = SessionSupervisor::new(fixture.join("data"), runner).unwrap();
     assert!(supervisor.start(game).is_err());
     assert!(supervisor.snapshot().is_empty());
+}
+
+fn completed_session(id: &str, installation: &str, started: &str, ended: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","installationId":"{installation}","title":"Synthetic","startedAt":"{started}","endedAt":"{ended}","phase":"completed","detail":null,"guestExitCode":0}}"#
+    )
+}
+
+#[test]
+fn activity_survives_a_cleared_history() {
+    let fixture = Fixture::new();
+    let root = fixture.join("data");
+    fs::create_dir(&root).unwrap();
+    let installation = "4bf598c3-d530-412c-a3f0-a54bb5bc8d43";
+    fs::write(
+        root.join("launcher-sessions.json"),
+        format!(
+            "[{},{}]",
+            completed_session(
+                "6a0f6a3e-1d5c-4a53-9f0b-0c1f8a6f0002",
+                installation,
+                "2026-01-02T10:00:00.000+00:00",
+                "2026-01-02T10:30:00.000+00:00"
+            ),
+            completed_session(
+                "6a0f6a3e-1d5c-4a53-9f0b-0c1f8a6f0001",
+                installation,
+                "2026-01-01T10:00:00.000+00:00",
+                "2026-01-01T10:01:30.000+00:00"
+            )
+        ),
+    )
+    .unwrap();
+    let runner = Runner::new(PathBuf::from(env::var_os("SXNG_TEST_RUNNER").unwrap()));
+    let supervisor = SessionSupervisor::new(root.clone(), runner.clone()).unwrap();
+    assert_eq!(supervisor.storage_error(), None);
+    assert_eq!(supervisor.snapshot().len(), 2);
+    let seeded = supervisor.activity();
+    let entry = &seeded[&installation.parse().unwrap()];
+    assert_eq!(entry.sessions, 2);
+    assert_eq!(entry.total_seconds, 1890);
+    assert_eq!(entry.last_started_at, "2026-01-02T10:00:00.000+00:00");
+    let library = Library::new(&root);
+    let game = library
+        .import(&fixture.exe("hold.exe"))
+        .unwrap()
+        .imported
+        .remove(0);
+    let started = supervisor.start(game.clone()).unwrap();
+    assert_eq!(supervisor.active_installation(), Some(game.id));
+    assert!(supervisor.clear_history().is_err());
+    supervisor.cancel(started.id).unwrap();
+    terminal(&supervisor, started.id);
+    assert_eq!(supervisor.active_installation(), None);
+    assert_eq!(supervisor.activity()[&game.id].sessions, 1);
+    supervisor.clear_history().unwrap();
+    assert!(supervisor.snapshot().is_empty());
+    let totals = supervisor.activity();
+    assert_eq!(totals.len(), 2);
+    drop(supervisor);
+    let reopened = SessionSupervisor::new(root, runner).unwrap();
+    assert!(reopened.snapshot().is_empty());
+    assert_eq!(reopened.activity(), totals);
+}
+
+#[test]
+fn system_report_describes_the_host() {
+    let fixture = Fixture::new();
+    let missing = fixture.join("missing-runner.exe");
+    let report = system_info(
+        &fixture.join("not-created/data"),
+        &Runner::new(missing.clone()),
+    );
+    assert!(!report.runner.available);
+    assert_eq!(report.runner.path, missing);
+    assert_eq!(report.runner.modified_at, None);
+    assert!(report.logical_processors > 0);
+    assert!(report.memory_available_bytes.unwrap() <= report.memory_bytes.unwrap());
+    assert!(report.storage_free_bytes.unwrap() <= report.storage_total_bytes.unwrap());
+    assert!(report.windows.is_some());
+    assert!(!fixture.join("not-created").exists());
+    assert!(
+        report
+            .adapters
+            .iter()
+            .all(|adapter| !adapter.name.is_empty())
+    );
 }
