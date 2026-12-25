@@ -29,6 +29,7 @@ QUEUE_PRESENT_SLOT = 32
 DEVICE_GRAPHICS_PIPELINE_SLOT = 10
 GRAPHICS_PIPELINE_DESC_BYTES = 656
 REQUIRE_FRAME = False
+REQUIRE_VRS = False
 PATTERN_SHADER = b"""
 RWTexture2D<unorm float4> target : register(u0);
 
@@ -73,6 +74,13 @@ float4 main(uint id : SV_VertexID) : SV_Position
 PIXEL_SHADER = b"""
 cbuffer Tint : register(b0) { float4 color; }
 float4 main() : SV_Target0 { return color; }
+"""
+
+POSITION_SHADER = b"""
+float4 main(float4 position : SV_Position) : SV_Target0
+{
+    return float4(position.xy * (4.0 / 255.0), 0, 1);
+}
 """
 
 
@@ -549,9 +557,34 @@ class FirstFrame(views.DescriptorCompute):
         vertex = views.compile_shader(VERTEX_SHADER, b"vs_5_1")
         pixel = views.compile_shader(PIXEL_SHADER, b"ps_5_1")
         desc = triangle_description(root, vertex, pixel)
-        self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root, split=True)
+        self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root, split=True, rates=(0,))
 
-    def draw_triangle(self, slot, request, root, *, topology=True, split=False):
+    def frame_f15_shading_rate_changes_pixel_frequency(self):
+        if not REQUIRE_VRS:
+            self.skipTest("requires a variable-rate shading adapter")
+        root = self.root_signature((((2, 1, 0),),))
+        vertex = views.compile_shader(VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(POSITION_SHADER, b"ps_5_1")
+        desc = triangle_description(root, vertex, pixel)
+        baseline = self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root,
+                                      rates=(0,), read_positions=True)
+        coarse = self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root,
+                                    rates=(5,), split=True, read_positions=True)
+        restored = self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root,
+                                      rates=(5, 0), split=True, read_positions=True)
+        self.assertEqual(restored, baseline)
+        for y in range(12, 16, 2):
+            for x in range(20, 26, 2):
+                precise = {baseline[row][column * 4:column * 4 + 4]
+                           for row in (y, y + 1) for column in (x, x + 1)}
+                reduced = {coarse[row][column * 4:column * 4 + 4]
+                           for row in (y, y + 1) for column in (x, x + 1)}
+                self.assertEqual(precise, {bytes((4 * col + 2, 4 * row + 2, 0, 255))
+                                           for row in (y, y + 1) for col in (x, x + 1)})
+                self.assertEqual(len(reduced), 1)
+                self.assertEqual(next(iter(reduced))[2:], bytes((0, 255)))
+
+    def draw_triangle(self, slot, request, root, *, topology=True, split=False, rates=(), read_positions=False):
         device = self.device
         create = method(device, slot, HR, PTR, PTR, c.POINTER(PTR))
         pipeline = PTR(1)
@@ -589,6 +622,9 @@ class FirstFrame(views.DescriptorCompute):
         method(commands, 21, None, U32, PTR)(
             commands, 1, c.byref(Viewport(0, 0, WIDTH, HEIGHT, 0, 1)))
         method(commands, 22, None, U32, PTR)(commands, 1, c.byref(views.Rect(18, 9, 47, 30)))
+        for rate in rates:
+            combiners = (U32 * 2)(0, 0) if len(rates) == 1 else None
+            method(commands, 126, None, U32, PTR)(commands, rate, combiners)
         if split:
             guest = GuestMemory(self, private=True)
             write = method(commands, 72, None, U64, U64, U32, U32)
@@ -604,6 +640,8 @@ class FirstFrame(views.DescriptorCompute):
         self.drop(target)
         self.submit(1)
         self.finish(1)
+        if read_positions:
+            return self.rows(readback)
         red, blue = bytes((255, 0, 0, 255)), bytes((0, 0, 255, 255))
         expected = [
             b"".join(red if 18 <= x < 47 and 9 <= y < 30 and 24 * (x + .5 - 16) + 32 * (y + .5 - 8) < 768
@@ -626,13 +664,15 @@ class Report(unittest.TextTestResult):
 
 
 def main():
-    global REQUIRE_FRAME
+    global REQUIRE_FRAME, REQUIRE_VRS
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("--require-frame", action="store_true")
+    parser.add_argument("--require-vrs", action="store_true")
     arguments = parser.parse_args()
     views.DIRECTORY = arguments.directory.resolve(strict=True)
     REQUIRE_FRAME = arguments.require_frame
+    REQUIRE_VRS = arguments.require_vrs
     loader = unittest.TestLoader()
     loader.testMethodPrefix = "frame_"
     runner = unittest.TextTestRunner(verbosity=2, resultclass=Report)

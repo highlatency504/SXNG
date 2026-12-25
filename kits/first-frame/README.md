@@ -9,6 +9,7 @@ Build the product engine in Release with the presentation module and pass its ou
 ```powershell
 python -B kits/first-frame/check.py $release
 python -B kits/first-frame/check.py $release --require-frame
+python -B kits/first-frame/check.py $release --require-frame --require-vrs
 ```
 
 The default run passes when every available phase passes and lists each pending phase with the entry point that raised the unsupported-slot diagnostic `0xE0535801`. With `--require-frame`, a pending phase fails the run. Use it to accept the integrated first frame.
@@ -24,7 +25,7 @@ The kit reuses the device, resource, descriptor and command helpers of [`kits/co
 | F03 | The presentation module creates a hidden window in the same process as the adapter. | Creation, the window handle and destruction succeed. |
 | F04 | The guest direct queue clears both halves of a texture, submits the list with an origin token and presents one full-surface 72-byte plane. | Every captured window RGB pixel matches the expected two-color result after the guest releases the source. Missing plane pointers and unsupported plane counts return explicit errors. |
 | F05 | The guest device creates a graphics pipeline from a legacy description and a console-numbered stream, binds an RTV and a shader-visible tint buffer, and draws a clipped triangle with synthetic DirectX bytecode. | Both pipelines match the expected color of every pixel after the fence. The guest releases the pipeline, RTV heap and target before retirement. An empty description fails with a cleared output. |
-| F06 | The direct list records a completion write and a 64-bit value wait between raster setup and the triangle draw. | The color of every pixel after the fence matches F05 without rebinding guest state. |
+| F06 | The direct list sets native 1×1 shading, then records a completion write and a 64-bit value wait between raster setup and the triangle draw. | The color of every pixel after the fence matches F05 without rebinding guest state. |
 | F07 | A value wait separates the two fills in F04. A second CPU thread calls `PresentX` while the suffix is blocked. | Presentation and the guest fence stay pending until the CPU releases the wait. The displayed pixels then match F04. |
 | F08 | A compute shader writes the F01 pattern. Grouped texture barriers transition the surface to a render target, then through compute-accessible generic read to a copy source. | A rectangle drawn between the barriers replaces the expected pixels. Every pixel outside that rectangle retains the shader's output. A malformed group is rejected before recording. |
 | F09 | A global group and a whole-buffer group separate two GPU copies to the same destination. | Readback contains the second copy byte for byte. A buffer barrier with a partial range reports a diagnostic. |
@@ -33,5 +34,6 @@ The kit reuses the device, resource, descriptor and command helpers of [`kits/co
 | F12 | The guest writes a typed R32_UINT texture through a UAV. The addressed texture uses guest storage layout `0x102` and has no render-target flag. | The guest descriptor preserves the storage layout and address. The GPU readback matches all 32 unsigned integer texels. |
 | F13 | The guest creates an addressed R8_UINT render target with UAV support and placement flags `0x00c00000`, then writes it through the UAV. | The guest descriptor preserves the flags and address. The GPU readback matches all 32 unsigned integer texels. |
 | F14 | The guest creates an addressed typeless depth-stencil target in shader-resource layout with flags `0x04800000`. It transitions to depth write, clears both planes, then reads them through the reported footprints. | The guest descriptor preserves the flags and address. Every texel has the expected floating-point depth and stencil byte. |
+| F15 | With `--require-vrs`, three draws use 1×1, 2×2 across a value wait, and an explicit return from 2×2 to 1×1 across a wait. | Pixel coordinates read back at full resolution for the first and third draws. The second draw shades the tested 2×2 blocks uniformly on the GPU. |
 
 F04 exercises presentation and F05 exercises the raster pipeline and color readback. Guest-native shader translation and game rendering are tracked separately.
