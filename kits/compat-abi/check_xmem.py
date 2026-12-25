@@ -249,6 +249,32 @@ class XmemCheck(unittest.TestCase):
             self.assertTrue(free(BATCH_PAGES, pages))
         self.assertEqual(handle_count(), before)
 
+    def test_graphics_pool_maps_the_final_page_above_four_gibibytes(self):
+        allocate = bind("XMemAllocatePhysicalPages", wintypes.BOOL,
+                        ctypes.c_uint64, PAGE_POINTER, PAGE_POINTER)
+        previous = memory_statistics()
+        capacity = 0x185C0
+        count, pages = SIZE_T(capacity), (SIZE_T * capacity)()
+        self.assertTrue(allocate(0x380, ctypes.byref(count), pages), ctypes.get_last_error())
+        self.addCleanup(release_frames, pages)
+        self.assertEqual(count.value, capacity)
+        self.assertEqual(pages[-1] - pages[0], (capacity - 1) * 16)
+        pending = memory_statistics()
+        self.assertEqual(pending.backing_sections, previous.backing_sections + 1)
+        self.assertEqual(pending.backing_bytes, previous.backing_bytes + capacity * PAGE_BYTES)
+        self.assertEqual(pending.ready_bytes, previous.ready_bytes)
+
+        address = reserve_graphics(1)
+        self.addCleanup(release_placeholder, address, 1)
+        final_page = (SIZE_T * 1)(pages[-1])
+        self.assertEqual(map_frames(address, 1, final_page), address)
+        self.addCleanup(map_frames, address, 1)
+        self.assertEqual(ctypes.string_at(address, 1), b"\0")
+        ctypes.memmove(address, b"g", 1)
+        self.assertEqual(ctypes.string_at(address, 1), b"g")
+        mapped = memory_statistics()
+        self.assertEqual(mapped.ready_bytes, previous.ready_bytes + PAGE_BYTES)
+
     def test_physical_batches_stay_live_when_a_retired_id_is_freed_again(self):
         allocate = bind("XMemAllocatePhysicalPages", wintypes.BOOL, ctypes.c_uint64, PAGE_POINTER, PAGE_POINTER)
         free = bind("XMemFreePhysicalPages", wintypes.BOOL, SIZE_T, PAGE_POINTER)
@@ -488,6 +514,85 @@ class XmemCheck(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", str(test), XMEM._name],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_private_value_capture_rejects_a_released_allocation(self):
+        allocate = bind("XMemVirtualAlloc", ctypes.c_void_p, ctypes.c_void_p, SIZE_T,
+                        wintypes.DWORD, ctypes.c_uint64, wintypes.DWORD)
+        capture = bind("SxngCaptureGraphicsValue", ctypes.c_int32, SIZE_T, SIZE_T,
+                       ctypes.POINTER(ctypes.c_uint64))
+        publish = bind("SxngPublishGraphicsValue", ctypes.c_int32, ctypes.c_uint64,
+                       ctypes.c_uint64)
+        address = allocate(None, PAGE_BYTES, MEM_RESERVE_COMMIT, 3, PAGE_READWRITE)
+        self.assertTrue(address)
+        token = ctypes.c_uint64()
+        try:
+            self.assertEqual(capture(address + 4, 4, ctypes.byref(token)), 0)
+            self.assertEqual(publish(token, 0x11223344), 0)
+            self.assertEqual(ctypes.string_at(address, 12), b"\0\0\0\0\x44\x33\x22\x11\0\0\0\0")
+            self.assertEqual(capture(address + 4, 4, ctypes.byref(token)), 0)
+        finally:
+            self.assertTrue(WIN32.VirtualFree(address, 0, MEM_RELEASE))
+        self.assertEqual(publish(token, 0), INVALID_ARGUMENT)
+
+    def test_graphics_value_reads_follow_the_original_mapped_backing(self):
+        capture = bind("SxngCaptureGraphicsValue", ctypes.c_int32, SIZE_T, SIZE_T,
+                       ctypes.POINTER(ctypes.c_uint64))
+        read = bind("SxngReadCapturedGraphicsValue", ctypes.c_int32, ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_uint64))
+        cancel = bind("SxngCancelGraphicsWriteRange", ctypes.c_int32, ctypes.c_uint64)
+        base = reserve_graphics(1)
+        pages = physical_frames(2)
+        token, value = ctypes.c_uint64(), ctypes.c_uint64()
+        try:
+            self.assertEqual(map_frames(base, 1, (SIZE_T * 1)(pages[0])), base)
+            self.assertEqual(capture(base, 8, ctypes.byref(token)), 0)
+            for expected in (0x1234, 0xFEDCBA9876543210):
+                ctypes.c_uint64.from_address(base).value = expected
+                self.assertEqual(read(token, ctypes.byref(value)), 0)
+                self.assertEqual(value.value, expected)
+            self.assertEqual(read(token, None), INVALID_ARGUMENT)
+            self.assertEqual(map_frames(base, 1, (SIZE_T * 1)(pages[1])), base)
+            ctypes.c_uint64.from_address(base).value = 0x4321
+            self.assertEqual(read(token, ctypes.byref(value)), INVALID_ARGUMENT)
+            self.assertEqual(value.value, 0xFEDCBA9876543210)
+            self.assertEqual(cancel(token), 0)
+            self.assertEqual(read(token, ctypes.byref(value)), INVALID_ARGUMENT)
+            self.assertEqual(value.value, 0xFEDCBA9876543210)
+        finally:
+            if token.value:
+                cancel(token)
+            map_frames(base, 1)
+            release_frames(pages)
+            self.assertTrue(release_placeholder(base, 1))
+
+    def test_graphics_value_reads_zero_extend_and_preserve_private_output_on_failure(self):
+        allocate = bind("XMemVirtualAlloc", ctypes.c_void_p, ctypes.c_void_p, SIZE_T,
+                        wintypes.DWORD, ctypes.c_uint64, wintypes.DWORD)
+        capture = bind("SxngCaptureGraphicsValue", ctypes.c_int32, SIZE_T, SIZE_T,
+                       ctypes.POINTER(ctypes.c_uint64))
+        read = bind("SxngReadCapturedGraphicsValue", ctypes.c_int32, ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_uint64))
+        cancel = bind("SxngCancelGraphicsWriteRange", ctypes.c_int32, ctypes.c_uint64)
+        address = allocate(None, PAGE_BYTES, MEM_RESERVE_COMMIT, 3, PAGE_READWRITE)
+        self.assertTrue(address)
+        token, value = ctypes.c_uint64(), ctypes.c_uint64(0xFFFFFFFFFFFFFFFF)
+        old = wintypes.DWORD()
+        try:
+            try:
+                ctypes.c_uint32.from_address(address + 4).value = 0xFEDCBA98
+                self.assertEqual(capture(address + 4, 4, ctypes.byref(token)), 0)
+                self.assertEqual(read(token, ctypes.byref(value)), 0)
+                self.assertEqual(value.value, 0xFEDCBA98)
+                self.assertTrue(WIN32.VirtualProtect(address, PAGE_BYTES, PAGE_NOACCESS, ctypes.byref(old)))
+                self.assertNotEqual(read(token, ctypes.byref(value)), 0)
+                self.assertEqual(value.value, 0xFEDCBA98)
+            finally:
+                self.assertTrue(WIN32.VirtualFree(address, 0, MEM_RELEASE))
+            self.assertEqual(read(token, ctypes.byref(value)), INVALID_ARGUMENT)
+            self.assertEqual(value.value, 0xFEDCBA98)
+        finally:
+            if token.value:
+                cancel(token)
 
     def test_graphics_writeback_preserves_disjoint_bytes(self):
         capture, publish, cancel = writeback_functions()
