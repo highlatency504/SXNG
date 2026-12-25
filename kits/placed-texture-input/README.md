@@ -14,7 +14,7 @@ The 1D case reads a 256-texel linear sRGB texture. It compares all 256 GPU resul
 
 The addressed-resource case creates a linear 2D texture with seven mip levels, uses a resource SRV and verifies a distinct sample from every level. Executing the same list after replacing the mapped pages must produce the new sample values and preserve the resource's guest address.
 
-Placed 2D views verify the same full chain and a three-level range starting at mip 2. A tiled 2D array view selects layers 1 through 3 and mips 1 and 2, and the compute readback checks every selected layer and level. A rejected range leaves the existing descriptor intact.
+Placed 2D views verify the same full chain and a three-level range starting at mip 2. A tiled 2D array view selects layers 1 through 3 and mips 1 and 2, and the compute readback checks every selected layer and level. A six-level volume verifies the reported width and depth and the last voxel of each of three selected mips. A rejected range leaves the existing descriptor intact.
 
 ```powershell
 python -B kits/placed-texture-input/gpu_check.py $binaries
