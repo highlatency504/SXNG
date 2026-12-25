@@ -70,6 +70,10 @@ impl Runner {
         Ok(Self::new(path))
     }
 
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
     pub fn available(&self) -> bool {
         self.executable.is_file()
     }

@@ -1,6 +1,8 @@
+use crate::activity;
 use crate::storage::{lock, read, write};
 use crate::{
-    EffectiveProfile, GameInstallation, LauncherError, Result, Runner, RunnerError, TitleProfiles,
+    Activities, EffectiveProfile, GameInstallation, LauncherError, Result, Runner, RunnerError,
+    launch_profile,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,7 @@ struct Active {
 struct State {
     active: Option<Active>,
     history: Vec<Session>,
+    activity: Activities,
     storage_error: Option<String>,
     closing: bool,
 }
@@ -63,15 +66,20 @@ pub struct SessionSupervisor {
 
 impl SessionSupervisor {
     pub fn new(root: PathBuf, runner: Runner) -> Result<Self> {
-        let (history, storage_error) = match read(&root.join(DOCUMENT)) {
+        let (history, mut storage_error) = match read(&root.join(DOCUMENT)) {
             Ok(history) => (history.unwrap_or_default(), None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
+        let activity = activity::load(&root, &history).unwrap_or_else(|error| {
+            storage_error.get_or_insert(error.to_string());
+            Activities::new()
+        });
         Ok(Self {
             root,
             runner,
             state: Arc::new(Mutex::new(State {
                 history,
+                activity,
                 storage_error,
                 ..State::default()
             })),
@@ -86,6 +94,35 @@ impl SessionSupervisor {
             .map(|active| active.session.clone())
             .chain(state.history.iter().cloned())
             .collect()
+    }
+
+    pub fn activity(&self) -> Activities {
+        self.state.lock().expect("session state").activity.clone()
+    }
+
+    pub fn active_installation(&self) -> Option<Uuid> {
+        self.state
+            .lock()
+            .expect("session state")
+            .active
+            .as_ref()
+            .map(|active| active.session.installation_id)
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        let mut state = self.state.lock().expect("session state");
+        if state.active.is_some() {
+            return Err(LauncherError("A session is running.".into()));
+        }
+        let _gate = lock(&self.root, "launcher-session.lock")?;
+        let history = read::<Vec<Session>>(&self.root.join(DOCUMENT))?.unwrap_or_default();
+        let activity = activity::load(&self.root, &history)?;
+        activity::save(&self.root, &activity)?;
+        write(&self.root, DOCUMENT, &Vec::<Session>::new())?;
+        state.history.clear();
+        state.activity = activity;
+        state.storage_error = None;
+        Ok(())
     }
 
     pub fn storage_error(&self) -> Option<String> {
@@ -117,7 +154,7 @@ impl SessionSupervisor {
             return Err(LauncherError("The runner is unavailable.".into()));
         }
         let gate = lock(&self.root, "launcher-session.lock")?;
-        let profile = TitleProfiles::new(&self.root).get(game.id)?;
+        let profile = launch_profile(&self.root, game.id)?;
         let session = Session {
             id: Uuid::new_v4(),
             installation_id: game.id,
@@ -160,23 +197,31 @@ impl SessionSupervisor {
                     }
                 }
                 let mut state = shared.lock().expect("session state");
-                let saved = read::<Vec<Session>>(&root.join(DOCUMENT)).map(|previous| {
+                let saved = read::<Vec<Session>>(&root.join(DOCUMENT)).and_then(|previous| {
                     let mut history = previous.unwrap_or_default();
+                    let recorded = activity::load(&root, &history);
                     history.insert(0, completed.clone());
                     history.truncate(MAX_HISTORY);
-                    history
-                });
-                match saved.and_then(|history| {
                     write(&root, DOCUMENT, &history)?;
-                    Ok(history)
-                }) {
-                    Ok(history) => {
+                    Ok((history, recorded))
+                });
+                match saved {
+                    Ok((history, recorded)) => {
                         state.history = history;
-                        state.storage_error = None;
+                        state.storage_error = recorded
+                            .and_then(|mut activity| {
+                                activity::add(&mut activity, &completed);
+                                activity::save(&root, &activity)?;
+                                state.activity = activity;
+                                Ok(())
+                            })
+                            .err()
+                            .map(|error| error.to_string());
                     }
                     Err(error) => {
                         state.history.insert(0, completed.clone());
                         state.history.truncate(MAX_HISTORY);
+                        activity::add(&mut state.activity, &completed);
                         state.storage_error = Some(error.to_string());
                     }
                 }
