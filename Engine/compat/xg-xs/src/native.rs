@@ -97,6 +97,11 @@ impl NativeSurfaceDesc {
         result(unsafe { sxng_addr_query(self, &mut surface) })?;
         Ok(surface)
     }
+
+    pub fn with_samples(mut self, samples: u32) -> Self {
+        self.samples = samples;
+        self
+    }
 }
 
 #[derive(Clone, Copy)]

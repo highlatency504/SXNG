@@ -1,3 +1,11 @@
+mod barriers;
+mod draw;
+pub(super) mod indirect;
+mod queries;
+mod values;
+
+pub(super) use values::CapturedWait;
+
 use std::{
     cell::UnsafeCell,
     ffi::c_void,
@@ -6,7 +14,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use sxng_command_state::ListId;
+use shader_translator::environment::RootKind;
+use sxng_command_state::{AllocatorId, ListId};
 use windows::{
     Win32::Foundation::RECT,
     Win32::Graphics::Direct3D12::{
@@ -19,21 +28,24 @@ use windows::{
         D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER,
         D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
         D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, ID3D12GraphicsCommandList,
-        ID3D12GraphicsCommandList7, ID3D12PipelineState, ID3D12Resource,
+        D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+        ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList7, ID3D12PipelineState,
+        ID3D12Resource,
     },
     Win32::Graphics::Direct3D12::{D3D12_CLEAR_FLAGS, ID3D12DescriptorHeap},
     Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     core::{Interface, PCWSTR},
 };
 use windows_sys::{
-    Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK},
+    Win32::Foundation::{
+        E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_OK,
+    },
     core::GUID,
 };
 
 use super::{
     allocator::{AllocatorRef, RetainedAllocator},
-    compute::{Bindings, Dispatch},
+    compute::{self, Bindings, PipelineKind, Program, ShaderHeaps, ShaderWork},
     device::{Device, DeviceRef},
     object::{
         COMMAND_LIST, DEVICE_CHILD, Header, IUNKNOWN, OBJECT, Vtable, same_interface,
@@ -78,42 +90,97 @@ struct GuestList {
 #[repr(C)]
 struct List {
     guest: GuestList,
-    host: ID3D12GraphicsCommandList,
-    barriers: Option<ID3D12GraphicsCommandList7>,
     recording: Mutex<Recording>,
     parent: DeviceRef,
+    nodes: u32,
+}
+
+struct NativeRecording {
+    list: ID3D12GraphicsCommandList,
+    barriers: Option<ID3D12GraphicsCommandList7>,
     id: Option<ListId>,
+    generation: u64,
+    split_allocator: Option<ID3D12CommandAllocator>,
+    wait_before: Option<values::WaitCondition>,
+    address_reads: Vec<AddressRead>,
+    value_writes: Vec<writeback::ValueWrite>,
+    timestamp_queries: Option<values::TimestampQueries>,
+    shader_work: Vec<Arc<ShaderWork>>,
+}
+
+impl NativeRecording {
+    fn new(list: ID3D12GraphicsCommandList, enhanced_barriers: bool, id: Option<ListId>) -> Self {
+        let barriers = enhanced_barriers.then(|| list.cast().ok()).flatten();
+        Self {
+            list,
+            barriers,
+            id,
+            generation: 1,
+            split_allocator: None,
+            wait_before: None,
+            address_reads: Vec::new(),
+            value_writes: Vec::new(),
+            timestamp_queries: None,
+            shader_work: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.address_reads.clear();
+        self.value_writes.clear();
+        self.timestamp_queries = None;
+        self.shader_work.clear();
+    }
 }
 
 struct Recording {
+    native: NativeRecording,
+    earlier: Vec<NativeRecording>,
     allocator: AllocatorRef,
-    address_reads: Vec<AddressRead>,
     bindings: Bindings,
-    dispatches: Vec<Arc<Dispatch>>,
+    graphics_bindings: Bindings,
+    raster: draw::Raster,
+    heaps: ShaderHeaps,
+    program: Option<Arc<Program>>,
     targets: Vec<ID3D12DescriptorHeap>,
+    queries: queries::Queries,
     pending_cache_sync: bool,
     closed: bool,
-    generation: u64,
 }
 
 pub(super) struct SubmissionList {
     pub id: ListId,
     pub generation: u64,
     pub native: ID3D12GraphicsCommandList,
+    pub allocator: AllocatorId,
+    wait_before: Option<values::WaitCondition>,
     reads: Vec<AddressRead>,
-    dispatches: Vec<Arc<Dispatch>>,
+    shader_work: Vec<Arc<ShaderWork>>,
+    pub(super) value_writes: Vec<writeback::ValueWrite>,
     _allocator: RetainedAllocator,
+    _split_allocator: Option<ID3D12CommandAllocator>,
     _targets: Vec<ID3D12DescriptorHeap>,
+    _queries: queries::RetainedQueries,
 }
 
 impl SubmissionList {
+    pub(super) fn has_wait(&self) -> bool {
+        self.wait_before.is_some()
+    }
+
+    pub(super) fn capture_wait(&self) -> Result<Option<CapturedWait>, i32> {
+        self.wait_before
+            .map(values::WaitCondition::capture)
+            .transpose()
+    }
+
     pub(super) fn refresh(&self) -> bool {
         self.reads.iter().all(|read| read.refresh().is_ok())
-            && self.dispatches.iter().all(|dispatch| dispatch.refresh())
+            && self.shader_work.iter().all(|dispatch| dispatch.refresh())
     }
 
     pub(super) fn shadow_uses(&self) -> impl Iterator<Item = &writeback::ShadowUse> {
-        self.dispatches
+        self.shader_work
             .iter()
             .flat_map(|dispatch| dispatch.shadow_uses())
     }
@@ -122,18 +189,29 @@ impl SubmissionList {
         self.reads
             .iter()
             .chain(
-                self.dispatches
+                self.shader_work
                     .iter()
                     .flat_map(|dispatch| dispatch.address_reads()),
             )
             .map(AddressRead::range)
+            .chain(
+                self.shader_work
+                    .iter()
+                    .flat_map(|work| work.texture_ranges()),
+            )
     }
 }
 
 impl Drop for List {
     fn drop(&mut self) {
-        if let Some(id) = self.id {
-            unsafe { &*self.parent.as_ptr() }.commands.retired_list(id);
+        let recording = self
+            .recording
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if recording.native.id.is_some() {
+            unsafe { &*self.parent.as_ptr() }
+                .commands
+                .retired_lists(recording.segments().filter_map(|recorded| recorded.id));
         }
     }
 }
@@ -145,7 +223,7 @@ const _: () = {
     assert!(std::mem::offset_of!(GuestList, kind) == 0x10);
     assert!(std::mem::offset_of!(GuestList, command_buffer) == 0x18);
     assert!(std::mem::offset_of!(GuestList, inline_state) == 0x40);
-    assert!(std::mem::offset_of!(List, host) == 0x960);
+    assert!(std::mem::offset_of!(List, recording) == 0x960);
 };
 
 static VTABLE: Vtable<160> = {
@@ -167,19 +245,50 @@ static VTABLE: Vtable<160> = {
     slots[8] = list_type as *const ();
     slots[9] = close as *const ();
     slots[10] = reset as *const ();
+    slots[12] = draw::instanced as *const ();
+    slots[13] = draw::indexed as *const ();
     slots[14] = dispatch as *const ();
     slots[15] = copy_buffer_region as *const ();
     slots[16] = copy_texture_region as *const ();
+    slots[19] = resolve_subresource as *const ();
+    slots[20] = draw::topology as *const ();
+    slots[21] = draw::viewports as *const ();
+    slots[22] = draw::scissors as *const ();
+    slots[23] = draw::blend_factor as *const ();
+    slots[24] = draw::stencil_ref as *const ();
     slots[25] = set_pipeline as *const ();
     slots[26] = resource_barrier as *const ();
+    slots[28] = queries::begin as *const ();
+    slots[29] = queries::end as *const ();
+    slots[30] = queries::resolve as *const ();
     slots[32] = set_heaps as *const ();
     slots[33] = set_compute_root as *const ();
+    slots[34] = draw::set_root as *const ();
     slots[35] = set_compute_table as *const ();
+    slots[36] = draw::set_table as *const ();
+    slots[37] = set_root_constant::<37, false> as *const ();
+    slots[38] = set_root_constant::<38, true> as *const ();
+    slots[39] = set_root_constants::<39, false> as *const ();
+    slots[40] = set_root_constants::<40, true> as *const ();
+    slots[41] = set_root_view::<41, false, 0> as *const ();
+    slots[42] = set_root_view::<42, true, 0> as *const ();
+    slots[43] = set_root_view::<43, false, 1> as *const ();
+    slots[44] = set_root_view::<44, true, 1> as *const ();
+    slots[45] = set_root_view::<45, false, 2> as *const ();
+    slots[46] = set_root_view::<46, true, 2> as *const ();
+    slots[47] = draw::index_buffer as *const ();
+    slots[50] = draw::targets as *const ();
     slots[51] = clear_depth as *const ();
     slots[52] = clear_render as *const ();
+    slots[indirect::EXECUTE_SLOT] = indirect::execute as *const ();
+    slots[values::WRITE32] = values::write32 as *const ();
+    slots[values::WRITE64] = values::write64 as *const ();
+    slots[values::WAIT32] = values::wait32 as *const ();
+    slots[values::WAIT64] = values::wait64 as *const ();
     slots[131] = sync_cache as *const ();
     slots[132] = sync_wait as *const ();
     slots[139] = reset_x as *const ();
+    slots[barriers::SLOT] = barriers::record as *const ();
     Vtable(slots)
 };
 
@@ -274,15 +383,10 @@ pub(super) unsafe extern "system" fn create_x(
         }
     };
     drop(commands);
-    let barriers = if matches!(
+    let enhanced_barriers = matches!(
         desc.kind,
         D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
-    ) && device.supports_enhanced_barriers()
-    {
-        host.cast().ok()
-    } else {
-        None
-    };
+    ) && device.supports_enhanced_barriers();
     let list = Box::new(List {
         guest: GuestList {
             object: Header::new(&VTABLE),
@@ -291,20 +395,22 @@ pub(super) unsafe extern "system" fn create_x(
             command_buffer: UnsafeCell::new([0; 5]),
             inline_state: UnsafeCell::new([0; 0x920]),
         },
-        host,
-        barriers,
         recording: Mutex::new(Recording {
+            native: NativeRecording::new(host, enhanced_barriers, id),
+            earlier: Vec::new(),
             allocator,
-            address_reads: Vec::new(),
             bindings: Bindings::default(),
-            dispatches: Vec::new(),
+            graphics_bindings: Bindings::default(),
+            raster: draw::Raster::default(),
+            heaps: ShaderHeaps::default(),
+            program: None,
             targets: Vec::new(),
+            queries: queries::Queries::default(),
             pending_cache_sync: false,
             closed: false,
-            generation: 1,
         }),
         parent: unsafe { DeviceRef::retain(parent) },
-        id,
+        nodes: desc.nodes,
     });
     unsafe { out.write(Box::into_raw(list).cast()) };
     S_OK
@@ -338,7 +444,12 @@ unsafe extern "system" fn set_name(this: *const List, name: *const u16) -> i32 {
     if name.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { (*this).host.SetName(PCWSTR(name)) }.map_or_else(|error| error.code().0, |()| S_OK)
+    let list = unsafe { &*this };
+    let Ok(recording) = list.recording.lock() else {
+        return E_FAIL;
+    };
+    unsafe { recording.native.list.SetName(PCWSTR(name)) }
+        .map_or_else(|error| error.code().0, |()| S_OK)
 }
 
 unsafe extern "system" fn get_device(
@@ -358,7 +469,7 @@ unsafe extern "system" fn close(this: *const List) -> i32 {
     let Ok(mut recording) = list.recording.lock() else {
         return E_FAIL;
     };
-    let mut commands = if let Some(id) = list.id {
+    let mut commands = if let Some(id) = recording.native.id {
         let commands = match unsafe { &*list.parent.as_ptr() }.commands.lock() {
             Ok(commands) => commands,
             Err(error) => return error,
@@ -370,10 +481,13 @@ unsafe extern "system" fn close(this: *const List) -> i32 {
     } else {
         None
     };
-    if let Err(error) = unsafe { list.host.Close() } {
+    if !recording.queries.balanced() {
+        return E_INVALIDARG;
+    }
+    if let Err(error) = unsafe { recording.native.list.Close() } {
         return error.code().0;
     }
-    if let (Some(commands), Some(id)) = (&mut commands, list.id)
+    if let (Some(commands), Some(id)) = (&mut commands, recording.native.id)
         && let Err(error) = commands.tracker.close_list(id)
     {
         return submission::hresult(error);
@@ -400,38 +514,62 @@ unsafe extern "system" fn reset(
     let Ok(mut recording) = list.recording.lock() else {
         return E_FAIL;
     };
-    let Some(generation) = recording.generation.checked_add(1) else {
+    let Some(generation) = recording.native.generation.checked_add(1) else {
         return E_FAIL;
     };
-    let mut commands = if let (Some(id), Some(next)) = (list.id, next.id()) {
+    let mut commands = if let (Some(id), Some(next_id)) = (recording.native.id, next.id()) {
         let commands = match unsafe { &*list.parent.as_ptr() }.commands.lock() {
             Ok(commands) => commands,
             Err(error) => return error,
         };
-        if let Err(error) = commands.tracker.can_reset_list(id, next) {
+        if recording
+            .segments()
+            .filter_map(|segment| segment.id)
+            .any(|id| commands.list_queued(id))
+        {
+            return E_INVALIDARG;
+        }
+        if let Err(error) = commands.tracker.can_reset_list(id, next_id) {
             return submission::hresult(error);
         }
         Some(commands)
     } else {
         None
     };
-    if let Err(error) = unsafe { list.host.Reset(next.host(), None::<&ID3D12PipelineState>) } {
+    if let Err(error) = unsafe {
+        recording
+            .native
+            .list
+            .Reset(next.host(), None::<&ID3D12PipelineState>)
+    } {
         return error.code().0;
     }
-    if let (Some(commands), Some(id), Some(next)) = (&mut commands, list.id, next.id())
+    if let (Some(commands), Some(id), Some(next)) = (&mut commands, recording.native.id, next.id())
         && let Err(error) = commands.tracker.reset_list(id, next)
     {
         return submission::hresult(error);
     }
+    if let Some(commands) = &mut commands {
+        for id in recording.earlier.iter().filter_map(|segment| segment.id) {
+            let _ = commands.tracker.release_list(id);
+        }
+    }
     drop(commands);
     recording.allocator = next;
-    recording.address_reads.clear();
+    recording.native.clear();
+    recording.native.split_allocator = None;
+    recording.native.wait_before = None;
+    recording.earlier.clear();
     recording.bindings = Bindings::default();
-    recording.dispatches.clear();
+    recording.graphics_bindings = Bindings::default();
+    recording.raster = draw::Raster::default();
+    recording.heaps = ShaderHeaps::default();
+    recording.program = None;
     recording.targets.clear();
+    recording.queries = queries::Queries::default();
     recording.pending_cache_sync = false;
     recording.closed = false;
-    recording.generation = generation;
+    recording.native.generation = generation;
     S_OK
 }
 
@@ -447,11 +585,81 @@ unsafe extern "system" fn reset_x(
     unsafe { reset(this, allocator, pipeline) }
 }
 
-pub(super) unsafe fn native_for_execution(
+pub(super) struct DxrRecording<'a> {
+    pub(super) native: ID3D12GraphicsCommandList4,
+    recording: &'a mut Recording,
+}
+
+impl DxrRecording<'_> {
+    pub(super) fn hold(&self, resource: &ID3D12Resource) -> Result<(), i32> {
+        self.recording.allocator.hold_upload(resource)
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        device: &Device,
+        guest: usize,
+        length: usize,
+    ) -> Result<u64, i32> {
+        self.recording
+            .native
+            .address_reads
+            .try_reserve(1)
+            .map_err(|_| windows_sys::Win32::Foundation::E_OUTOFMEMORY)?;
+        let read = AddressRead::new(device, guest, length)?;
+        let address = unsafe { read.resource.GetGPUVirtualAddress() };
+        self.hold(&read.resource)?;
+        self.recording.native.address_reads.push(read);
+        Ok(address)
+    }
+
+    pub(super) fn hold_inactive(
+        &self,
+        inactive: sxng_raytracing::host::Inactive,
+    ) -> Result<(), i32> {
+        self.recording.allocator.hold_inactive(inactive)
+    }
+}
+
+pub(super) unsafe fn record_dxr(
+    object: *const c_void,
+    parent: *mut Device,
+    work: impl FnOnce(&mut DxrRecording<'_>) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let table = object.cast::<*const Vtable<160>>();
+    if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
+        return Err(E_INVALIDARG);
+    }
+    let list = unsafe { &*object.cast::<List>() };
+    if list.parent.as_ptr() != parent
+        || !matches!(
+            list.guest.kind,
+            D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+        )
+    {
+        return Err(E_INVALIDARG);
+    }
+    let mut recording = list.recording.lock().map_err(|_| E_FAIL)?;
+    if recording.closed {
+        return Err(E_INVALIDARG);
+    }
+    let native = recording
+        .native
+        .list
+        .cast()
+        .map_err(|error| error.code().0)?;
+    work(&mut DxrRecording {
+        native,
+        recording: &mut recording,
+    })
+}
+
+pub(super) unsafe fn append_for_execution(
     object: *const c_void,
     parent: *mut Device,
     kind: D3D12_COMMAND_LIST_TYPE,
-) -> Option<SubmissionList> {
+    output: &mut Vec<SubmissionList>,
+) -> Option<()> {
     let table = object.cast::<*const Vtable<160>>();
     if table.is_null() || !table.is_aligned() || unsafe { table.read() } != &raw const VTABLE {
         return None;
@@ -464,18 +672,32 @@ pub(super) unsafe fn native_for_execution(
     if !recording.closed {
         return None;
     }
-    Some(SubmissionList {
-        id: list.id?,
-        generation: recording.generation,
-        native: list.host.clone(),
-        reads: recording.address_reads.clone(),
-        dispatches: recording.dispatches.clone(),
-        _allocator: recording.allocator.snapshot(),
-        _targets: recording.targets.clone(),
-    })
+    let allocator = recording.allocator.id()?;
+    output.try_reserve(recording.earlier.len() + 1).ok()?;
+    for segment in recording.segments() {
+        output.push(SubmissionList {
+            id: segment.id?,
+            generation: segment.generation,
+            native: segment.list.clone(),
+            allocator,
+            wait_before: segment.wait_before,
+            reads: segment.address_reads.clone(),
+            shader_work: segment.shader_work.clone(),
+            value_writes: segment.value_writes.clone(),
+            _allocator: recording.allocator.snapshot(),
+            _split_allocator: segment.split_allocator.clone(),
+            _targets: recording.targets.clone(),
+            _queries: recording.queries.snapshot(),
+        });
+    }
+    Some(())
 }
 
 impl Recording {
+    fn segments(&self) -> impl Iterator<Item = &NativeRecording> {
+        self.earlier.iter().chain(std::iter::once(&self.native))
+    }
+
     fn copy_source(
         &mut self,
         device: &Device,
@@ -488,8 +710,8 @@ impl Recording {
             resource::CopySource::Address(address) => {
                 let read = AddressRead::new(device, address, bytes.try_into().ok()?).ok()?;
                 let host = read.resource.clone();
-                self.address_reads.try_reserve(1).ok()?;
-                self.address_reads.push(read);
+                self.native.address_reads.try_reserve(1).ok()?;
+                self.native.address_reads.push(read);
                 (host, 0)
             }
         };
@@ -499,7 +721,54 @@ impl Recording {
 }
 
 impl List {
-    fn compute_binding(&self, set: impl FnOnce(&mut Bindings) -> Option<()>) -> bool {
+    fn split_at_wait(&self, condition: values::WaitCondition) -> Result<(), i32> {
+        let kind = self.guest.kind;
+        if !matches!(
+            kind,
+            D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
+        ) {
+            return Err(E_INVALIDARG);
+        }
+        let device = unsafe { &*self.parent.as_ptr() };
+        let mut recording = self.recording.lock().map_err(|_| E_FAIL)?;
+        if recording.closed || !recording.queries.balanced() {
+            return Err(E_INVALIDARG);
+        }
+        recording
+            .earlier
+            .try_reserve(1)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        let id = recording.native.id.ok_or(E_INVALIDARG)?;
+        let mut commands = device.commands.lock()?;
+        let split = commands
+            .tracker
+            .prepare_list_split(id)
+            .map_err(submission::hresult)?;
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.host.CreateCommandAllocator(kind) }.map_err(|error| error.code().0)?;
+        let host = unsafe {
+            device.host.CreateCommandList(
+                self.nodes,
+                kind,
+                &allocator,
+                None::<&ID3D12PipelineState>,
+            )
+        }
+        .map_err(|error| error.code().0)?;
+        unsafe { recording.native.list.Close() }.map_err(|error| error.code().0)?;
+        let id = split.commit();
+        let mut next = NativeRecording::new(host, recording.native.barriers.is_some(), Some(id));
+        next.split_allocator = Some(allocator);
+        next.wait_before = Some(condition);
+        if kind == D3D12_COMMAND_LIST_TYPE_DIRECT {
+            recording.raster.restore(&next.list);
+        }
+        let prefix = std::mem::replace(&mut recording.native, next);
+        recording.earlier.push(prefix);
+        Ok(())
+    }
+
+    fn record_shader_state(&self, set: impl FnOnce(&mut Recording) -> Option<()>) -> bool {
         if !matches!(
             self.guest.kind,
             D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE
@@ -508,7 +777,11 @@ impl List {
         }
         self.recording
             .lock()
-            .is_ok_and(|mut recording| !recording.closed && set(&mut recording.bindings).is_some())
+            .is_ok_and(|mut recording| !recording.closed && set(&mut recording).is_some())
+    }
+
+    fn compute_binding(&self, set: impl FnOnce(&mut Bindings) -> Option<()>) -> bool {
+        self.record_shader_state(|recording| set(&mut recording.bindings))
     }
 
     fn record_dispatch(&self, x: u32, y: u32, z: u32) -> Option<()> {
@@ -519,33 +792,76 @@ impl List {
         {
             return None;
         }
+        let call = writeback::ShaderCall::Dispatch([x, y, z]);
+        self.record_work(
+            call,
+            ![x, y, z].contains(&0),
+            indirect::Operands::default(),
+            |host| unsafe { host.Dispatch(x, y, z) },
+        )
+    }
+
+    fn record_work(
+        &self,
+        call: writeback::ShaderCall,
+        active: bool,
+        mut operands: indirect::Operands,
+        command: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Option<()> {
         let mut recording = self.recording.lock().ok()?;
         if recording.closed {
             return None;
         }
-        let dispatch = Arc::new(
-            recording
-                .bindings
-                .prepare(unsafe { &*self.parent.as_ptr() }, [x, y, z])?,
-        );
-        recording.dispatches.try_reserve(1).ok()?;
-        recording.allocator.hold_dispatch(dispatch.clone()).ok()?;
-        if !dispatch.shadow_uses().is_empty() {
-            let id = self.id?;
-            let barriers = self.barriers.as_ref()?;
-            let device = unsafe { &*self.parent.as_ptr() };
+        let (bindings, kind) = match call {
+            writeback::ShaderCall::Dispatch(_) | writeback::ShaderCall::IndirectDispatch => {
+                (&recording.bindings, PipelineKind::Compute)
+            }
+            writeback::ShaderCall::Draw
+            | writeback::ShaderCall::Indexed(_)
+            | writeback::ShaderCall::Mesh => {
+                if !recording
+                    .raster
+                    .ready(matches!(call, writeback::ShaderCall::Mesh))
+                {
+                    return None;
+                }
+                if let writeback::ShaderCall::Indexed(range) = call {
+                    let index = recording.raster.index.as_ref()?;
+                    if let Some((first, count)) = range
+                        && first.checked_add(count)? > index.count()
+                    {
+                        return None;
+                    }
+                    operands.index = Some(index.clone());
+                }
+                let kind = if matches!(call, writeback::ShaderCall::Mesh) {
+                    PipelineKind::Mesh
+                } else {
+                    PipelineKind::Graphics
+                };
+                (&recording.graphics_bindings, kind)
+            }
+        };
+        let program = recording
+            .program
+            .as_ref()
+            .filter(|program| program.kind == kind)?;
+        let device = unsafe { &*self.parent.as_ptr() };
+        let mut work = bindings.prepare(device, program, &recording.heaps, active)?;
+        work.operands = operands;
+        let work = Arc::new(work);
+        recording.native.shader_work.try_reserve(1).ok()?;
+        recording.allocator.hold_shader_work(work.clone()).ok()?;
+        let uses: Vec<_> = work.shadow_uses().collect();
+        if !uses.is_empty() {
+            let id = recording.native.id?;
+            let barriers = recording.native.barriers.as_ref()?;
             let mut runtime = device.commands.lock().ok()?;
-            writeback::record_dispatch(
-                &mut runtime.tracker,
-                id,
-                barriers,
-                [x, y, z],
-                dispatch.shadow_uses(),
-            )
-            .ok()?;
+            writeback::record_shader_work(&mut runtime.tracker, id, barriers, call, &uses).ok()?;
         }
-        dispatch.record(&self.host, x, y, z);
-        recording.dispatches.push(dispatch);
+        work.bind(&recording.native.list);
+        work.operands.issue(&recording.native.list, command);
+        recording.native.shader_work.push(work);
         recording.pending_cache_sync = false;
         Some(())
     }
@@ -553,8 +869,16 @@ impl List {
 
 unsafe extern "system" fn set_pipeline(this: *const List, object: *const c_void) {
     let list = unsafe { &*this };
-    if !list.compute_binding(|bindings| unsafe { bindings.pipeline(list.parent.as_ptr(), object) })
-    {
+    if !list.record_shader_state(|recording| {
+        let program = unsafe { compute::program(list.parent.as_ptr(), object) }?;
+        if program.kind != PipelineKind::Compute
+            && list.guest.kind != D3D12_COMMAND_LIST_TYPE_DIRECT
+        {
+            return None;
+        }
+        recording.program = Some(program);
+        Some(())
+    }) {
         unsupported_slot::<COMMAND_LIST, 25>()
     }
 }
@@ -568,17 +892,82 @@ unsafe extern "system" fn set_compute_root(this: *const List, object: *const c_v
 
 unsafe extern "system" fn set_heaps(this: *const List, count: u32, heaps: *const *mut c_void) {
     let list = unsafe { &*this };
-    if !list
-        .compute_binding(|bindings| unsafe { bindings.heaps(list.parent.as_ptr(), count, heaps) })
-    {
+    if !list.record_shader_state(|recording| {
+        let heaps = unsafe { ShaderHeaps::acquire(list.parent.as_ptr(), count, heaps) }?;
+        if recording.heaps != heaps {
+            recording.bindings.invalidate_tables();
+            recording.graphics_bindings.invalidate_tables();
+            recording.heaps = heaps;
+        }
+        Some(())
+    }) {
         unsupported_slot::<COMMAND_LIST, 32>()
     }
 }
 
 unsafe extern "system" fn set_compute_table(this: *const List, slot: u32, start: usize) {
     let list = unsafe { &*this };
-    if !list.compute_binding(|bindings| bindings.table(slot, start)) {
+    if !list
+        .record_shader_state(|recording| recording.bindings.table(&recording.heaps, slot, start))
+    {
         unsupported_slot::<COMMAND_LIST, 35>()
+    }
+}
+
+fn root_argument<const GRAPHICS: bool>(
+    list: &List,
+    set: impl FnOnce(&mut Bindings) -> Option<()>,
+) -> bool {
+    if GRAPHICS {
+        list.guest.kind == D3D12_COMMAND_LIST_TYPE_DIRECT
+            && list.record_shader_state(|recording| set(&mut recording.graphics_bindings))
+    } else {
+        list.compute_binding(set)
+    }
+}
+
+unsafe extern "system" fn set_root_constant<const SLOT: usize, const GRAPHICS: bool>(
+    this: *const List,
+    slot: u32,
+    data: u32,
+    offset: u32,
+) {
+    if !root_argument::<GRAPHICS>(unsafe { &*this }, |bindings| {
+        bindings.constants(slot, offset, &[data])
+    }) {
+        unsupported_slot::<COMMAND_LIST, SLOT>()
+    }
+}
+
+unsafe extern "system" fn set_root_constants<const SLOT: usize, const GRAPHICS: bool>(
+    this: *const List,
+    slot: u32,
+    count: u32,
+    data: *const u32,
+    offset: u32,
+) {
+    let values = unsafe { draw::input(count, data, 64) };
+    if !root_argument::<GRAPHICS>(unsafe { &*this }, |bindings| {
+        bindings.constants(slot, offset, values?)
+    }) {
+        unsupported_slot::<COMMAND_LIST, SLOT>()
+    }
+}
+
+unsafe extern "system" fn set_root_view<const SLOT: usize, const GRAPHICS: bool, const KIND: u8>(
+    this: *const List,
+    slot: u32,
+    address: u64,
+) {
+    let kind = match KIND {
+        0 => RootKind::Constant,
+        1 => RootKind::Read,
+        _ => RootKind::Write,
+    };
+    if !root_argument::<GRAPHICS>(unsafe { &*this }, |bindings| {
+        bindings.view(slot, kind, address)
+    }) {
+        unsupported_slot::<COMMAND_LIST, SLOT>()
     }
 }
 
@@ -615,6 +1004,7 @@ const _: () = {
     assert!(std::mem::offset_of!(GuestBarrier, data) == 8);
 };
 
+#[derive(Clone, Copy)]
 enum TranslatedBarrier<'a> {
     Transition(GuestTransition, &'a ID3D12Resource),
     Uav(Option<&'a ID3D12Resource>),
@@ -701,9 +1091,19 @@ fn record_transitions(list: &List, barriers: &[GuestBarrier]) -> Option<()> {
     for host in translated.iter().filter_map(TranslatedBarrier::resource) {
         recording.allocator.hold_upload(host).ok()?;
     }
-    native.extend(translated.into_iter().map(TranslatedBarrier::native));
-    unsafe { list.host.ResourceBarrier(&native) };
-    for barrier in native {
+    emit_transitions(&recording.native.list, &translated, &mut native);
+    recording.pending_cache_sync = false;
+    Some(())
+}
+
+fn emit_transitions(
+    list: &ID3D12GraphicsCommandList,
+    translated: &[TranslatedBarrier<'_>],
+    native: &mut Vec<D3D12_RESOURCE_BARRIER>,
+) {
+    native.extend(translated.iter().copied().map(TranslatedBarrier::native));
+    unsafe { list.ResourceBarrier(native) };
+    for barrier in native.drain(..) {
         let resource = if barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
             unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) }.pResource
         } else {
@@ -711,8 +1111,6 @@ fn record_transitions(list: &List, barriers: &[GuestBarrier]) -> Option<()> {
         };
         drop(ManuallyDrop::into_inner(resource));
     }
-    recording.pending_cache_sync = false;
-    Some(())
 }
 
 unsafe extern "system" fn resource_barrier(
@@ -781,7 +1179,7 @@ unsafe extern "system" fn copy_buffer_region(
         unsupported_slot::<COMMAND_LIST, 15>();
     }
     unsafe {
-        list.host.CopyBufferRegion(
+        recording.native.list.CopyBufferRegion(
             destination,
             destination_offset,
             &source,
@@ -887,6 +1285,39 @@ impl Drop for CopyEnd {
     fn drop(&mut self) {
         unsafe { ManuallyDrop::drop(&mut self.location.pResource) };
     }
+}
+
+pub(super) fn upload_texture(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    state: D3D12_RESOURCE_STATES,
+    upload: &ID3D12Resource,
+    footprints: impl Iterator<Item = D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+    };
+
+    let transition = |before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+        let desc = GuestTransition {
+            object: ptr::null(),
+            subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            before: before.0,
+            after: after.0,
+        };
+        let barrier = TranslatedBarrier::Transition(desc, texture).native();
+        unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+        let resource = unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition) }.pResource;
+        drop(ManuallyDrop::into_inner(resource));
+    };
+    transition(state, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (index, footprint) in footprints.enumerate() {
+        let source = CopyEnd::buffer(upload, footprint.Offset, footprint);
+        let destination =
+            CopyEnd::texture(texture, index as u32, source.extent, source.format, false);
+        unsafe { list.CopyTextureRegion(&destination.location, 0, 0, 0, &source.location, None) };
+    }
+    transition(D3D12_RESOURCE_STATE_COPY_DEST, state);
 }
 
 fn copied_extent(
@@ -1000,7 +1431,7 @@ unsafe fn record_texture_copy(
         .hold_upload(to.location.pResource.as_ref()?)
         .ok()?;
     unsafe {
-        list.host.CopyTextureRegion(
+        recording.native.list.CopyTextureRegion(
             &to.location,
             origin[0],
             origin[1],
@@ -1011,6 +1442,65 @@ unsafe fn record_texture_copy(
     };
     recording.pending_cache_sync = false;
     Some(())
+}
+
+unsafe extern "system" fn resolve_subresource(
+    this: *const List,
+    destination: *const c_void,
+    destination_index: u32,
+    source: *const c_void,
+    source_index: u32,
+    format: DXGI_FORMAT,
+) {
+    let list = unsafe { &*this };
+    let parent = list.parent.as_ptr();
+    let device = unsafe { &*parent };
+    let valid = || {
+        let (source, src) = unsafe { resource::copy_texture(source, parent) }?;
+        let (destination, dst) = unsafe { resource::copy_texture(destination, parent) }?;
+        let extent = |desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+                      index: u32| {
+            let mip = index % u32::from(desc.MipLevels.max(1));
+            ((desc.Width >> mip).max(1), (desc.Height >> mip).max(1))
+        };
+        if list.guest.kind != D3D12_COMMAND_LIST_TYPE_DIRECT
+            || src.SampleDesc.Count <= 1
+            || dst.SampleDesc.Count != 1
+            || texture::is_depth(src)
+            || texture::is_depth(dst)
+            || texture::view_format(src.Format, format) != Some(format)
+            || texture::view_format(dst.Format, format) != Some(format)
+            || source_index >= texture::subresource_count(src)
+            || destination_index >= texture::subresource_count(dst)
+            || extent(src, source_index) != extent(dst, destination_index)
+            || !texture::supports(
+                device,
+                format,
+                windows::Win32::Graphics::Direct3D12::D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE,
+            )
+        {
+            return None;
+        }
+        let recording = list.recording.lock().ok()?;
+        if recording.closed {
+            return None;
+        }
+        recording.allocator.hold_upload(source).ok()?;
+        recording.allocator.hold_upload(destination).ok()?;
+        unsafe {
+            recording.native.list.ResolveSubresource(
+                destination,
+                destination_index,
+                source,
+                source_index,
+                format,
+            )
+        };
+        Some(())
+    };
+    if valid().is_none() {
+        unsupported_slot::<COMMAND_LIST, 19>();
+    }
 }
 
 unsafe extern "system" fn copy_texture_region(
@@ -1060,12 +1550,17 @@ unsafe extern "system" fn sync_wait(
     {
         unsupported_slot::<COMMAND_LIST, 132>();
     }
-    let Some(barriers) = list.barriers.as_ref() else {
-        unsupported_slot::<COMMAND_LIST, 132>();
-    };
     let Ok(mut recording) = list.recording.lock() else {
         unsupported_slot::<COMMAND_LIST, 132>();
     };
+    let Some(barriers) = recording.native.barriers.as_ref() else {
+        drop(recording);
+        unsupported_slot::<COMMAND_LIST, 132>();
+    };
+    if recording.closed {
+        drop(recording);
+        unsupported_slot::<COMMAND_LIST, 132>();
+    }
     let global = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_ALL,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -1159,7 +1654,7 @@ impl List {
         recording.targets.try_reserve(1).ok()?;
         recording.allocator.hold_upload(&target.resource).ok()?;
         let rects = (!rects.is_empty()).then_some(rects.as_slice());
-        if !clear(&self.host, &target, rects) {
+        if !clear(&recording.native.list, &target, rects) {
             return None;
         }
         recording.targets.push(target.heap);
