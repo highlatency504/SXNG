@@ -642,6 +642,22 @@ class XboxDeviceCheck(unittest.TestCase):
             cache(obj, 0xC380, 0x20000, 0, size)
         self.assertEqual(method(obj, 9, HR)(obj), OK)
 
+    def test_texture_cache_action_requires_an_open_direct_list_and_global_range(self):
+        device = self.own(make_device(self.create))
+        obj = self.command_list_x(device, self.command_allocator(device))
+        compute = self.command_list_x(device, self.command_allocator(device, 2), 2)
+        cache = method(obj, 131, None, U32, U32, U64, U64)
+        size = 0x0000FFFFFFFFFF00
+        with self.assertRaises(OSError):
+            cache(compute, 0xC280, 0x20000, 0, size)
+        with self.assertRaises(OSError):
+            cache(obj, 0xC280, 0x20000, 1, size)
+        cache(obj, 0xC280, 0x20000, 0, size)
+        self.assertEqual(method(obj, 9, HR)(obj), OK)
+        with self.assertRaises(OSError):
+            cache(obj, 0xC280, 0x20000, 0, size)
+        self.assertEqual(method(compute, 9, HR)(compute), OK)
+
     def test_command_list_x_rejects_bad_requests_and_clears_the_output(self):
         device = self.own(make_device(self.create))
         create = method(device, 73, HR, PTR, PTR, PTR, PTR, OUT)
