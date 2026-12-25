@@ -22,7 +22,10 @@ use windows_sys::Win32::{
 
 use super::{
     XBOX_PHYSICAL_PAGE_BYTES, host,
-    mapping::{CapturedRange, Mappings, Section, SectionPage, SectionUsage, Usage as MappingUsage},
+    mapping::{
+        AliasRange, CapturedRange, Mappings, Section, SectionPage, SectionUsage,
+        Usage as MappingUsage,
+    },
     virtual_allocations,
 };
 
@@ -127,6 +130,30 @@ fn registry() -> MutexGuard<'static, Registry> {
     REGISTRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[unsafe(export_name = "SxngAliasGraphicsPages")]
+unsafe extern "system" fn alias_graphics_pages(ranges: *const AliasRange, count: usize) -> i32 {
+    if count == 0 {
+        return S_OK;
+    }
+    if ranges.is_null() || !ranges.is_aligned() || count > MAX_PAGES {
+        return E_INVALIDARG;
+    }
+    let ranges = unsafe { slice::from_raw_parts(ranges, count) };
+    if ranges
+        .iter()
+        .try_fold(0usize, |total, range| total.checked_add(range.pages))
+        .is_none_or(|pages| pages > MAX_PAGES)
+    {
+        return E_INVALIDARG;
+    }
+    match registry().mappings.alias_ranges(ranges) {
+        Ok(()) => S_OK,
+        Err(ERROR_INVALID_ADDRESS) => E_INVALIDARG,
+        Err(ERROR_NOT_ENOUGH_MEMORY) => E_OUTOFMEMORY,
+        Err(_) => E_FAIL,
+    }
 }
 
 pub(super) struct Usage {

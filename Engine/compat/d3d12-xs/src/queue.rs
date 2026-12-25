@@ -19,6 +19,7 @@ use super::{
     device::{Device, DeviceRef},
     fence,
     object::{Header, QUEUE, Vtable, pageable_interface, unsupported_slot, unsupported_slots},
+    page_pool::{MappingBatch, PageMappings},
     presentation, resource, submission,
 };
 
@@ -76,6 +77,7 @@ static VTABLE: Vtable<38> = {
     slots[17] = wait as *const ();
     slots[18] = timestamp_frequency as *const ();
     slots[28] = get_desc as *const ();
+    slots[31] = copy_page_mappings as *const ();
     slots[32] = present_x as *const ();
     slots[35] = execute_x as *const ();
     Vtable(slots)
@@ -210,6 +212,37 @@ unsafe extern "system" fn get_device(
 
 unsafe extern "system" fn execute(this: *const Queue, count: u32, lists: *const *const c_void) {
     unsafe { submit::<10>(this, count, lists) };
+}
+
+unsafe extern "system" fn copy_page_mappings(
+    this: *const Queue,
+    count: u32,
+    batches: *const MappingBatch,
+    pool: usize,
+    pool_pages: u32,
+    flags: u32,
+) {
+    if count == 0 {
+        return;
+    }
+    if flags != 0 {
+        unsupported_slot::<QUEUE, 31>();
+    }
+    let mappings = match unsafe { PageMappings::read(batches, count, pool, pool_pages) } {
+        Ok(mappings) => mappings,
+        Err(_) => unsupported_slot::<QUEUE, 31>(),
+    };
+    let queue = unsafe { &*this };
+    let commands = &unsafe { &*queue.parent.as_ptr() }.commands;
+    let result = commands.start_worker().and_then(|()| {
+        commands
+            .lock()
+            .and_then(|mut runtime| runtime.map_pages(queue.id, mappings, commands.signal_event()))
+    });
+    commands.wake();
+    if result.is_err() {
+        unsupported_slot::<QUEUE, 31>();
+    }
 }
 
 unsafe extern "system" fn present_x(
