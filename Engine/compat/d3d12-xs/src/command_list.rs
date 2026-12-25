@@ -68,6 +68,8 @@ const DIRECT_CACHE_SYNC_FLAGS: u32 = 0x0000_c3c0;
 const DIRECT_CACHE_SYNC_CONTROL: u32 = 0x8002_0000;
 const COMPUTE_CACHE_SYNC_FLAGS: u32 = 0x0000_c380;
 const COMPUTE_CACHE_SYNC_CONTROL: u32 = 0x0002_0000;
+const TEXTURE_CACHE_FLAGS: u32 = 0x0000_c280;
+const TEXTURE_CACHE_CONTROL: u32 = 0x0002_0000;
 const GLOBAL_PIPELINE_RANGE_SIZE: u64 = 0x0000_ffff_ffff_ff00;
 const DEPTH_CLEAR: u32 = 1;
 const STENCIL_CLEAR: u32 = 2;
@@ -1619,26 +1621,31 @@ unsafe extern "system" fn sync_cache(
     size: u64,
 ) {
     let list = unsafe { &*this };
-    if (address, size) != (0, GLOBAL_PIPELINE_RANGE_SIZE)
-        || !matches!(
-            (list.guest.kind, flags, control),
-            (
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                DIRECT_CACHE_SYNC_FLAGS,
-                DIRECT_CACHE_SYNC_CONTROL
-            ) | (
-                D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                COMPUTE_CACHE_SYNC_FLAGS,
-                COMPUTE_CACHE_SYNC_CONTROL
-            )
+    let request = (list.guest.kind, flags, control);
+    let texture_cache = request
+        == (
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            TEXTURE_CACHE_FLAGS,
+            TEXTURE_CACHE_CONTROL,
+        );
+    let paired = matches!(
+        request,
+        (
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            DIRECT_CACHE_SYNC_FLAGS,
+            DIRECT_CACHE_SYNC_CONTROL
+        ) | (
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            COMPUTE_CACHE_SYNC_FLAGS,
+            COMPUTE_CACHE_SYNC_CONTROL
         )
-    {
+    );
+    if (address, size) != (0, GLOBAL_PIPELINE_RANGE_SIZE) || !(texture_cache || paired) {
         unsupported_slot::<COMMAND_LIST, 131>();
     }
-    let covered = list
-        .recording
-        .lock()
-        .is_ok_and(|mut recording| std::mem::take(&mut recording.pending_cache_sync));
+    let covered = list.recording.lock().is_ok_and(|mut recording| {
+        !recording.closed && (texture_cache || std::mem::take(&mut recording.pending_cache_sync))
+    });
     if !covered {
         unsupported_slot::<COMMAND_LIST, 131>();
     }
