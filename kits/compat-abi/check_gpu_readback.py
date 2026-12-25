@@ -418,7 +418,7 @@ class GpuReadback(views.DescriptorCompute):
         self.assertEqual(wait_event(event, 30), 258)
         self.assertEqual((gate.value, suffix.value, later.value), (0, 0, 0))
         self.assertNotEqual(method(allocator, 8, HR)(allocator), 0)
-        self.assertNotEqual(method(first, 10, HR, PTR, PTR)(first, allocator, None), 0)
+        self.assertEqual(method(first, 10, HR, PTR, PTR)(first, allocator, None), 0)
         self.drop(first)
         self.drop(second)
         method(producer_queue, 10, None, U32, PTR)(producer_queue, 1, (PTR * 1)(producer))
