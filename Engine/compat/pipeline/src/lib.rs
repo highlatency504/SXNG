@@ -16,4 +16,4 @@ pub use interface::{
 };
 pub use native::serialize_versioned;
 pub use pipeline::{Factory, Pipeline, Stage};
-pub use stream::{GraphicsState, MAX_STREAM, PipelineStream};
+pub use stream::{GraphicsState, MAX_STREAM, PipelineStream, RECTANGLE_TOPOLOGY};

@@ -1,6 +1,8 @@
 use std::{ffi::c_void, slice};
 
-use sxng_pipeline::{Factory, GraphicsState, MAX_STREAM, PipelineStream, Stage};
+use sxng_pipeline::{
+    Factory, GraphicsState, MAX_STREAM, PipelineStream, RECTANGLE_TOPOLOGY, Stage,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::{
     Win32::Foundation::{E_INVALIDARG, E_NOTIMPL},
@@ -11,6 +13,7 @@ use super::{
     compute::{self, Output, PipelineKind},
     device::Device,
     guest_program::{self, MAX_SHADER_BYTES},
+    rectangles,
 };
 
 const _: () = assert!(size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>() == 656);
@@ -168,7 +171,18 @@ unsafe fn create_graphics(
         Ok(factory) => factory,
         Err(error) => return *error,
     };
-    let kind = if stages
+    let geometry;
+    let kind = if state.topology == RECTANGLE_TOPOLOGY {
+        geometry = match rectangles::compile(&stages) {
+            Ok(code) => code,
+            Err(error) => return error,
+        };
+        stages.push(Stage {
+            kind: 5,
+            code: &geometry,
+        });
+        PipelineKind::Rectangles
+    } else if stages
         .iter()
         .any(|stage| stage.kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32)
     {

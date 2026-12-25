@@ -844,6 +844,8 @@ impl List {
                 }
                 let kind = if matches!(call, writeback::ShaderCall::Mesh) {
                     PipelineKind::Mesh
+                } else if recording.raster.uses_rectangles() {
+                    PipelineKind::Rectangles
                 } else {
                     PipelineKind::Graphics
                 };

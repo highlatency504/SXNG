@@ -12,7 +12,7 @@ use super::{
     cache::{Cache, Lookup, Outcome},
     diagnostic::{Failure, Phase},
     identity::{AdapterIdentity, Content, Digest},
-    stream::GraphicsState,
+    stream::{GraphicsState, RECTANGLE_TOPOLOGY},
 };
 
 pub const GRAPHICS: u32 = 1;
@@ -312,6 +312,14 @@ impl Factory {
     ) -> Result<Pipeline, Failure> {
         Self::graphics_stages(stages)?;
         let mesh = stages.iter().any(|stage| stage.kind == MS);
+        let topology = if state.topology == RECTANGLE_TOPOLOGY {
+            if !stages.iter().any(|stage| stage.kind == GS) {
+                return Err(Failure::invalid(Phase::State).at_subobject(TOPOLOGY, usize::MAX));
+            }
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+        } else {
+            state.topology
+        };
         if !mesh && state.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED {
             return Err(Failure::invalid(Phase::State).at_subobject(TOPOLOGY, usize::MAX));
         }
@@ -356,7 +364,7 @@ impl Factory {
             }
             writer.push(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY.0 as u32,
-                &state.topology,
+                &topology,
             );
             writer.push(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS.0 as u32,

@@ -30,11 +30,29 @@ use super::{
 pub(super) const DEPTH_BOUNDS_SLOT: usize = 70;
 pub(super) const DEPTH_ORDER_SLOT: usize = 75;
 pub(super) const QUAD_MASK_SLOT: usize = 142;
+const RECTANGLE_LIST: i32 = 17;
 const DEFAULT_DEPTH_BOUNDS: [f32; 2] = [0.0, 1.0];
+
+#[derive(Clone, Copy)]
+enum Topology {
+    Native(D3D_PRIMITIVE_TOPOLOGY),
+    Rectangles,
+}
+
+impl Topology {
+    fn host(self) -> D3D_PRIMITIVE_TOPOLOGY {
+        match self {
+            Self::Native(value) => value,
+            Self::Rectangles => {
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Raster {
-    topology: Option<D3D_PRIMITIVE_TOPOLOGY>,
+    topology: Option<Topology>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -66,6 +84,10 @@ impl Targets {
 }
 
 impl Raster {
+    pub(super) fn uses_rectangles(&self) -> bool {
+        matches!(self.topology, Some(Topology::Rectangles))
+    }
+
     pub(super) fn ready(&self, mesh: bool) -> bool {
         (mesh || self.topology.is_some())
             && !self.viewports.is_empty()
@@ -81,7 +103,7 @@ impl Raster {
         }
         unsafe {
             if let Some(topology) = self.topology {
-                native.IASetPrimitiveTopology(topology);
+                native.IASetPrimitiveTopology(topology.host());
             }
             if !self.viewports.is_empty() {
                 native.RSSetViewports(&self.viewports);
@@ -131,14 +153,21 @@ pub(super) unsafe fn input<'a, T>(count: u32, data: *const T, limit: u32) -> Opt
 
 pub(super) unsafe extern "system" fn topology(this: *const List, topology: i32) {
     let list = unsafe { &*this };
-    if !matches!(topology, 1..=5 | 10..=13 | 33..=64)
-        || !list.record_graphics(|recording| {
-            let topology = D3D_PRIMITIVE_TOPOLOGY(topology);
-            recording.raster.topology = Some(topology);
-            unsafe { recording.native.list.IASetPrimitiveTopology(topology) };
-            Some(())
-        })
-    {
+    let topology = match topology {
+        1..=5 | 10..=13 | 33..=64 => Topology::Native(D3D_PRIMITIVE_TOPOLOGY(topology)),
+        RECTANGLE_LIST => Topology::Rectangles,
+        _ => unsupported_slot::<COMMAND_LIST, 20>(),
+    };
+    if !list.record_graphics(|recording| {
+        recording.raster.topology = Some(topology);
+        unsafe {
+            recording
+                .native
+                .list
+                .IASetPrimitiveTopology(topology.host())
+        };
+        Some(())
+    }) {
         unsupported_slot::<COMMAND_LIST, 20>()
     }
 }

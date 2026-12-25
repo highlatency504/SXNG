@@ -40,6 +40,7 @@ const MESH: u32 = 25;
 const CONSOLE_AMPLIFICATION: u32 = 23;
 const CONSOLE_MESH: u32 = 24;
 const CONSOLE_FIRST_EXTENSION: u32 = 25;
+pub const RECTANGLE_TOPOLOGY: D3D12_PRIMITIVE_TOPOLOGY_TYPE = D3D12_PRIMITIVE_TOPOLOGY_TYPE(19);
 
 pub struct Element {
     name: CString,
@@ -300,7 +301,7 @@ impl PipelineStream {
             }
             at = end.next_multiple_of(ALIGNMENT).min(stream.len());
         }
-        state.validate()?;
+        state.validate(console)?;
         Ok(Self {
             state,
             root,
@@ -344,11 +345,11 @@ impl GraphicsState {
             depth_format: desc.DSVFormat,
             samples: desc.SampleDesc,
         };
-        state.validate()?;
+        state.validate(true)?;
         Ok(state)
     }
 
-    fn validate(&self) -> Result<(), Failure> {
+    fn validate(&self, console: bool) -> Result<(), Failure> {
         let invalid = |kind: u32| Failure::invalid(Phase::State).at_subobject(kind, usize::MAX);
         let count = self.targets.NumRenderTargets as usize;
         if count > 8
@@ -364,7 +365,8 @@ impl GraphicsState {
         if !(0..=2).contains(&self.strip_cut.0) {
             return Err(invalid(STRIP_CUT));
         }
-        if !(0..=4).contains(&self.topology.0) {
+        if !(0..=4).contains(&self.topology.0) && !(console && self.topology == RECTANGLE_TOPOLOGY)
+        {
             return Err(invalid(TOPOLOGY));
         }
         Ok(())

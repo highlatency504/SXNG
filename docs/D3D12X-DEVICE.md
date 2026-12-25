@@ -102,6 +102,10 @@ The layout 2 depth-bounds setter (slot 70) records the provided bounds on the na
 
 The layout 2 quad mask (slot 142) has four 16-bit pixel masks. The native pipeline already supplies equivalent coverage when all four masks enable exactly the same active samples as its pipeline sample mask. SXNG accepts that equivalent case, including full masks on the usual unrestricted pipeline. Before a graphics pipeline is bound, the setter accepts the full mask. Masks that would change active coverage raise the command-list diagnostic.
 
+Rectangle-list draws use console pipeline topology 19 and command-list topology 17. SXNG generates a geometry stage from the vertex shader's output signature, identifies the diagonal and emits the two triangles on the GPU. The same pipeline covers direct, indexed and indirect draws. SXNG preserves the original primitive ID and uses the first vertex's integer attributes on both triangles. The supported path uses 32-bit float or integer vertex outputs and a vertex pipeline with no guest geometry or tessellation stage.
+
+The adapter uses the Windows shader compiler for Shader Model 5 and DirectX Shader Compiler for DXIL. For DXIL rectangle pipelines, place `dxcompiler.dll` and the matching `dxil.dll` beside the application, or set `SXNG_DXCOMPILER_PATH` to an absolute path to the SDK compiler. The adapter reuses up to 64 generated layouts per compiler in-process.
+
 The legacy description borrows standard descriptor fields during creation. Its guest root field is a pointer to an SXNG guest object. It never transfers ownership of a native COM pointer. The stream subobjects start at eight-byte boundaries. Shader bytecode, input elements and semantic names remain readable until PSO creation returns. The allocator owns the resources needed after the guest releases its pipeline and descriptors. The platform serializer is resolved once from the system D3D12 runtime for both the standalone pipeline library and the guest ABI.
 
 ## Guest acceleration structures
