@@ -1,0 +1,35 @@
+# SXNG first-frame laboratory
+
+This kit drives a synthetic first frame through the guest graphics ABI of the D3D12.X adapter and the presentation module. Each phase is a separate case, so the report shows which capabilities already work end to end and the exact entry point where integration stops.
+
+## Reproduction
+
+Build the product engine in Release with the presentation module and pass its output directory. The run needs Windows x64, a hardware D3D12 adapter, an interactive desktop and Python 3.13. Reserve the GPU before running.
+
+```powershell
+python -B kits/first-frame/check.py $release
+python -B kits/first-frame/check.py $release --require-frame
+```
+
+The default run passes when every available phase passes and lists each pending phase with the entry point that raised the unsupported-slot diagnostic `0xE0535801`. With `--require-frame`, a pending phase fails the run. Use it to accept the integrated first frame.
+
+The kit reuses the device, resource, descriptor and command helpers of [`kits/compat-abi`](../compat-abi/).
+
+## Phases
+
+| Phase | Workload | Acceptance |
+| --- | --- | --- |
+| F01 | A compute shader writes a 64x40 R8G8B8A8 pattern through a typed texture UAV on a guest direct list. | The texture copied to a readback buffer matches the pattern for every texel. |
+| F02 | A guest render target view clears the same kind of texture, then clears a rectangle with a second color. | Every texel matches the expected color. |
+| F03 | The presentation module creates a hidden window in the same process as the adapter. | Creation, the window handle and destruction succeed. |
+| F04 | The guest direct queue clears both halves of a texture, submits the list with an origin token and presents one full-surface 72-byte plane. | Every captured window RGB pixel matches the expected two-color result after the guest releases the source. Missing plane pointers and unsupported plane counts return explicit errors. |
+| F05 | The guest device creates a graphics pipeline from a legacy description and a console-numbered stream, binds an RTV and a shader-visible tint buffer, and draws a clipped triangle with synthetic DirectX bytecode. | Both pipelines match the expected color of every pixel after the fence. The guest releases the pipeline, RTV heap and target before retirement. An empty description fails with a cleared output. |
+| F06 | The direct list records a completion write and a 64-bit value wait between raster setup and the triangle draw. | The color of every pixel after the fence matches F05 without rebinding guest state. |
+| F07 | A value wait separates the two fills in F04. A second CPU thread calls `PresentX` while the suffix is blocked. | Presentation and the guest fence stay pending until the CPU releases the wait. The displayed pixels then match F04. |
+| F08 | A compute shader writes the F01 pattern. Grouped texture barriers transition the surface to a render target, then through compute-accessible generic read to a copy source. | A rectangle drawn between the barriers replaces the expected pixels. Every pixel outside that rectangle retains the shader's output. A malformed group is rejected before recording. |
+| F09 | A global group and a whole-buffer group separate two GPU copies to the same destination. | Readback contains the second copy byte for byte. A buffer barrier with a partial range reports a diagnostic. |
+| F10 | The guest submits the F04 frame with an origin token and extended submission option word 3. | The fence completes and the frame matches F04 pixel for pixel. Option word 4 reports a diagnostic before execution. |
+| F11 | The guest creates an addressed 2560×1440 RGBA16 float texture in unordered-access layout, writes it through a UAV and clears a subrectangle through an RTV. | The resource reports the guest address and both capabilities. The GPU readback preserves the expected half-float texels from both operations. |
+| F12 | The guest writes a typed R32_UINT texture through a UAV. The addressed texture uses guest storage layout `0x102` and has no render-target flag. | The guest descriptor preserves the storage layout and address. The GPU readback matches all 32 unsigned integer texels. |
+
+F04 exercises presentation and F05 exercises the raster pipeline and color readback. Guest-native shader translation and game rendering are tracked separately.

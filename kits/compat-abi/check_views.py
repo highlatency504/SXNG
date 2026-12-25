@@ -117,6 +117,46 @@ void main()
 }
 """
 
+NULL_TEXTURE_SHADER = b"""
+Texture1D<uint> one : register(t0);
+Texture1DArray<uint> one_array : register(t1);
+Texture2D<uint> two : register(t2);
+Texture2DArray<uint> two_array : register(t3);
+Texture2DMS<uint, 4> samples : register(t4);
+Texture2DMSArray<uint, 4> sample_array : register(t5);
+Texture3D<uint> three : register(t6);
+RWBuffer<uint> output_data : register(u0);
+RWTexture1D<uint> write_one : register(u1);
+RWTexture1DArray<uint> write_one_array : register(u2);
+RWTexture2D<uint> write_two : register(u3);
+RWTexture2DArray<uint> write_two_array : register(u4);
+RWTexture3D<uint> write_three : register(u5);
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    output_data[0] = 0x12345678;
+    output_data[1] = one.Load(int2(0, 0));
+    output_data[2] = one_array.Load(int3(0, 0, 0));
+    output_data[3] = two.Load(int3(0, 0, 0));
+    output_data[4] = two_array.Load(int4(0, 0, 0, 0));
+    output_data[5] = samples.Load(int2(0, 0), 0);
+    output_data[6] = sample_array.Load(int3(0, 0, 0), 0);
+    output_data[7] = three.Load(int4(0, 0, 0, 0));
+    write_one[0] = 77;
+    write_one_array[uint2(0, 0)] = 77;
+    write_two[uint2(0, 0)] = 77;
+    write_two_array[uint3(0, 0, 0)] = 77;
+    write_three[uint3(0, 0, 0)] = 77;
+    DeviceMemoryBarrier();
+    output_data[8] = write_one[0];
+    output_data[9] = write_one_array[uint2(0, 0)];
+    output_data[10] = write_two[uint2(0, 0)];
+    output_data[11] = write_two_array[uint3(0, 0, 0)];
+    output_data[12] = write_three[uint3(0, 0, 0)];
+}
+"""
+
 
 class CopyLocation(c.Structure):
     _fields_ = [
@@ -171,7 +211,7 @@ class Transition(c.Structure):
     ]
 
 
-def compile_shader(source=SHADER):
+def compile_shader(source=SHADER, profile=b"cs_5_1"):
     compiler = c.WinDLL("d3dcompiler_47.dll", winmode=0x800)
     compile_hlsl = bind(
         compiler, "D3DCompile", HR, c.c_char_p, ADDRESS, c.c_char_p, PTR, PTR,
@@ -180,7 +220,7 @@ def compile_shader(source=SHADER):
     result, errors = PTR(), PTR()
     status = compile_hlsl(
         source, len(source), b"sxng-descriptor-check.hlsl", None, None,
-        b"main", b"cs_5_1", 1 << 11, 0, c.byref(result), c.byref(errors),
+        b"main", profile, 1 << 11, 0, c.byref(result), c.byref(errors),
     )
     details = blob_bytes(errors).decode(errors="replace") if errors.value else ""
     if status != 0:
@@ -337,13 +377,66 @@ class DescriptorCompute(unittest.TestCase):
                          NOT_IMPLEMENTED)
         self.assertIsNone(rejected.value)
 
+    def test_null_texture_views_keep_their_dimensions_and_discard_writes(self):
+        device = self.device
+        shader_dimensions = range(2, 11)
+        unordered_dimensions = (2, 3, 4, 5, 8)
+        root = self.root_signature((((0, len(shader_dimensions), 0), (1, 1 + len(unordered_dimensions), 0)),))
+        shader = compile_shader(NULL_TEXTURE_SHADER)
+        desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
+        result_words = 13
+        result_bytes = result_words * 4
+        output = self.buffer(result_bytes, 1, 0, flags=4)
+        readback = self.buffer(result_bytes, 3, 0x400)
+        heap = self.heap(len(shader_dimensions) + len(unordered_dimensions) + 1, True)
+        start = method(heap, 10, ADDRESS)(heap)
+        create_srv = method(device, 18, None, PTR, PTR, ADDRESS)
+        for index, dimension in enumerate(shader_dimensions):
+            desc = (U32 * 10)(R32_UINT, dimension, DEFAULT_COMPONENT_MAPPING, 0, 0, 1)
+            create_srv(device, None, c.byref(desc), start + index * STRIDE)
+        create_uav = method(device, 19, None, PTR, PTR, PTR, ADDRESS)
+        uav_start = start + len(shader_dimensions) * STRIDE
+        output_view = (U32 * 10)(R32_UINT, BUFFER, 0, 0, result_words)
+        create_uav(device, output, None, c.byref(output_view), uav_start)
+        for index, dimension in enumerate(unordered_dimensions, start=1):
+            desc = (U32 * 10)(R32_UINT, dimension)
+            create_uav(device, None, None, c.byref(desc), uav_start + index * STRIDE)
+        self.recorder()
+        method(self.commands, 25, None, PTR)(self.commands, program)
+        method(self.commands, 32, None, U32, PTR)(self.commands, 1, (PTR * 1)(heap))
+        method(self.commands, 33, None, PTR)(self.commands, root)
+        method(self.commands, 35, None, U32, ADDRESS)(self.commands, 0, start)
+        self.transition(output, 0, 8)
+        method(self.commands, 14, None, U32, U32, U32)(self.commands, 1, 1, 1)
+        self.transition(output, 8, 0x800)
+        self.copy_buffer(readback, output, result_bytes)
+        self.submit(1)
+        self.finish(1)
+        self.assertEqual(struct.unpack(f"<{result_words}I", self.read(readback, result_bytes)),
+                         (0x12345678,) + (0,) * (result_words - 1))
+
     def test_shader_reads_copied_cbv_and_srv_and_writes_uav(self):
+        self.check_copied_buffer_views(False)
+
+    def test_create_compute_pipeline_x_executes_the_same_shader(self):
+        self.check_copied_buffer_views(True)
+
+    def check_copied_buffer_views(self, extended):
         self.assertEqual(c.sizeof(Transition), 32)
         device = self.device
         root = self.root_signature()
         shader = compile_shader()
         desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
-        program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
+        if extended:
+            create = method(device, 62, HR, PTR, U32, PTR, PTR, OUT)
+            rejected = PTR(1)
+            self.assertEqual(create(device, c.byref(desc), 1, None, guid(PIPELINE), c.byref(rejected)),
+                             NOT_IMPLEMENTED)
+            self.assertIsNone(rejected.value)
+            program = self.create_object(62, PIPELINE, (PTR, U32, PTR), c.byref(desc), 0, None)
+        else:
+            program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
         byte_count = ARRAY_LENGTH * c.sizeof(U32)
         input_start, output_start = 17, 5
         constants = self.buffer(512, 2, 0xAC3)
@@ -687,6 +780,137 @@ class DescriptorCompute(unittest.TestCase):
                 start = level.offset - 2048 + row * 256
                 end = start + level.width * 2
                 self.assertEqual(actual[start + 2048:end + 2048], payload[start:end], f"mip {index}, row {row}")
+
+    def test_committed_resource3_preserves_guest_metadata_and_clears_after_transition(self):
+        self.recorder()
+        create = method(self.device, 127, HR, PTR, U32, PTR, U32, PTR, PTR, U32, PTR, PTR, OUT)
+        heap = HeapProperties(1, 0, 0, 1, 1)
+        desc = AddressBufferDesc(TEXTURE2D, 0, 8, 4, 1, 1, R8G8B8A8_UNORM, 1, 0, 0, 0x300005)
+        color = (c.c_float * 4)(64 / 255, 128 / 255, 1, 1)
+        clear = ClearValue(R8G8B8A8_UNORM, color)
+
+        def make(layout=3, heap_flags=8, protected=None, count=0, formats=None, expected=0):
+            texture = PTR(1)
+            packet = c.create_string_buffer(c.sizeof(desc) + 1)
+            c.memmove(c.byref(packet, 1), c.byref(desc), c.sizeof(desc))
+            status = create(self.device, c.byref(heap), heap_flags, c.byref(packet, 1), layout,
+                            c.byref(clear), protected, count, formats, guid(RESOURCE), c.byref(texture))
+            self.assertEqual(status, expected)
+            if expected:
+                self.assertIsNone(texture.value)
+                return None
+            return self.own(texture)
+
+        texture = make()
+        reported = BufferDesc()
+        flags = U32()
+        method(texture, 10, None, PTR)(texture, c.byref(reported))
+        for name, _ in BufferDesc._fields_:
+            self.assertEqual(getattr(reported, name), getattr(desc, name), name)
+        self.assertEqual(method(texture, 14, HR, PTR, PTR)(texture, None, c.byref(flags)), 0)
+        self.assertEqual(flags.value, 8)
+        make(layout=12, expected=NOT_IMPLEMENTED)
+        make(protected=1, expected=NOT_IMPLEMENTED)
+        make(count=1, expected=INVALID_ARGUMENT)
+        make(count=1, formats=c.byref(U32(R8G8B8A8_UNORM)), expected=NOT_IMPLEMENTED)
+        desc.feedback[0] = 4
+        make(expected=NOT_IMPLEMENTED)
+
+        targets = self.heap(1, False, 2)
+        start = method(targets, 9, ADDRESS)(targets)
+        method(self.device, 20, None, PTR, PTR, ADDRESS)(self.device, texture, None, start)
+        self.transition(texture, 8, RENDER_TARGET)
+        method(self.commands, 52, None, ADDRESS, PTR, U32, PTR)(self.commands, start, color, 0, None)
+        self.transition(texture, RENDER_TARGET, COPY_SOURCE)
+        readback = self.buffer(1024, 3, 0x400)
+        self.copy_texture(placed(readback, 0, 8, 4), subresource(texture, 0))
+        self.submit(1)
+        self.finish(1)
+        actual = self.read(readback, 1024)
+        for row in range(4):
+            self.assertEqual(actual[row * 256:row * 256 + 32], bytes((64, 128, 255, 255)) * 8)
+
+    def test_addressed_msaa_color_resolves_and_depth_is_readable(self):
+        import check_xmem as memory
+
+        device = self.device
+        memory.XMEM = self.modules[0]
+        base = memory.reserve_graphics(2)
+        frames = memory.physical_frames(2)
+        self.addCleanup(memory.release_placeholder, base, 2)
+        self.addCleanup(memory.release_frames, frames)
+        self.addCleanup(memory.map_frames, base, 2)
+        self.assertEqual(memory.map_frames(base, 2, frames), base)
+
+        def surface(fmt, flags, address=base):
+            desc = AddressBufferDesc(TEXTURE2D, 0, 4, 2, 1, 1, fmt, 4, 0, 0, flags)
+            return self.create_object(133, RESOURCE, (ADDRESS, PTR, c.c_int32, PTR),
+                                      address, c.byref(desc), 6, None)
+
+        color, depth = surface(R8G8B8A8_UNORM, 1), surface(19, 2)
+        self.assertNotEqual(color.value, depth.value)
+        for resource, fmt in ((color, R8G8B8A8_UNORM), (depth, 19)):
+            self.assertEqual(method(resource, 11, U64)(resource), base)
+            reported = BufferDesc()
+            method(resource, 10, None, PTR)(resource, c.byref(reported))
+            self.assertEqual((reported.format, reported.samples), (fmt, 4))
+
+        color_heap, depth_heap = self.heap(1, False, 2), self.heap(1, False, 3)
+        color_slot, depth_slot = [method(heap, 9, ADDRESS)(heap) for heap in (color_heap, depth_heap)]
+        method(device, 20, None, PTR, PTR, ADDRESS)(device, color, None, color_slot)
+        depth_view = (U32 * 3)(20, 5, 0)
+        method(device, 21, None, PTR, PTR, ADDRESS)(device, depth, depth_view, depth_slot)
+        views = self.heap(2, True)
+        start = method(views, 9, ADDRESS)(views)
+        depth_srv = (U32 * 3)(21, 6, DEFAULT_COMPONENT_MAPPING)
+        method(device, 18, None, PTR, PTR, ADDRESS)(device, depth, depth_srv, start)
+        sampled = self.texture(4, 1, 1, R32_UINT, 8, flags=4)
+        output = (U32 * 4)(R32_UINT, TEXTURE2D_VIEW, 0, 0)
+        method(device, 19, None, PTR, PTR, PTR, ADDRESS)(device, sampled, None, output, start + STRIDE)
+        root = self.root_signature((((0, 1, 0), (1, 1, 0)),))
+        shader = compile_shader(b"""
+            Texture2DMS<float, 4> source : register(t0);
+            RWTexture2D<uint> target : register(u0);
+            [numthreads(4,1,1)] void main(uint3 id : SV_DispatchThreadID) {
+                target[id.xy] = asuint(source.Load(int2(0, 0), id.x));
+            }
+        """)
+        compute = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+        program = self.create_object(11, PIPELINE, (PTR,), c.byref(compute))
+        resolved = self.texture(4, 2, 1, R8G8B8A8_UNORM, 0x1000)
+        readback = self.buffer(768, 3, 0x400)
+
+        self.recorder()
+        commands = self.commands
+        self.transition(color, 0xC0, RENDER_TARGET)
+        self.transition(depth, 0xC0, DEPTH_WRITE)
+        values = (c.c_float * 4)(64 / 255, 128 / 255, 191 / 255, 1.0)
+        method(commands, 52, None, ADDRESS, PTR, U32, PTR)(commands, color_slot, values, 0, None)
+        method(commands, 51, None, ADDRESS, U32, c.c_float, c.c_uint8, U32, PTR)(
+            commands, depth_slot, 3, 0.375, 0x5D, 0, None)
+        self.transition(color, RENDER_TARGET, 0x2000)
+        resolve = method(commands, 19, None, PTR, U32, PTR, U32, U32)
+        self.assert_diagnostic(resolve, commands, resolved, 1, color, 0, R8G8B8A8_UNORM)
+        resolve(commands, resolved, 0, color, 0, R8G8B8A8_UNORM)
+        self.transition(resolved, 0x1000, COPY_SOURCE)
+        self.copy_texture(placed(readback, 0, 4, 2), subresource(resolved, 0))
+
+        self.transition(depth, DEPTH_WRITE, 0x40)
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(views))
+        method(commands, 35, None, U32, ADDRESS)(commands, 0, method(views, 10, ADDRESS)(views))
+        method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
+        self.transition(sampled, 8, COPY_SOURCE)
+        self.copy_texture(placed(readback, 512, 4, 1, R32_UINT), subresource(sampled, 0))
+        self.submit(1)
+        self.drop(color)
+        self.drop(depth)
+        self.finish(1)
+        actual = self.read(readback, 768)
+        for row in (0, 256):
+            self.assertEqual(actual[row:row + 16], bytes((64, 128, 191, 255)) * 4)
+        self.assertEqual(struct.unpack_from("<4f", actual, 512), (0.375,) * 4)
 
     def test_render_and_depth_views_clear_the_selected_texture_regions(self):
         device = self.device
