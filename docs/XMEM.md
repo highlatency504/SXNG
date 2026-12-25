@@ -22,6 +22,8 @@
 
 The main executable may export `__XMemAllocationHooks__` as a readable, aligned pair of allocation and release pointers. The adapter checks both targets for executable protection before calling them. An export containing two null pointers uses the default path. A malformed pair is rejected. The guest updates the table only when allocation callbacks and their users are quiescent. Default allocation and free entry points stay available to callbacks.
 
+Default allocation accepts the DSP work-memory attributes `0xf0814000` as 64 KiB-aligned CPU storage. These attributes use the same allocation registry and release operation as ordinary CPU memory. They do not register the allocation as a graphics range.
+
 The default allocator accepts the graphics allocator class 128 with the write-combined memory attribute and a 64 KiB or 2 MiB page class. Alignment exponents from 2 through 16 use the selected page class alignment. The host allocation uses the configured graphics address space and is registered for graphics reads. Default free releases only allocations owned by the default allocator. A display resource that consumes memory through the guest callbacks owns that address and the captured release callback until final guest resource release.
 
 
