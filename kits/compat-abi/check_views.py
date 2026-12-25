@@ -329,7 +329,7 @@ class DescriptorCompute(unittest.TestCase):
         finally:
             method(resource, 9, None, U32, PTR)(resource, 0, c.byref(Range(offset, offset + len(data))))
 
-    def root_signature(self, tables=(((2, 1, 0), (0, 2, 0), (1, 1, 0)),)):
+    def root_signature(self, tables=(((2, 1, 0), (0, 2, 0), (1, 1, 0)),), *, flags=0):
         self.assertEqual(c.sizeof(DescriptorRange), 20)
         self.assertEqual(c.sizeof(RootTableParameter), 32)
         arrays = [
@@ -341,7 +341,7 @@ class DescriptorCompute(unittest.TestCase):
         parameters = (RootTableParameter * len(arrays))(*(
             RootTableParameter(0, DescriptorTable(len(ranges), c.addressof(ranges)), 0) for ranges in arrays
         ))
-        request = VersionedRoot(1, RootDesc(len(parameters), c.addressof(parameters), 0, None, 0))
+        request = VersionedRoot(1, RootDesc(len(parameters), c.addressof(parameters), 0, None, flags))
         serialize = bind(self.modules[1], "D3D12SerializeVersionedRootSignature", HR, PTR, OUT, OUT)
         blob, errors = PTR(), PTR()
         status = serialize(c.byref(request), c.byref(blob), c.byref(errors))

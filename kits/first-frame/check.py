@@ -20,6 +20,8 @@ from desktop import capture_client, presentation_window  # noqa: E402
 WIDTH, HEIGHT = 64, 40
 R8G8B8A8_UNORM = 28
 R16G16B16A16_FLOAT = 10
+R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT = 19, 20
+R8_UINT = 62
 UNORDERED_SWIZZLE = 0x102
 COMPUTE_AND_TARGET = 4 | 1
 RENDER_TARGET, UNORDERED, COPY_SOURCE, COMMON = 0x4, 0x8, 0x800, 0
@@ -27,6 +29,8 @@ QUEUE_PRESENT_SLOT = 32
 DEVICE_GRAPHICS_PIPELINE_SLOT = 10
 GRAPHICS_PIPELINE_DESC_BYTES = 656
 REQUIRE_FRAME = False
+REQUIRE_VRS = False
+REQUIRE_DEPTH_BOUNDS = False
 PATTERN_SHADER = b"""
 RWTexture2D<unorm float4> target : register(u0);
 
@@ -53,7 +57,7 @@ RWTexture2D<uint> target : register(u0);
 [numthreads(8, 4, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    target[id.xy] = 0x10203040u + id.y * 8 + id.x;
+    target[id.xy] = 0x40u + id.y * 8 + id.x;
 }
 """
 
@@ -71,6 +75,47 @@ float4 main(uint id : SV_VertexID) : SV_Position
 PIXEL_SHADER = b"""
 cbuffer Tint : register(b0) { float4 color; }
 float4 main() : SV_Target0 { return color; }
+"""
+
+POSITION_SHADER = b"""
+float4 main(float4 position : SV_Position) : SV_Target0
+{
+    return float4(position.xy * (4.0 / 255.0), 0, 1);
+}
+"""
+
+RECT_VERTEX_SHADER = b"""
+struct Vertex {
+    float4 position : SV_Position;
+    float2 coordinates : TEXCOORD0;
+    nointerpolation uint marker : TEXCOORD1;
+};
+Vertex main(uint id : SV_VertexID)
+{
+    const float2 positions[] = {
+        float2(-0.5, 0.6), float2(0.5, 0.6), float2(-0.5, -0.6)
+    };
+    Vertex output;
+    output.position = float4(positions[id], 0, 1);
+    output.coordinates = (positions[id] * float2(1, -1) + 1) * float2(32, 20);
+    output.marker = id + 3;
+    return output;
+}
+"""
+
+RECT_PIXEL_SHADER = b"""
+float4 main(float4 position : SV_Position, float2 coordinates : TEXCOORD0,
+            nointerpolation uint marker : TEXCOORD1) : SV_Target0
+{
+    return float4(coordinates * (4.0 / 255.0), marker / 255.0, position.w);
+}
+"""
+
+STREAM_VERTEX_SHADER = b"""
+float4 main(float2 position : POSITION0, float2 offset : TEXCOORD0) : SV_Position
+{
+    return float4(position + offset, 0, 1);
+}
 """
 
 
@@ -113,8 +158,23 @@ class DepthStencil(c.Structure):
     ]
 
 
+class DepthStencil1(c.Structure):
+    _fields_ = [("base", DepthStencil), ("depth_bounds", U32)]
+
+
 class InputLayout(c.Structure):
     _fields_ = [("elements", PTR), ("count", U32)]
+
+
+class InputElement(c.Structure):
+    _fields_ = [
+        ("semantic", c.c_char_p), ("index", U32), ("format", U32), ("slot", U32),
+        ("offset", U32), ("classification", U32), ("instance_step", U32),
+    ]
+
+
+class VertexView(c.Structure):
+    _fields_ = [("address", U64), ("size", U32), ("stride", U32)]
 
 
 class TargetFormats(c.Structure):
@@ -361,16 +421,59 @@ class FirstFrame(views.DescriptorCompute):
         self.record_addressed_texture_write(target, views.R32_UINT, ADDRESSED_UINT_SHADER)
         pixels = self.read_addressed_target(target, views.R32_UINT, UNORDERED)
         for y in range(4):
-            expected = tuple(0x10203040 + y * 8 + x for x in range(8))
+            expected = tuple(0x40 + y * 8 + x for x in range(8))
             self.assertEqual(struct.unpack_from("<8I", pixels, y * 256), expected)
 
-    def addressed_target(self, width, height, format_value, layout, capabilities):
+    def frame_f13_addressed_texture_preserves_guest_placement_flags(self):
+        target = self.addressed_target(640, 360, R8_UINT, 0, COMPUTE_AND_TARGET,
+                                       placement_flags=0xC00000)
+        self.record_addressed_texture_write(target, R8_UINT, ADDRESSED_UINT_SHADER)
+        pixels = self.read_addressed_target(target, R8_UINT, UNORDERED)
+        for y in range(4):
+            self.assertEqual(pixels[y * 256:y * 256 + 8], bytes(range(0x40 + y * 8, 0x48 + y * 8)))
+
+    def frame_f14_addressed_depth_stencil_preserves_both_planes(self):
+        width, height = 8, 4
+        target = self.addressed_target(width, height, R32G8X24_TYPELESS, 0, 2,
+                                       placement_flags=0x04800000, initial_layout=6)
+        device = self.device
+        desc = views.BufferDesc()
+        method(target, 10, None, PTR)(target, c.byref(desc))
+        layouts, bytes_used = (views.Footprint * 2)(), U64()
+        method(device, 38, None, PTR, U32, U32, U64, PTR, PTR, PTR, PTR)(
+            device, c.byref(desc), 0, 2, 0, layouts, None, None, c.byref(bytes_used))
+        self.assertNotEqual(bytes_used.value, (1 << 64) - 1)
+
+        heap = self.heap(1, False, 3)
+        dsv = method(heap, 9, views.ADDRESS)(heap)
+        method(device, 21, None, PTR, PTR, views.ADDRESS)(
+            device, target, (U32 * 6)(D32_FLOAT_S8X24_UINT, 3, 0, 0), dsv)
+        self.recorder()
+        self.transition(target, 0xC0, views.DEPTH_WRITE)
+        method(self.commands, 51, None, views.ADDRESS, U32, c.c_float, c.c_uint8, U32, PTR)(
+            self.commands, dsv, 3, 0.375, 0x5A, 0, None)
+        self.transition(target, views.DEPTH_WRITE, COPY_SOURCE)
+        readback = self.buffer(bytes_used.value, 3, 0x400)
+        for plane, layout in enumerate(layouts):
+            location = views.CopyLocation(readback, 1, 0, layout.offset, layout.format,
+                                          layout.width, layout.height, layout.depth, layout.pitch)
+            self.copy_texture(location, views.subresource(target, plane))
+        self.submit(1)
+        self.finish(1)
+        pixels = self.read(readback, bytes_used.value)
+        for y in range(height):
+            depth_row, stencil_row = (layout.offset + layout.pitch * y for layout in layouts)
+            self.assertEqual(struct.unpack_from("<8f", pixels, depth_row), (0.375,) * width)
+            self.assertEqual(pixels[stencil_row:stencil_row + width], b"\x5a" * width)
+
+    def addressed_target(self, width, height, format_value, layout, capabilities, *,
+                         placement_flags=0x300000, initial_layout=3):
         guest = GuestMemory(self, private=True, private_bytes=32 << 20)
-        flags = 0x300000 | capabilities
+        flags = placement_flags | capabilities
         desc = views.AddressBufferDesc(views.TEXTURE2D, 0, width, height, 1, 1, format_value,
                                        1, 0, layout, flags)
         target = self.create_object(133, views.RESOURCE, (U64, PTR, U32, PTR),
-                                    guest.base, c.byref(desc), 3, None)
+                                    guest.base, c.byref(desc), initial_layout, None)
         reported = views.BufferDesc()
         method(target, 10, None, PTR)(target, c.byref(reported))
         self.assertEqual((reported.width, reported.height, reported.format, reported.layout, reported.flags),
@@ -504,9 +607,116 @@ class FirstFrame(views.DescriptorCompute):
         vertex = views.compile_shader(VERTEX_SHADER, b"vs_5_1")
         pixel = views.compile_shader(PIXEL_SHADER, b"ps_5_1")
         desc = triangle_description(root, vertex, pixel)
-        self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root, split=True)
+        self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root, split=True, rates=(0,))
 
-    def draw_triangle(self, slot, request, root, *, topology=True, split=False):
+    def frame_f15_shading_rate_changes_pixel_frequency(self):
+        if not REQUIRE_VRS:
+            self.skipTest("requires a variable-rate shading adapter")
+        root = self.root_signature((((2, 1, 0),),))
+        vertex = views.compile_shader(VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(POSITION_SHADER, b"ps_5_1")
+        desc = triangle_description(root, vertex, pixel)
+        baseline = self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root,
+                                      rates=(0,), read_positions=True)
+        coarse = self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root,
+                                    rates=(5,), split=True, read_positions=True)
+        restored = self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root,
+                                      rates=(5, 0), split=True, read_positions=True)
+        self.assertEqual(restored, baseline)
+        for y in range(12, 16, 2):
+            for x in range(20, 26, 2):
+                precise = {baseline[row][column * 4:column * 4 + 4]
+                           for row in (y, y + 1) for column in (x, x + 1)}
+                reduced = {coarse[row][column * 4:column * 4 + 4]
+                           for row in (y, y + 1) for column in (x, x + 1)}
+                self.assertEqual(precise, {bytes((4 * col + 2, 4 * row + 2, 0, 255))
+                                           for row in (y, y + 1) for col in (x, x + 1)})
+                self.assertEqual(len(reduced), 1)
+                self.assertEqual(next(iter(reduced))[2:], bytes((0, 255)))
+
+    def frame_f16_depth_bounds_filter_existing_depth(self):
+        if not REQUIRE_DEPTH_BOUNDS:
+            self.skipTest("requires a depth-bounds adapter")
+        root = self.root_signature((((2, 1, 0),),))
+        vertex = views.compile_shader(VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(PIXEL_SHADER, b"ps_5_1")
+        desc = triangle_description(root, vertex, pixel)
+        desc.depth.depth = 1
+        stream = b"".join(pipeline_subobject(tag, value) for tag, value in (
+            (0, root), (1, desc.vs), (2, desc.ps), (8, desc.blend), (9, U32(desc.sample_mask)),
+            (10, desc.rasterizer), (21, DepthStencil1(desc.depth, 1)), (14, U32(desc.topology)),
+            (15, TargetFormats(desc.formats, 1)), (16, U32(views.D32_FLOAT)), (17, desc.samples),
+        ))
+        packet = c.create_string_buffer(stream)
+        request = (U64 * 2)(len(stream), c.addressof(packet))
+        for bounds, visible in (
+            ((0.2, 0.4), (True, False)), ((0.5, 0.4), (False, False)),
+            ((float("nan"), 0.375), (True, False)), ((0, 1), (True, True)),
+        ):
+            with self.subTest(bounds=bounds):
+                self.draw_triangle(86, request, root, split=True, depth_filter=(bounds, visible))
+
+    def frame_f17_rectangle_list_renders_both_halves(self):
+        vertex = views.compile_shader(RECT_VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(RECT_PIXEL_SHADER, b"ps_5_1")
+        self.draw_rectangles(vertex, pixel)
+
+    def draw_rectangles(self, vertex, pixel):
+        root = self.root_signature((((2, 1, 0),),))
+        desc = triangle_description(root, vertex, pixel)
+        desc.topology = 19
+        stream = b"".join(pipeline_subobject(tag, value) for tag, value in (
+            (0, root), (1, desc.vs), (2, desc.ps), (8, desc.blend), (9, U32(desc.sample_mask)),
+            (10, desc.rasterizer), (11, desc.depth), (14, U32(desc.topology)),
+            (15, TargetFormats(desc.formats, 1)), (17, desc.samples),
+        ))
+        packet = c.create_string_buffer(stream)
+        request = (U64 * 2)(len(stream), c.addressof(packet))
+        expected = [
+            b"".join(bytes((4 * x + 2, 4 * y + 2, 3, 255)) if 18 <= x < 47 and 9 <= y < 30
+                     else b"\x00\x00\xff\xff" for x in range(WIDTH))
+            for y in range(HEIGHT)
+        ]
+        for slot, recipe in ((DEVICE_GRAPHICS_PIPELINE_SLOT, desc), (86, request)):
+            with self.subTest(slot=slot):
+                actual = self.draw_triangle(slot, recipe, root, split=True, rectangles=True, read_positions=True)
+                self.assertEqual(actual, expected)
+
+    def frame_f18_vertex_streams_keep_their_backing(self):
+        root = self.root_signature((((2, 1, 0),),), flags=1)
+        vertex = views.compile_shader(STREAM_VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(PIXEL_SHADER, b"ps_5_1")
+        desc = triangle_description(root, vertex, pixel)
+        elements = (InputElement * 2)(
+            InputElement(b"POSITION", 0, 16, 0, 0, 0, 0),
+            InputElement(b"TEXCOORD", 0, 16, 1, 0, 0, 0),
+        )
+        desc.input = InputLayout(c.addressof(elements), len(elements))
+        for clear_slot in (False, True):
+            with self.subTest(clear_slot=clear_slot):
+                self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root, split=True,
+                                   vertex_setup=lambda commands: self.bind_vertex_streams(commands, clear_slot))
+
+    def bind_vertex_streams(self, commands, clear_slot):
+        positions = self.buffer(24, 2, 0xAC3)
+        self.write_upload(positions, 0, struct.pack("<6f", -.5, .6, .5, .6, -.5, -.6))
+        position_address = method(positions, 11, U64)(positions)
+        guest = GuestMemory(self, private=True)
+        c.memmove(guest.address, struct.pack("<6f", *([.5, 0] * 3)), 24)
+        bind_vertices = method(commands, 48, None, U32, U32, PTR)
+        both = (VertexView * 2)(VertexView(position_address, 24, 8), VertexView(guest.address, 24, 8))
+        bind_vertices(commands, 0, 2, both)
+        bad = (VertexView * 2)(VertexView(guest.address, 24, 8), VertexView(1, 24, 8))
+        self.assert_diagnostic(bind_vertices, commands, 0, 2, bad)
+        self.assert_diagnostic(bind_vertices, commands, 31, 2, both)
+        self.drop(positions)
+        if clear_slot:
+            bind_vertices(commands, 1, 1, None)
+            return None
+        return lambda: c.memset(guest.address, 0, 24)
+
+    def draw_triangle(self, slot, request, root, *, topology=True, split=False, rates=(),
+                      read_positions=False, depth_filter=None, rectangles=False, vertex_setup=None):
         device = self.device
         create = method(device, slot, HR, PTR, PTR, c.POINTER(PTR))
         pipeline = PTR(1)
@@ -523,8 +733,23 @@ class FirstFrame(views.DescriptorCompute):
         method(device, 20, None, PTR, PTR, views.ADDRESS)(device, target, None, target_handle)
         method(commands, 52, None, views.ADDRESS, PTR, U32, PTR)(
             commands, target_handle, (c.c_float * 4)(0, 0, 1, 1), 0, None)
+        dsv = None
+        visible = (True, True)
+        if depth_filter is not None:
+            bounds, visible = depth_filter
+            depth = self.texture(WIDTH, HEIGHT, 1, views.D32_FLOAT, views.DEPTH_WRITE, flags=2)
+            depth_heap = self.heap(1, False, 3)
+            dsv = views.ADDRESS(method(depth_heap, 9, views.ADDRESS)(depth_heap))
+            method(device, 21, None, PTR, PTR, views.ADDRESS)(
+                device, depth, (U32 * 6)(views.D32_FLOAT, 3, 0, 0), dsv)
+            clear_depth = method(commands, 51, None, views.ADDRESS, U32, c.c_float, c.c_uint8, U32, PTR)
+            clear_depth(commands, dsv, 1, 0.25, 0, 0, None)
+            clear_depth(commands, dsv, 1, 0.75, 0, 1, c.byref(views.Rect(WIDTH // 2, 0, WIDTH, HEIGHT)))
+            set_bounds = method(commands, 70, None, c.c_float, c.c_float)
+            set_bounds(commands, 0, 0.5)
+            set_bounds(commands, *bounds)
         method(commands, 50, None, U32, PTR, c.c_int32, PTR)(
-            commands, 1, c.byref(target_handle), slot == 86, None)
+            commands, 1, c.byref(target_handle), slot == 86, c.byref(dsv) if dsv is not None else None)
 
         tint = self.buffer(256, 2, 0xAC3)
         self.write_upload(tint, 0, struct.pack("<4f", 1, 0, 0, 1))
@@ -540,11 +765,28 @@ class FirstFrame(views.DescriptorCompute):
         method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
         method(commands, 36, None, U32, views.ADDRESS)(commands, 0, gpu)
         if topology:
-            method(commands, 20, None, U32)(commands, 4)
+            method(commands, 20, None, U32)(commands, 17 if rectangles else 4)
         method(commands, 21, None, U32, PTR)(
             commands, 1, c.byref(Viewport(0, 0, WIDTH, HEIGHT, 0, 1)))
         method(commands, 22, None, U32, PTR)(commands, 1, c.byref(views.Rect(18, 9, 47, 30)))
+        for rate in rates:
+            combiners = (U32 * 2)(0, 0) if len(rates) == 1 else None
+            method(commands, 126, None, U32, PTR)(commands, rate, combiners)
+        before_submit = vertex_setup(commands) if vertex_setup is not None else None
         if split:
+            if depth_filter is None:
+                method(commands, 70, None, c.c_float, c.c_float)(commands, 0, 1)
+            depth_order = method(commands, 75, None, U32)
+            depth_order(commands, 0)
+            with self.assertRaises(OSError) as diagnostic:
+                depth_order(commands, 1)
+            self.assertEqual(diagnostic.exception.winerror & 0xFFFFFFFF, UNSUPPORTED_SLOT)
+            quad_mask = method(commands, 142, None, U64)
+            quad_mask(commands, 0xFFFFFFFFFFFFFFFF)
+            quad_mask(commands, 0x0001000100010001)
+            with self.assertRaises(OSError) as diagnostic:
+                quad_mask(commands, 0x0001000100010000)
+            self.assertEqual(diagnostic.exception.winerror & 0xFFFFFFFF, UNSUPPORTED_SLOT)
             guest = GuestMemory(self, private=True)
             write = method(commands, 72, None, U64, U64, U32, U32)
             write(commands, guest.address, 1, 0, 0)
@@ -557,11 +799,16 @@ class FirstFrame(views.DescriptorCompute):
         self.transition(target, RENDER_TARGET, COPY_SOURCE)
         self.copy_texture(views.placed(readback, 0, WIDTH, HEIGHT), views.subresource(target, 0))
         self.drop(target)
+        if before_submit is not None:
+            before_submit()
         self.submit(1)
         self.finish(1)
+        if read_positions:
+            return self.rows(readback)
         red, blue = bytes((255, 0, 0, 255)), bytes((0, 0, 255, 255))
         expected = [
-            b"".join(red if 18 <= x < 47 and 9 <= y < 30 and 24 * (x + .5 - 16) + 32 * (y + .5 - 8) < 768
+            b"".join(red if visible[x >= WIDTH // 2] and 18 <= x < 47 and 9 <= y < 30
+                     and 24 * (x + .5 - 16) + 32 * (y + .5 - 8) < 768
                      else blue for x in range(WIDTH))
             for y in range(HEIGHT)
         ]
@@ -581,13 +828,17 @@ class Report(unittest.TextTestResult):
 
 
 def main():
-    global REQUIRE_FRAME
+    global REQUIRE_FRAME, REQUIRE_VRS, REQUIRE_DEPTH_BOUNDS
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("--require-frame", action="store_true")
+    parser.add_argument("--require-vrs", action="store_true")
+    parser.add_argument("--require-depth-bounds", action="store_true")
     arguments = parser.parse_args()
     views.DIRECTORY = arguments.directory.resolve(strict=True)
     REQUIRE_FRAME = arguments.require_frame
+    REQUIRE_VRS = arguments.require_vrs
+    REQUIRE_DEPTH_BOUNDS = arguments.require_depth_bounds
     loader = unittest.TestLoader()
     loader.testMethodPrefix = "frame_"
     runner = unittest.TextTestRunner(verbosity=2, resultclass=Report)

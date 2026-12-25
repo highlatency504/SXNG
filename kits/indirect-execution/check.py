@@ -202,6 +202,20 @@ class IndirectGraphics(frame.FirstFrame):
                 self.action = action
                 self.frame_f05_guest_graphics_pipeline_draws_a_triangle()
 
+    def indirect_rectangles_match_the_direct_rectangle(self):
+        for action in (0, 1):
+            with self.subTest(action=action):
+                self.action = action
+                self.frame_f17_rectangle_list_renders_both_halves()
+
+    def indirect_dxil_rectangles_match_the_direct_rectangle(self):
+        if DXC is None:
+            self.skipTest("DXC is required for the DXIL rectangle comparison")
+        self.action = 0
+        vertex = compile_dxil(frame.RECT_VERTEX_SHADER, "vs_6_0")
+        pixel = compile_dxil(frame.RECT_PIXEL_SHADER, "ps_6_0")
+        self.draw_rectangles(vertex, pixel)
+
     def indirect_mesh_matches_the_direct_triangle(self):
         if DXC is None:
             self.skipTest("DXC is required for the mesh comparison")
@@ -245,6 +259,10 @@ def main():
     parser.add_argument("--dxc", type=Path)
     args = parser.parse_args()
     DXC = args.dxc or find_dxc()
+    if DXC:
+        compiler = DXC.resolve().with_name("dxcompiler.dll")
+        if compiler.is_file():
+            os.environ.setdefault("SXNG_DXCOMPILER_PATH", str(compiler))
     frame.REQUIRE_FRAME = True
     views.DIRECTORY = fixture.DIRECTORY = args.directory.resolve(strict=True)
     loader = unittest.TestLoader()

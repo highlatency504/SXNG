@@ -534,6 +534,29 @@ class XmemCheck(unittest.TestCase):
             self.assertTrue(WIN32.VirtualFree(address, 0, MEM_RELEASE))
         self.assertEqual(publish(token, 0), INVALID_ARGUMENT)
 
+    def test_private_writeback_token_rejects_a_released_graphics_allocation(self):
+        allocate = bind("XMemVirtualAlloc", ctypes.c_void_p, ctypes.c_void_p, SIZE_T,
+                        wintypes.DWORD, ctypes.c_uint64, wintypes.DWORD)
+        capture, publish, cancel = writeback_functions()
+        original = allocate(None, PAGE_BYTES, MEM_RESERVE_COMMIT, 3, PAGE_READWRITE)
+        self.assertTrue(original)
+        token = ctypes.c_uint64()
+        try:
+            self.assertEqual(capture(original, 32, ctypes.byref(token)), 0)
+        finally:
+            self.assertTrue(WIN32.VirtualFree(original, 0, MEM_RELEASE))
+
+        replacement = allocate(None, PAGE_BYTES, MEM_RESERVE_COMMIT, 3, PAGE_READWRITE)
+        self.assertTrue(replacement)
+        payload = ctypes.create_string_buffer(b"replay")
+        spans = (GraphicsWriteSpan * 1)((4, 6, ctypes.addressof(payload)))
+        try:
+            self.assertEqual(publish(token, spans, 1), INVALID_ARGUMENT)
+            self.assertEqual(ctypes.string_at(replacement, 32), bytes(32))
+        finally:
+            cancel(token)
+            self.assertTrue(WIN32.VirtualFree(replacement, 0, MEM_RELEASE))
+
     def test_graphics_value_reads_follow_the_original_mapped_backing(self):
         capture = bind("SxngCaptureGraphicsValue", ctypes.c_int32, SIZE_T, SIZE_T,
                        ctypes.POINTER(ctypes.c_uint64))

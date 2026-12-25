@@ -535,8 +535,8 @@ class GpuReadback(views.DescriptorCompute):
         self.assertEqual(contents[:guest.GUARD], guest.expected[:guest.GUARD])
         self.assertEqual(contents[guest.GUARD + 65 * 8:], guest.expected[guest.GUARD + 65 * 8:])
 
-    def exercise_address(self, separate_queues, invalidate=False):
-        guest = GuestMemory(self)
+    def exercise_address(self, separate_queues, invalidate=False, *, private=False):
+        guest = GuestMemory(self, private=private)
         c.memset(guest.address - guest.GUARD, 0xA7, guest.COVERAGE + 2 * guest.GUARD)
         desc = views.AddressBufferDesc(1, 0, guest.COVERAGE, 1, 1, 1, 0, 1, 0, 1, 0x20004)
         output = self.create_object(133, views.RESOURCE, (views.ADDRESS, PTR, c.c_int32, PTR),
@@ -641,6 +641,9 @@ class GpuReadback(views.DescriptorCompute):
     def test_address_uav_automatically_publishes_to_guest_memory(self):
         self.exercise_address(False)
 
+    def test_address_uav_publishes_to_registered_private_graphics_memory(self):
+        self.exercise_address(False, private=True)
+
     def test_address_uav_cross_queue_publication_detects_stale_mapping(self):
         self.exercise_address(True, invalidate=True)
 
@@ -658,7 +661,7 @@ class GpuReadback(views.DescriptorCompute):
         return self.create_object(11, views.PIPELINE, (PTR,), c.byref(desc))
 
     def record_address_dispatch(self, commands, root, pipeline, source, source_first, output, output_first,
-                                iterations, salt, *, placed_source=None):
+                                iterations, salt, *, placed_source=None, byte_view=False):
         constants = self.buffer(256, 2, 0xAC3)
         self.write_upload(constants, 0, struct.pack("<III", iterations, salt, 0))
         heap = self.heap(4, True)
@@ -675,7 +678,7 @@ class GpuReadback(views.DescriptorCompute):
         if placed_source is None:
             create_srv(self.device, source, c.byref(srv), start + views.STRIDE)
         else:
-            self.place_raw_srv(placed_source, source_first, start + views.STRIDE)
+            self.place_buffer_srv(placed_source, source_first, start + views.STRIDE, byte_view=byte_view)
         null_view = (U32 * 10)(views.R32_UINT, views.BUFFER, views.DEFAULT_COMPONENT_MAPPING, 0, 0, 0, LANES)
         create_srv(self.device, None, c.byref(null_view), start + 2 * views.STRIDE)
         method(self.device, 19, None, PTR, PTR, PTR, views.ADDRESS)(
@@ -687,14 +690,15 @@ class GpuReadback(views.DescriptorCompute):
         method(commands, 35, None, U32, views.ADDRESS)(commands, 0, table)
         method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
 
-    def place_raw_srv(self, guest, first, handle):
+    def place_buffer_srv(self, guest, first, handle, *, byte_view):
         create = method(self.device, 70, None, PTR, PTR, views.ADDRESS)
         resource = views.AddressBufferDesc(1, 0, guest.COVERAGE, 1, 1, 1, 0, 1, 0, 1, 0x20004)
-        desc = (U32 * 16)(39, views.BUFFER, views.DEFAULT_COMPONENT_MAPPING, 0, first, 0,
-                          LANES, 0, 1, 0, guest.address & MASK, guest.address >> 32)
+        format_value, flags, size = (62, 0, 1) if byte_view else (39, 1, 4)
+        desc = (U32 * 16)(format_value, views.BUFFER, views.DEFAULT_COMPONENT_MAPPING, 0, first, 0,
+                          LANES, 0, flags, 0, guest.address & MASK, guest.address >> 32)
         create(self.device, c.byref(resource), c.byref(desc), handle)
         before = c.string_at(handle, views.STRIDE)
-        desc[4] = guest.COVERAGE // 4 - 1
+        desc[4] = guest.COVERAGE // size - 1
         self.assert_diagnostic(create, self.device, c.byref(resource), c.byref(desc), handle)
         self.assertEqual(c.string_at(handle, views.STRIDE), before)
 
@@ -832,25 +836,32 @@ class GpuReadback(views.DescriptorCompute):
         self.assertEqual(self.read(download, HALF_BYTES), reference_values(result_lanes, consumer_iterations, consumer_salt))
 
     def test_placed_buffer_srv_reads_current_mapped_pages_without_a_resource_object(self):
+        for byte_view in (False, True):
+            with self.subTest(byte_view=byte_view):
+                self.exercise_placed_mapped_srv(byte_view)
+
+    def exercise_placed_mapped_srv(self, byte_view):
         guest = GuestMemory(self)
-        offset = guest.OFFSETS[0]
+        offset = guest.OFFSETS[0] + int(byte_view)
+        size = 1 if byte_view else 4
         c.memset(guest.address - guest.GUARD, 0xB6, guest.COVERAGE + 2 * guest.GUARD)
         queue, _, commands = self.queue_and_list(DIRECT)
         root = self.root_signature()
-        pipeline = self.pipeline_for(root, RAW_SOURCE_SHADER)
+        pipeline = self.pipeline_for(root, SHADER if byte_view else RAW_SOURCE_SHADER)
         output = self.buffer(HALF_BYTES, 1, COMMON, flags=4)
         download = self.buffer(HALF_BYTES, 3, 0x400)
         iterations, salt = 9, 0x83B410AE
         self.transition(commands, output, COMMON, UNORDERED_ACCESS)
-        self.record_address_dispatch(commands, root, pipeline, None, offset // 4, output, 0,
-                                     iterations, salt, placed_source=guest)
+        self.record_address_dispatch(commands, root, pipeline, None, offset // size, output, 0,
+                                     iterations, salt, placed_source=guest, byte_view=byte_view)
         self.transition(commands, output, UNORDERED_ACCESS, COPY_SOURCE)
         method(commands, 15, None, PTR, U64, PTR, U64, U64)(commands, download, 0, output, 0, HALF_BYTES)
         self.assertEqual(method(commands, 9, HR)(commands), 0)
         guest.expected = guest.contents()
         guest.replace_and_restore()
-        seeds = [(0xD43FA02C ^ (index * 0x97531)) & MASK for index in range(LANES)]
-        c.memmove(guest.address + offset, struct.pack(f"<{LANES}I", *seeds), HALF_BYTES)
+        mask, code = (0xFF, "B") if byte_view else (MASK, "I")
+        seeds = [(0xD43FA02C ^ (index * 0x97531)) & mask for index in range(LANES)]
+        c.memmove(guest.address + offset, struct.pack(f"<{LANES}{code}", *seeds), size * LANES)
         guest.expected = guest.contents()
         method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(commands))
         finished = self.create_object(36, FENCE, (U64, U32), 0, 0)
@@ -880,6 +891,7 @@ if __name__ == "__main__":
         GpuReadback("test_value_wait_rejects_replaced_memory_instead_of_running_its_suffix"),
         GpuReadback("test_completion_timestamps_use_the_native_gpu_clock"),
         GpuReadback("test_address_uav_automatically_publishes_to_guest_memory"),
+        GpuReadback("test_address_uav_publishes_to_registered_private_graphics_memory"),
         GpuReadback("test_address_uav_cross_queue_publication_detects_stale_mapping"),
         GpuReadback("test_address_uav_uses_pending_gpu_bytes_for_the_next_batch"),
         GpuReadback("test_address_uav_publication_order_across_queues"),
