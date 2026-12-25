@@ -17,6 +17,12 @@ $source = (Resolve-Path -LiteralPath $SxngRoot).ProviderPath
 $productScript = Join-Path $source 'dev.ps1'
 Assert-Workflow (Test-Path -LiteralPath $productScript -PathType Leaf) "Missing $productScript"
 $productScriptText = Get-Content -LiteralPath $productScript -Raw
+$sharedLauncher = $productScriptText.Contains('UI/SXNG.Tauri/dev.ps1')
+$launcherOutputs = if ($sharedLauncher) {
+    'UI/SXNG.Tauri/target', 'UI/SXNG.Tauri/dist'
+} else {
+    'UI/SXNG.Launcher/bin', 'UI/SXNG.Launcher/obj', 'UI/SXNG.Library/bin', 'UI/SXNG.Library/obj'
+}
 $temp = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath
 $runName = 'sxng-workflow-check-' + [guid]::NewGuid().ToString('N')
 $run = (New-Item -ItemType Directory -Path (Join-Path $temp $runName)).FullName
@@ -45,6 +51,20 @@ function Invoke-WorkflowFixture([string] $Label, [string[]] $Arguments, [switch]
     }
 }
 
+function Write-LauncherOutput([string[]] $Folders) {
+    foreach ($folder in $Folders) {
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+        [IO.File]::WriteAllText((Join-Path $folder 'generated.txt'), 'output')
+        [IO.File]::WriteAllText((Join-Path $folder 'CACHEDIR.TAG'), "Signature: 8a477f597d28d172789f06886806bc55`n")
+    }
+}
+
+function Get-LauncherCall([string] $Action, [string] $Profile) {
+    if ($sharedLauncher) { return '^launcher ' + $Action + ' ' + $Profile + ' ' + [regex]::Escape($lab) + '$' }
+    '^dotnet --version'
+    '^dotnet build (?=.*SXNG\.Launcher\.csproj)(?=.*SxngUsePrebuiltRunner=true)(?=.*SxngRunnerExe=.*[/\\]' + $Profile + '[/\\]sxng-runner\.exe)'
+}
+
 function Assert-WorkflowCalls($Result, [string[]] $Expected, [string] $Label) {
     Assert-Workflow ($Result.Calls.Count -eq $Expected.Count) "$Label unexpected calls: $($Result.Calls -join ' | ')"
     for ($index = 0; $index -lt $Expected.Count; $index++) {
@@ -67,12 +87,8 @@ exit 0
     $folders = @(
         'Engine/target/x86_64-pc-windows-msvc/debug',
         'Engine/target/x86_64-pc-windows-msvc/release',
-        'UI/SXNG.Launcher/bin',
-        'UI/SXNG.Launcher/obj',
-        'UI/SXNG.Library/bin',
-        'UI/SXNG.Library/obj',
         '.github/scripts'
-    )
+    ) + $launcherOutputs
     foreach ($dir in $folders) {
         New-Item -ItemType Directory -Force -Path (Join-Path $repo $dir) | Out-Null
     }
@@ -80,11 +96,15 @@ exit 0
         'Engine/Cargo.toml',
         'Engine/Cargo.lock',
         'Engine/rust-toolchain.toml',
-        'UI/SXNG.Launcher/SXNG.Launcher.csproj',
-        'UI/SXNG.Library/SXNG.Library.csproj',
         '.github/scripts/roadmap.mjs',
         '.github/roadmap.json'
     ) | ForEach-Object { [IO.File]::WriteAllText((Join-Path $repo $_), 'fixture') }
+    if ($sharedLauncher) {
+        [IO.File]::WriteAllText((Join-Path $repo 'UI/SXNG.Tauri/dev.ps1'), @'
+param([string] $Action, [string] $Profile, [string] $LabRoot)
+Add-Content -LiteralPath $env:SXNG_WORKFLOW_CHECK_TRACE -Value "launcher $Action $Profile $LabRoot"
+'@)
+    }
     $engineTarget = Join-Path $repo 'Engine/target'
     $tag = Join-Path $engineTarget 'CACHEDIR.TAG'
     $cacheTag = 'Signature: 8a477f597d28d172789f06886806bc55'
@@ -94,16 +114,14 @@ exit 0
         [IO.File]::WriteAllText($runner, $profile)
     }
     $outputs = @($folders.Where({ $_ -like 'UI/*' }).ForEach({ Join-Path $repo $_ }))
-    foreach ($folder in $outputs) {
-        [IO.File]::WriteAllText((Join-Path $folder 'generated.txt'), 'output')
-    }
+    Write-LauncherOutput $outputs
     $protectedLabFile = Join-Path $lab 'preserve.txt'
     [IO.File]::WriteAllText($protectedLabFile, 'lab data')
     & $git -C $repo init --quiet --object-format=sha256 --initial-branch=work/workflow-fixture
     if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
     & $git -C $lab init --quiet --object-format=sha256 --initial-branch=lab
     if ($LASTEXITCODE -ne 0) { throw 'lab git init failed' }
-    [IO.File]::WriteAllText((Join-Path $repo '.gitignore'), "Engine/target/`n/UI/*/bin/`n/UI/*/obj/`n")
+    [IO.File]::WriteAllText((Join-Path $repo '.gitignore'), "Engine/target/`n/UI/*/bin/`n/UI/*/obj/`n/UI/*/target/`n/UI/*/dist/`n")
     & $git -C $repo add -- .
     if ($LASTEXITCODE -ne 0) { throw 'git add failed' }
     & $git -C $repo -c "core.hooksPath=$tools" -c user.name='Workflow fixture' -c user.email='fixture@example.invalid' -c commit.gpgsign=false commit --quiet -m 'Workflow fixture'
@@ -159,9 +177,8 @@ exit /b 0
             '^rustup show active-toolchain',
             '^cargo fmt --all -- --check',
             '^cargo build (?=.*--workspace)(?=.*--locked)(?=.*x86_64-pc-windows-msvc)(?=.*--release)',
-            '^cargo clippy (?=.*--workspace)(?=.*--locked)(?=.*x86_64-pc-windows-msvc)(?=.*--release)(?=.*-D warnings)',
-            '^dotnet --version',
-            '^dotnet build (?=.*SXNG\.Launcher\.csproj)(?=.*SxngUsePrebuiltRunner=true)(?=.*SxngRunnerExe=.*[/\\]release[/\\]sxng-runner\.exe)',
+            '^cargo clippy (?=.*--workspace)(?=.*--locked)(?=.*x86_64-pc-windows-msvc)(?=.*--release)(?=.*-D warnings)'
+            Get-LauncherCall 'verify' 'Release'
             '^python -B .*check_abi\.py.*[/\\]release',
             '^python -B .*check_device\.py.*[/\\]release',
             '^python -B .*check_descriptors\.py.*[/\\]release',
@@ -190,9 +207,8 @@ exit /b 0
         $built = Invoke-WorkflowFixture 'build Debug' @('build', '-Profile', 'Debug')
         Assert-WorkflowCalls $built @(
             '^rustup show active-toolchain',
-            '^cargo build (?=.*--workspace)(?=.*--locked)(?=.*x86_64-pc-windows-msvc)',
-            '^dotnet --version',
-            '^dotnet build (?=.*SXNG\.Launcher\.csproj)(?=.*SxngUsePrebuiltRunner=true)(?=.*SxngRunnerExe=.*[/\\]debug[/\\]sxng-runner\.exe)'
+            '^cargo build (?=.*--workspace)(?=.*--locked)(?=.*x86_64-pc-windows-msvc)'
+            Get-LauncherCall 'build' 'Debug'
         ) 'build Debug'
         Assert-Workflow ($built.Calls[1] -notmatch '--release') 'Debug passed --release to Cargo'
 
@@ -238,7 +254,7 @@ exit /b 0
         $plan = Invoke-WorkflowFixture 'clean plan Engine' @('clean', '-Area', 'Engine')
         Assert-WorkflowCalls $plan @() 'clean plan Engine'
         Assert-Workflow ($plan.Output -match 'Engine[/\\]target') 'clean plan omitted Engine/target'
-        Assert-Workflow ($plan.Output -notmatch 'SXNG\.(Launcher|Library)[/\\](bin|obj)') 'Engine plan included launcher outputs'
+        Assert-Workflow ($plan.Output -notmatch 'UI[/\\]SXNG\.') 'Engine plan included launcher outputs'
         Assert-Workflow (Test-Path -LiteralPath $tag) 'clean plan removed generated data'
 
         [IO.File]::WriteAllText($tag, 'invalid cache tag')
@@ -266,8 +282,8 @@ exit /b 0
         Assert-Workflow (Test-Path -LiteralPath $tag) 'clean Launcher removed the Cargo cache'
         foreach ($folder in $outputs) {
             Assert-Workflow (-not (Test-Path -LiteralPath $folder)) "clean kept $folder"
-            New-Item -ItemType Directory -Path $folder | Out-Null
         }
+        Write-LauncherOutput $outputs
 
         $null = Invoke-WorkflowFixture 'clean apply All' @('clean', '-Area', 'All', '-Apply')
         foreach ($folder in @($engineTarget) + $outputs) {
