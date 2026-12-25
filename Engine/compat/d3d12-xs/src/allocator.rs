@@ -19,7 +19,7 @@ use windows_sys::{
 };
 
 use super::{
-    compute::Dispatch,
+    compute::ShaderWork,
     device::{Device, DeviceRef},
     object::{ALLOCATOR, Header, Vtable, pageable_interface, unsupported_slots},
     submission,
@@ -40,7 +40,8 @@ struct Allocator {
 #[derive(Default)]
 struct Resources {
     uploads: Vec<ID3D12Resource>,
-    dispatches: Vec<Arc<Dispatch>>,
+    shader_work: Vec<Arc<ShaderWork>>,
+    bvh_inactive: Vec<sxng_raytracing::host::Inactive>,
 }
 
 pub(super) struct AllocatorRef(*mut Allocator);
@@ -105,13 +106,26 @@ impl AllocatorRef {
         Ok(())
     }
 
-    pub(super) fn hold_dispatch(&self, dispatch: Arc<Dispatch>) -> Result<(), i32> {
+    pub(super) fn hold_inactive(
+        &self,
+        inactive: sxng_raytracing::host::Inactive,
+    ) -> Result<(), i32> {
         let mut resources = unsafe { &(*self.0).resources }.lock().map_err(|_| E_FAIL)?;
         resources
-            .dispatches
+            .bvh_inactive
             .try_reserve(1)
             .map_err(|_| E_OUTOFMEMORY)?;
-        resources.dispatches.push(dispatch);
+        resources.bvh_inactive.push(inactive);
+        Ok(())
+    }
+
+    pub(super) fn hold_shader_work(&self, work: Arc<ShaderWork>) -> Result<(), i32> {
+        let mut resources = unsafe { &(*self.0).resources }.lock().map_err(|_| E_FAIL)?;
+        resources
+            .shader_work
+            .try_reserve(1)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        resources.shader_work.push(work);
         Ok(())
     }
 }
@@ -137,6 +151,7 @@ static VTABLE: Vtable<24> = {
     slots[6] = set_name as *const ();
     slots[7] = get_device as *const ();
     slots[8] = reset as *const ();
+    slots[9] = set_allocation_callback as *const ();
     Vtable(slots)
 };
 
@@ -254,6 +269,9 @@ unsafe extern "system" fn reset(this: *const Allocator) -> i32 {
             Ok(commands) => commands,
             Err(error) => return error,
         };
+        if commands.allocator_queued(id) {
+            return E_INVALIDARG;
+        }
         if let Err(error) = commands.tracker.can_reset_allocator(id) {
             return submission::hresult(error);
         }
@@ -273,6 +291,15 @@ unsafe extern "system" fn reset(this: *const Allocator) -> i32 {
         return submission::hresult(error);
     }
     resources.uploads.clear();
-    resources.dispatches.clear();
+    resources.shader_work.clear();
+    resources.bvh_inactive.clear();
+    S_OK
+}
+
+extern "system" fn set_allocation_callback(
+    _this: *const Allocator,
+    _callback: *const c_void,
+    _context: *mut c_void,
+) -> i32 {
     S_OK
 }

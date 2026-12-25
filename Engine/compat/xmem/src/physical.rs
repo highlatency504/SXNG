@@ -3,7 +3,10 @@ use std::{
     ffi::c_void,
     os::windows::io::{FromRawHandle, OwnedHandle},
     ptr, slice,
-    sync::{Arc, LazyLock, Mutex, MutexGuard},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
 };
 
 use windows_sys::Win32::{
@@ -18,8 +21,9 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    XBOX_PHYSICAL_PAGE_BYTES,
+    XBOX_PHYSICAL_PAGE_BYTES, host,
     mapping::{CapturedRange, Mappings, Section, SectionPage, SectionUsage, Usage as MappingUsage},
+    virtual_allocations,
 };
 
 const FRAMES_PER_PAGE: usize = XBOX_PHYSICAL_PAGE_BYTES >> 12;
@@ -27,6 +31,7 @@ const FIRST_FRAME: usize = 0x10_0000;
 const FRAME_LIMIT: usize = 1 << 25;
 const MAX_PAGES: usize = (FRAME_LIMIT - FIRST_FRAME) / FRAMES_PER_PAGE;
 const WRITE_COMBINED_HEAP: u64 = 0x280;
+const GRAPHICS_POOL_FLAGS: u64 = 0x380;
 const WORD_BITS: usize = u64::BITS as usize;
 
 struct Batch {
@@ -105,7 +110,7 @@ struct Registry {
     batches: Vec<Batch>,
     mappings: Mappings,
     next_write: u64,
-    writes: HashMap<u64, CapturedRange>,
+    writes: HashMap<u64, GraphicsWriteCapture>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
@@ -192,31 +197,35 @@ extern "system" fn validate_graphics_range(address: usize, bytes: usize, mapped_
     S_OK
 }
 
+#[unsafe(export_name = "SxngValidateGraphicsReadRange")]
+extern "system" fn validate_graphics_read_range(address: usize, bytes: usize) -> i32 {
+    if validate_graphics_range(address, bytes, 0) == S_OK
+        || virtual_allocations::contains_graphics(address, bytes)
+    {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
+}
+
 #[unsafe(export_name = "SxngReadGraphicsRange")]
 unsafe extern "system" fn read_graphics_range(
     address: usize,
     bytes: usize,
     out: *mut c_void,
 ) -> i32 {
-    let mut registry = registry();
-    if out.is_null() || !registry.mappings.validate(address, bytes, true) {
+    if out.is_null() {
         return E_INVALIDARG;
     }
-    let mut read = 0;
-    let status = unsafe {
-        ReadProcessMemory(
-            INVALID_HANDLE_VALUE,
-            ptr::with_exposed_provenance(address),
-            out,
-            bytes,
-            &mut read,
-        )
-    };
-    if status != 0 && read == bytes {
-        S_OK
-    } else {
-        E_FAIL
+    let mut registry = registry();
+    if registry.mappings.validate(address, bytes, true) {
+        return unsafe { host::read_process_range(address, bytes, out) };
     }
+    drop(registry);
+    if !virtual_allocations::contains_graphics(address, bytes) {
+        return E_INVALIDARG;
+    }
+    unsafe { host::read_process_range(address, bytes, out) }
 }
 
 #[repr(C)]
@@ -225,6 +234,37 @@ struct GraphicsWriteSpan {
     offset: usize,
     bytes: usize,
     data: *const c_void,
+}
+
+enum GraphicsWriteCapture {
+    Mapped(CapturedRange),
+    PrivateValue(virtual_allocations::ValueCapture),
+}
+
+impl Registry {
+    fn capture_mapped_write(&mut self, address: usize, bytes: usize) -> Result<CapturedRange, i32> {
+        let capture = self.mappings.capture(address, bytes).map_err(|error| {
+            if error == ERROR_NOT_ENOUGH_MEMORY {
+                E_OUTOFMEMORY
+            } else {
+                E_INVALIDARG
+            }
+        })?;
+        if self.capture_live(&capture) {
+            Ok(capture)
+        } else {
+            Err(E_INVALIDARG)
+        }
+    }
+
+    fn track_write(&mut self, capture: GraphicsWriteCapture) -> Result<u64, i32> {
+        let token = self.next_write;
+        let next = token.checked_add(1).ok_or(E_OUTOFMEMORY)?;
+        self.writes.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        self.writes.insert(token, capture);
+        self.next_write = next;
+        Ok(token)
+    }
 }
 
 #[unsafe(export_name = "SxngCaptureGraphicsWriteRange")]
@@ -237,24 +277,42 @@ unsafe extern "system" fn capture_graphics_write(
         return E_INVALIDARG;
     }
     let mut registry = registry();
-    let capture = match registry.mappings.capture(address, bytes) {
-        Ok(capture) => capture,
-        Err(ERROR_NOT_ENOUGH_MEMORY) => return E_OUTOFMEMORY,
-        Err(_) => return E_INVALIDARG,
-    };
-    if !registry.capture_live(&capture) {
+    let token = registry
+        .capture_mapped_write(address, bytes)
+        .and_then(|capture| registry.track_write(GraphicsWriteCapture::Mapped(capture)));
+    match token {
+        Ok(token) => unsafe { out.write(token) },
+        Err(error) => return error,
+    }
+    S_OK
+}
+
+#[unsafe(export_name = "SxngCaptureGraphicsValue")]
+unsafe extern "system" fn capture_graphics_value(
+    address: usize,
+    bytes: usize,
+    out: *mut u64,
+) -> i32 {
+    if out.is_null()
+        || !out.is_aligned()
+        || !matches!(bytes, 4 | 8)
+        || !address.is_multiple_of(bytes)
+    {
         return E_INVALIDARG;
     }
-    let token = registry.next_write;
-    let Some(next) = token.checked_add(1) else {
-        return E_OUTOFMEMORY;
+    let mut registry = registry();
+    let capture = match registry.capture_mapped_write(address, bytes) {
+        Ok(capture) => GraphicsWriteCapture::Mapped(capture),
+        Err(E_INVALIDARG) => match virtual_allocations::ValueCapture::new(address, bytes) {
+            Ok(capture) => GraphicsWriteCapture::PrivateValue(capture),
+            Err(error) => return error,
+        },
+        Err(error) => return error,
     };
-    if registry.writes.try_reserve(1).is_err() {
-        return E_OUTOFMEMORY;
+    match registry.track_write(capture) {
+        Ok(token) => unsafe { out.write(token) },
+        Err(error) => return error,
     }
-    registry.writes.insert(token, capture);
-    registry.next_write = next;
-    unsafe { out.write(token) };
     S_OK
 }
 
@@ -270,7 +328,7 @@ extern "system" fn cancel_graphics_write(token: u64) -> i32 {
 #[unsafe(export_name = "SxngValidateGraphicsWriteCapture")]
 extern "system" fn validate_graphics_write_capture(token: u64) -> i32 {
     let registry = &mut *registry();
-    let Some(capture) = registry.writes.get(&token) else {
+    let Some(GraphicsWriteCapture::Mapped(capture)) = registry.writes.get(&token) else {
         return E_INVALIDARG;
     };
     if registry.capture_live(capture) && registry.mappings.matches_capture(capture) {
@@ -280,13 +338,68 @@ extern "system" fn validate_graphics_write_capture(token: u64) -> i32 {
     }
 }
 
+#[unsafe(export_name = "SxngReadCapturedGraphicsValue")]
+unsafe extern "system" fn read_captured_graphics_value(token: u64, out: *mut u64) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return E_INVALIDARG;
+    }
+    let registry = &mut *registry();
+    let value = match registry.writes.get(&token) {
+        Some(GraphicsWriteCapture::Mapped(capture)) => {
+            if !registry.capture_live(capture) || !registry.mappings.matches_capture(capture) {
+                return E_INVALIDARG;
+            }
+            host::read_process_value(capture.address, capture.bytes)
+        }
+        Some(GraphicsWriteCapture::PrivateValue(capture)) => capture.read(),
+        _ => return E_INVALIDARG,
+    };
+    match value {
+        Ok(value) => unsafe { out.write(value) },
+        Err(error) => return error,
+    }
+    S_OK
+}
+
+#[unsafe(export_name = "SxngPublishGraphicsValue")]
+extern "system" fn publish_graphics_value(token: u64, value: u64) -> i32 {
+    let mut registry = registry();
+    let Some(capture) = registry.writes.remove(&token) else {
+        return E_INVALIDARG;
+    };
+    let capture = match capture {
+        GraphicsWriteCapture::Mapped(capture) => capture,
+        GraphicsWriteCapture::PrivateValue(capture) => {
+            drop(registry);
+            return capture.publish(value).map_or_else(|error| error, |()| S_OK);
+        }
+    };
+    if !registry.mappings.matches_capture(&capture) || !registry.capture_live(&capture) {
+        return E_INVALIDARG;
+    }
+    match capture.bytes {
+        4 if capture.address.is_multiple_of(align_of::<AtomicU32>())
+            && value <= u32::MAX.into() =>
+        {
+            let address = ptr::with_exposed_provenance_mut::<u32>(capture.address);
+            unsafe { AtomicU32::from_ptr(address) }.store(value as u32, Ordering::Release);
+        }
+        8 if capture.address.is_multiple_of(align_of::<AtomicU64>()) => {
+            let address = ptr::with_exposed_provenance_mut::<u64>(capture.address);
+            unsafe { AtomicU64::from_ptr(address) }.store(value, Ordering::Release);
+        }
+        _ => return E_INVALIDARG,
+    }
+    S_OK
+}
+
 #[unsafe(export_name = "SxngPublishGraphicsWriteRange")]
 unsafe extern "system" fn publish_graphics_write(
     token: u64,
     spans: *const GraphicsWriteSpan,
     count: usize,
 ) -> i32 {
-    let Some(capture) = registry().writes.remove(&token) else {
+    let Some(GraphicsWriteCapture::Mapped(capture)) = registry().writes.remove(&token) else {
         return E_INVALIDARG;
     };
     if spans.is_null()
@@ -498,7 +611,7 @@ impl Registry {
 }
 
 pub(super) unsafe fn allocate(flags: u64, count: *mut usize, pages: *mut usize) -> i32 {
-    if !matches!(flags, 0 | WRITE_COMBINED_HEAP) {
+    if !matches!(flags, 0 | WRITE_COMBINED_HEAP | GRAPHICS_POOL_FLAGS) {
         return super::error(ERROR_NOT_SUPPORTED);
     }
     if count.is_null() || !count.is_aligned() || pages.is_null() || !pages.is_aligned() {

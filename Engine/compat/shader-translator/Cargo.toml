@@ -1,0 +1,12 @@
+[package]
+name = "sxng-shader-translator"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "shader_translator"
+
+[dependencies]
+sxng-shader-compiler = { path = "../shader-compiler" }
+sxng-shader-ir = { path = "../shader-ir" }
