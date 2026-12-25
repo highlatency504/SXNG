@@ -117,13 +117,16 @@ pub(super) struct View {
     format: DXGI_FORMAT,
     layout: D3D12_TEXTURE_LAYOUT,
     mapping: u32,
+    mips: u8,
+    first_mip: u8,
+    view_mips: u8,
 }
 
 impl View {
     pub(super) unsafe fn from_guest(declaration: *const u32, words: *const u32) -> Option<Self> {
         let declaration = unsafe { declaration.cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
         if declaration.Alignment != 0
-            || declaration.MipLevels != 1
+            || declaration.MipLevels == 0
             || declaration.SampleDesc.Count != 1
             || declaration.SampleDesc.Quality != 0
             || declaration.Flags.0 & !PLACEMENT_FLAGS != 0
@@ -131,7 +134,7 @@ impl View {
             return None;
         }
         let words = unsafe { words.cast::<[u32; 12]>().read() };
-        if words[0] != declaration.Format.0 as u32 || words[4..6] != [0, 1] {
+        if words[0] != declaration.Format.0 as u32 {
             return None;
         }
         let view = D3D12_SRV_DIMENSION(words[1] as i32);
@@ -180,6 +183,20 @@ impl View {
         };
         u16::try_from(declaration.Format.0).ok()?;
         u16::try_from(declaration.Layout.0).ok()?;
+        let mips = u8::try_from(declaration.MipLevels).ok()?;
+        let first_mip = u8::try_from(words[4]).ok()?;
+        let available = mips.checked_sub(first_mip)?;
+        let view_mips = if words[5] == u32::MAX {
+            available
+        } else {
+            u8::try_from(words[5]).ok()?
+        };
+        if view_mips == 0
+            || view_mips > available
+            || (!matches!(shape, Shape::Plane) && (mips, first_mip, view_mips) != (1, 0, 1))
+        {
+            return None;
+        }
         Some(Self {
             address: (u64::from(words[10]) | u64::from(words[11]) << 32) as usize,
             width: declaration.Width.try_into().ok()?,
@@ -189,6 +206,9 @@ impl View {
             format: declaration.Format,
             layout: declaration.Layout,
             mapping: words[2],
+            mips,
+            first_mip,
+            view_mips,
         })
     }
 
@@ -205,6 +225,14 @@ impl View {
             5 => Shape::Line,
             _ => return None,
         };
+        let [mips, first_mip, view_mips, _] = if matches!(shape, Shape::Plane) {
+            words[7].to_le_bytes()
+        } else {
+            [1, 0, 1, 0]
+        };
+        if view_mips == 0 || first_mip.checked_add(view_mips)? > mips {
+            return None;
+        }
         Some(Self {
             address: (u64::from(words[1]) | u64::from(words[2]) << 32) as usize,
             width: words[3] as u16,
@@ -214,13 +242,19 @@ impl View {
             format: DXGI_FORMAT(i32::from(words[5] as u16)),
             layout: D3D12_TEXTURE_LAYOUT((words[4] >> 16) as i32),
             mapping: words[6],
+            mips,
+            first_mip,
+            view_mips,
         })
     }
 
     pub(super) fn record(&self) -> [u32; 8] {
         let (shape, layers) = match self.shape {
             Shape::Line => (5, 0),
-            Shape::Plane => (0, 0),
+            Shape::Plane => (
+                0,
+                u32::from_le_bytes([self.mips, self.first_mip, self.view_mips, 0]),
+            ),
             Shape::Volume => (1, 0),
             Shape::Cube => (2, 0),
             Shape::Array { first, count, cube } => (3 + u16::from(cube), pack(first, count)),
@@ -248,7 +282,7 @@ impl View {
             Width: u64::from(self.width),
             Height: u32::from(self.height),
             DepthOrArraySize: self.depth_or_array,
-            MipLevels: 1,
+            MipLevels: u16::from(self.mips),
             Format: self.format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
@@ -322,9 +356,19 @@ impl View {
         if let Shape::Array { count, .. } = self.shape {
             native_desc.DepthOrArraySize = count;
         }
+        if matches!(self.shape, Shape::Plane) {
+            let first = u32::from(self.first_mip);
+            native_desc.Width = (native_desc.Width >> first).max(1);
+            native_desc.Height = (native_desc.Height >> first).max(1);
+            native_desc.MipLevels = u16::from(self.view_mips);
+        }
         let heap = resource::heap_properties(D3D12_HEAP_TYPE_DEFAULT);
         texture::validate(device, heap.Type, &native_desc, state.0, None)?;
-        let (first, count) = self.shape.subresources();
+        let (first, count) = if matches!(self.shape, Shape::Plane) {
+            (u32::from(self.first_mip), u32::from(self.view_mips))
+        } else {
+            self.shape.subresources()
+        };
         let read = Read::new(
             device,
             range,
@@ -348,7 +392,7 @@ impl View {
                 D3D12_SRV_DIMENSION_TEXTURE2D,
                 D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D12_TEX2D_SRV {
-                        MipLevels: 1,
+                        MipLevels: u32::from(self.view_mips),
                         ..Default::default()
                     },
                 },
