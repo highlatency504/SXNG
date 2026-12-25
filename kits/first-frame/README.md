@@ -9,7 +9,7 @@ Build the product engine in Release with the presentation module and pass its ou
 ```powershell
 python -B kits/first-frame/check.py $release
 python -B kits/first-frame/check.py $release --require-frame
-python -B kits/first-frame/check.py $release --require-frame --require-vrs
+python -B kits/first-frame/check.py $release --require-frame --require-vrs --require-depth-bounds
 ```
 
 The default run passes when every available phase passes and lists each pending phase with the entry point that raised the unsupported-slot diagnostic `0xE0535801`. With `--require-frame`, a pending phase fails the run. Use it to accept the integrated first frame.
@@ -35,5 +35,6 @@ The kit reuses the device, resource, descriptor and command helpers of [`kits/co
 | F13 | The guest creates an addressed R8_UINT render target with UAV support and placement flags `0x00c00000`, then writes it through the UAV. | The guest descriptor preserves the flags and address. The GPU readback matches all 32 unsigned integer texels. |
 | F14 | The guest creates an addressed typeless depth-stencil target in shader-resource layout with flags `0x04800000`. It transitions to depth write, clears both planes, then reads them through the reported footprints. | The guest descriptor preserves the flags and address. Every texel has the expected floating-point depth and stencil byte. |
 | F15 | With `--require-vrs`, three draws use 1×1, 2×2 across a value wait, and an explicit return from 2×2 to 1×1 across a wait. | Pixel coordinates read back at full resolution for the first and third draws. The second draw shades the tested 2×2 blocks uniformly on the GPU. |
+| F16 | With `--require-depth-bounds`, four draws test different depth intervals after a value wait with separate depth values in the left and right halves. | Color readback confirms that the relevant half draws for a restricted range or NaN lower bound, an inverted range rejects the whole draw, and the default range draws both halves. |
 
 F04 exercises presentation and F05 exercises the raster pipeline and color readback. Guest-native shader translation and game rendering are tracked separately.

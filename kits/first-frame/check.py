@@ -30,6 +30,7 @@ DEVICE_GRAPHICS_PIPELINE_SLOT = 10
 GRAPHICS_PIPELINE_DESC_BYTES = 656
 REQUIRE_FRAME = False
 REQUIRE_VRS = False
+REQUIRE_DEPTH_BOUNDS = False
 PATTERN_SHADER = b"""
 RWTexture2D<unorm float4> target : register(u0);
 
@@ -121,6 +122,10 @@ class DepthStencil(c.Structure):
         ("read_mask", c.c_uint8), ("stencil_write_mask", c.c_uint8),
         ("front", StencilOp), ("back", StencilOp),
     ]
+
+
+class DepthStencil1(c.Structure):
+    _fields_ = [("base", DepthStencil), ("depth_bounds", U32)]
 
 
 class InputLayout(c.Structure):
@@ -584,7 +589,30 @@ class FirstFrame(views.DescriptorCompute):
                 self.assertEqual(len(reduced), 1)
                 self.assertEqual(next(iter(reduced))[2:], bytes((0, 255)))
 
-    def draw_triangle(self, slot, request, root, *, topology=True, split=False, rates=(), read_positions=False):
+    def frame_f16_depth_bounds_filter_existing_depth(self):
+        if not REQUIRE_DEPTH_BOUNDS:
+            self.skipTest("requires a depth-bounds adapter")
+        root = self.root_signature((((2, 1, 0),),))
+        vertex = views.compile_shader(VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(PIXEL_SHADER, b"ps_5_1")
+        desc = triangle_description(root, vertex, pixel)
+        desc.depth.depth = 1
+        stream = b"".join(pipeline_subobject(tag, value) for tag, value in (
+            (0, root), (1, desc.vs), (2, desc.ps), (8, desc.blend), (9, U32(desc.sample_mask)),
+            (10, desc.rasterizer), (21, DepthStencil1(desc.depth, 1)), (14, U32(desc.topology)),
+            (15, TargetFormats(desc.formats, 1)), (16, U32(views.D32_FLOAT)), (17, desc.samples),
+        ))
+        packet = c.create_string_buffer(stream)
+        request = (U64 * 2)(len(stream), c.addressof(packet))
+        for bounds, visible in (
+            ((0.2, 0.4), (True, False)), ((0.5, 0.4), (False, False)),
+            ((float("nan"), 0.375), (True, False)), ((0, 1), (True, True)),
+        ):
+            with self.subTest(bounds=bounds):
+                self.draw_triangle(86, request, root, split=True, depth_filter=(bounds, visible))
+
+    def draw_triangle(self, slot, request, root, *, topology=True, split=False, rates=(),
+                      read_positions=False, depth_filter=None):
         device = self.device
         create = method(device, slot, HR, PTR, PTR, c.POINTER(PTR))
         pipeline = PTR(1)
@@ -601,8 +629,23 @@ class FirstFrame(views.DescriptorCompute):
         method(device, 20, None, PTR, PTR, views.ADDRESS)(device, target, None, target_handle)
         method(commands, 52, None, views.ADDRESS, PTR, U32, PTR)(
             commands, target_handle, (c.c_float * 4)(0, 0, 1, 1), 0, None)
+        dsv = None
+        visible = (True, True)
+        if depth_filter is not None:
+            bounds, visible = depth_filter
+            depth = self.texture(WIDTH, HEIGHT, 1, views.D32_FLOAT, views.DEPTH_WRITE, flags=2)
+            depth_heap = self.heap(1, False, 3)
+            dsv = views.ADDRESS(method(depth_heap, 9, views.ADDRESS)(depth_heap))
+            method(device, 21, None, PTR, PTR, views.ADDRESS)(
+                device, depth, (U32 * 6)(views.D32_FLOAT, 3, 0, 0), dsv)
+            clear_depth = method(commands, 51, None, views.ADDRESS, U32, c.c_float, c.c_uint8, U32, PTR)
+            clear_depth(commands, dsv, 1, 0.25, 0, 0, None)
+            clear_depth(commands, dsv, 1, 0.75, 0, 1, c.byref(views.Rect(WIDTH // 2, 0, WIDTH, HEIGHT)))
+            set_bounds = method(commands, 70, None, c.c_float, c.c_float)
+            set_bounds(commands, 0, 0.5)
+            set_bounds(commands, *bounds)
         method(commands, 50, None, U32, PTR, c.c_int32, PTR)(
-            commands, 1, c.byref(target_handle), slot == 86, None)
+            commands, 1, c.byref(target_handle), slot == 86, c.byref(dsv) if dsv is not None else None)
 
         tint = self.buffer(256, 2, 0xAC3)
         self.write_upload(tint, 0, struct.pack("<4f", 1, 0, 0, 1))
@@ -626,6 +669,8 @@ class FirstFrame(views.DescriptorCompute):
             combiners = (U32 * 2)(0, 0) if len(rates) == 1 else None
             method(commands, 126, None, U32, PTR)(commands, rate, combiners)
         if split:
+            if depth_filter is None:
+                method(commands, 70, None, c.c_float, c.c_float)(commands, 0, 1)
             depth_order = method(commands, 75, None, U32)
             depth_order(commands, 0)
             with self.assertRaises(OSError) as diagnostic:
@@ -655,7 +700,8 @@ class FirstFrame(views.DescriptorCompute):
             return self.rows(readback)
         red, blue = bytes((255, 0, 0, 255)), bytes((0, 0, 255, 255))
         expected = [
-            b"".join(red if 18 <= x < 47 and 9 <= y < 30 and 24 * (x + .5 - 16) + 32 * (y + .5 - 8) < 768
+            b"".join(red if visible[x >= WIDTH // 2] and 18 <= x < 47 and 9 <= y < 30
+                     and 24 * (x + .5 - 16) + 32 * (y + .5 - 8) < 768
                      else blue for x in range(WIDTH))
             for y in range(HEIGHT)
         ]
@@ -675,15 +721,17 @@ class Report(unittest.TextTestResult):
 
 
 def main():
-    global REQUIRE_FRAME, REQUIRE_VRS
+    global REQUIRE_FRAME, REQUIRE_VRS, REQUIRE_DEPTH_BOUNDS
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("--require-frame", action="store_true")
     parser.add_argument("--require-vrs", action="store_true")
+    parser.add_argument("--require-depth-bounds", action="store_true")
     arguments = parser.parse_args()
     views.DIRECTORY = arguments.directory.resolve(strict=True)
     REQUIRE_FRAME = arguments.require_frame
     REQUIRE_VRS = arguments.require_vrs
+    REQUIRE_DEPTH_BOUNDS = arguments.require_depth_bounds
     loader = unittest.TestLoader()
     loader.testMethodPrefix = "frame_"
     runner = unittest.TextTestRunner(verbosity=2, resultclass=Report)
