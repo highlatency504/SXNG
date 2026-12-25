@@ -25,7 +25,7 @@ The suite requires Windows x64 and Python 3.11 or later. When Visual Studio with
 | I05 | Focus loss under the default and background-disabling policies, withheld input, neutral reading and restored state and vibration. |
 | I06 | Repetition: identical states coalesce, and 200 alternating presses are delivered in order. |
 | I07 | Four devices submitting concurrently from four threads: unique ordered sequences, non-decreasing timestamps, per-device order, final states and button chords. |
-| I08 | Replay delivery: a 2000-state burst and 1000 states paced at 1 kHz, delivered completely and in order, with latency from reading timestamp to callback. |
+| I08 | Replay delivery: 2000 states in queue-sized batches and 1000 states paced at 1 kHz, delivered completely and in order, with latency from reading timestamp to callback. |
 | I09 | History eviction, next, previous and temporal readings, and out-of-range errors. |
 | I10 | Analog threshold, StopCallback, UnregisterCallback including from its own callback, and blocking and asynchronous enumeration. |
 | I11 | Bounded delivery queue: discarded deliveries report one overrun while order is preserved. |

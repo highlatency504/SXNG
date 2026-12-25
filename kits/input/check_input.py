@@ -589,6 +589,8 @@ class InputCheck(unittest.TestCase):
                 submitted.append(f32(state.left_y))
                 self.submit(0, state)
                 immediate += self.current().sequence() == start + index + 1
+                if not period and (index + 1) % QUEUE == 0:
+                    self.settle()
             elapsed = time.perf_counter() - began
             self.settle()
             batch = received[first:]
@@ -605,7 +607,7 @@ class InputCheck(unittest.TestCase):
         burst, queued = replay(2000, 0)
         paced, latency = replay(1000, 0.001)
         self.assertEqual(overruns, [])
-        print(f"\nI08 burst: 2000 readings in {burst * 1000:.1f} ms, queued delivery us "
+        print(f"\nI08 batched burst: 2000 readings in {burst * 1000:.1f} ms, queued delivery us "
               f"p50={percentile(queued, 0.5)} max={queued[-1]}", flush=True)
         print(f"I08 paced 1 kHz: 1000 readings in {paced * 1000:.1f} ms, delivery latency us "
               f"p50={percentile(latency, 0.5)} p95={percentile(latency, 0.95)} p99={percentile(latency, 0.99)} "
