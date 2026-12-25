@@ -1,6 +1,7 @@
 """Drive a synthetic first frame through the guest graphics ABI and report the first missing integration step."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import ctypes as c
 from pathlib import Path
 import struct
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat-abi"))
 import check_views as views  # noqa: E402
 from check_abi import HR, PTR, U32, U64, bind  # noqa: E402
 from check_device import UNSUPPORTED_SLOT, method  # noqa: E402
+from check_gpu_readback import GuestMemory  # noqa: E402
 from desktop import capture_client, presentation_window  # noqa: E402
 
 WIDTH, HEIGHT = 64, 40
@@ -235,6 +237,12 @@ class FirstFrame(views.DescriptorCompute):
             self.assertEqual(destroy(window), 0)
 
     def frame_f04_guest_queue_presents_the_frame(self):
+        self.present_frame()
+
+    def frame_f07_present_waits_for_the_frame_suffix(self):
+        self.present_frame(split=True)
+
+    def present_frame(self, *, split=False):
         device = self.device
         width, height = 320, 180
         target = self.texture(width, height, 1, R8G8B8A8_UNORM, RENDER_TARGET, flags=COMPUTE_AND_TARGET)
@@ -244,6 +252,12 @@ class FirstFrame(views.DescriptorCompute):
         method(device, 20, None, PTR, PTR, views.ADDRESS)(device, target, None, start)
         clear = method(self.commands, 52, None, views.ADDRESS, PTR, U32, PTR)
         clear(self.commands, start, (c.c_float * 4)(0, 0, 1, 1), 0, None)
+        gate = None
+        if split:
+            guest = GuestMemory(self, private=True)
+            gate = U64.from_address(guest.address)
+            method(self.commands, 74, None, U64, U32, U64, U32)(
+                self.commands, guest.address, 7, 1, 1)
         clear(self.commands, start, (c.c_float * 4)(1, 1, 0, 1), 1,
               c.byref(views.Rect(width // 2, 0, width, height)))
         self.transition(target, RENDER_TARGET, COMMON)
@@ -260,7 +274,19 @@ class FirstFrame(views.DescriptorCompute):
         plane = Plane(token.value, 1, c.addressof(resources))
         self.assertEqual(c.sizeof(Plane), 72)
         present = method(self.queue, QUEUE_PRESENT_SLOT, HR, U32, PTR, PTR)
-        status = self.probe(f"queue slot {QUEUE_PRESENT_SLOT} PresentX", present, self.queue, 1, c.byref(plane), None)
+        arguments = (f"queue slot {QUEUE_PRESENT_SLOT} PresentX", present, self.queue, 1, c.byref(plane), None)
+        if gate is None:
+            status = self.probe(*arguments)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as callers:
+                presenting = callers.submit(self.probe, *arguments)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        presenting.result(timeout=0.05)
+                    self.assertEqual(method(self.fence, 8, U64)(self.fence), 0)
+                finally:
+                    gate.value = 1
+                status = presenting.result(timeout=10)
         self.assertEqual(status, 0)
         self.drop(target)
         self.finish(1)
@@ -308,7 +334,14 @@ class FirstFrame(views.DescriptorCompute):
             with self.subTest(slot=slot):
                 self.draw_triangle(slot, request, root)
 
-    def draw_triangle(self, slot, request, root, *, topology=True):
+    def frame_f06_raster_state_survives_a_value_wait(self):
+        root = self.root_signature((((2, 1, 0),),))
+        vertex = views.compile_shader(VERTEX_SHADER, b"vs_5_1")
+        pixel = views.compile_shader(PIXEL_SHADER, b"ps_5_1")
+        desc = triangle_description(root, vertex, pixel)
+        self.draw_triangle(DEVICE_GRAPHICS_PIPELINE_SLOT, desc, root, split=True)
+
+    def draw_triangle(self, slot, request, root, *, topology=True, split=False):
         device = self.device
         create = method(device, slot, HR, PTR, PTR, c.POINTER(PTR))
         pipeline = PTR(1)
@@ -346,6 +379,11 @@ class FirstFrame(views.DescriptorCompute):
         method(commands, 21, None, U32, PTR)(
             commands, 1, c.byref(Viewport(0, 0, WIDTH, HEIGHT, 0, 1)))
         method(commands, 22, None, U32, PTR)(commands, 1, c.byref(views.Rect(18, 9, 47, 30)))
+        if split:
+            guest = GuestMemory(self, private=True)
+            write = method(commands, 72, None, U64, U64, U32, U32)
+            write(commands, guest.address, 1, 0, 0)
+            method(commands, 74, None, U64, U32, U64, U32)(commands, guest.address, 7, 1, 1)
         self.issue_triangle(commands)
         self.drop(pipeline)
         self.drop(render_heap)

@@ -2,6 +2,7 @@ import argparse
 import ctypes as c
 from pathlib import Path
 import struct
+import time
 import unittest
 
 import check_views as views
@@ -69,6 +70,8 @@ class GuestMemory:
         memory.XMEM = test.modules[0]
         self.expected = b""
         if private:
+            configure = memory.bind("SxngConfigureGraphicsAddressSpace", HR, c.POINTER(U64), c.POINTER(U64))
+            test.assertEqual(configure(c.byref(U64()), c.byref(U64())), 0)
             allocate = memory.bind("XMemVirtualAlloc", PTR, PTR, memory.SIZE_T, U32, U64, U32)
             self.base = allocate(None, memory.PAGE_BYTES, memory.MEM_RESERVE_COMMIT, 3,
                                  memory.PAGE_READWRITE)
@@ -371,6 +374,118 @@ class GpuReadback(views.DescriptorCompute):
 
     def test_completion_values_reach_registered_private_graphics_memory(self):
         self.exercise_completion_values(remap=False, private=True)
+
+    def await_value(self, cell, expected):
+        deadline = time.monotonic() + 5
+        while cell.value != expected and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(cell.value, expected)
+
+    def test_wait64_suspends_only_its_suffix_and_preserves_queue_order(self):
+        guest = GuestMemory(self, private=True)
+        gate, prefix, suffix, later = (U64.from_address(guest.address + i * 8) for i in range(4))
+        queue, allocator, first = self.queue_and_list(DIRECT)
+        producer_queue, _, producer = self.queue_and_list(COMPUTE)
+        observer_queue, _, _ = self.queue_and_list(DIRECT)
+        _, _, second = self.queue_and_list(DIRECT, queue=queue)
+        write = method(first, 72, None, U64, U64, U32, U32)
+        wait64 = method(first, 74, None, U64, U32, U64, U32)
+
+        upload = self.buffer(16, 2, 0xAC3)
+        download = self.buffer(16, 3, 0x400)
+        payload = b"prefix"
+        self.write_upload(upload, 0, payload)
+        method(first, 15, None, PTR, U64, PTR, U64, U64)(
+            first, download, 0, upload, 0, len(payload))
+        write(first, c.addressof(prefix), 1, 0, 0)
+        wait64(first, c.addressof(gate), 7, 1, 1)
+        write(first, c.addressof(suffix), 2, 0, 0)
+        write(second, c.addressof(later), 3, 0, 0)
+        write(producer, c.addressof(gate), 1, 0, 0)
+        for commands in (first, second, producer):
+            self.assertEqual(method(commands, 9, HR)(commands), 0)
+
+        fence, observed = (self.create_object(36, FENCE, (U64, U32), 0, 0) for _ in range(2))
+        event, wait_event = self.completion_event()
+        method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(first))
+        method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(second))
+        self.signal(queue, fence, 1)
+        self.assertEqual(method(observer_queue, 17, HR, PTR, U64)(observer_queue, fence, 1), 0)
+        self.signal(observer_queue, observed, 1)
+        self.assertEqual(method(observed, 9, HR, U64, PTR)(observed, 1, event), 0)
+        self.await_value(prefix, 1)
+        self.assertEqual(self.read(download, len(payload)), payload)
+        self.assertEqual(wait_event(event, 30), 258)
+        self.assertEqual((gate.value, suffix.value, later.value), (0, 0, 0))
+        self.assertNotEqual(method(allocator, 8, HR)(allocator), 0)
+        self.assertNotEqual(method(first, 10, HR, PTR, PTR)(first, allocator, None), 0)
+        self.drop(first)
+        self.drop(second)
+        method(producer_queue, 10, None, U32, PTR)(producer_queue, 1, (PTR * 1)(producer))
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(method(observed, 8, U64)(observed), 1)
+        self.assertEqual((gate.value, prefix.value, suffix.value, later.value), (1, 1, 2, 3))
+        self.assertEqual(method(allocator, 8, HR)(allocator), 0)
+
+    def test_wait32_uses_mask_and_reads_cpu_updates_after_the_prefix(self):
+        guest = GuestMemory(self, private=True)
+        gate, prefix, suffix = (U32.from_address(guest.address + i * 4) for i in range(3))
+        queue, allocator, first = self.queue_and_list(DIRECT)
+        write = method(first, 71, None, U64, U32, U32, U32)
+        wait32 = method(first, 73, None, U64, U32, U32, U32, U32)
+        gate.value = 0xFFF0
+        write(first, c.addressof(prefix), 1, 0, 0)
+        wait32(first, c.addressof(gate), 3, 7, 0x0F, 0)
+        write(first, c.addressof(suffix), 2, 0, 0)
+        self.assertEqual(method(first, 9, HR)(first), 0)
+        fence = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        event, wait_event = self.completion_event()
+        method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(first))
+        self.signal(queue, fence, 1)
+        self.assertEqual(method(fence, 9, HR, U64, PTR)(fence, 1, event), 0)
+        self.await_value(prefix, 1)
+        gate.value = 0x1008
+        self.assertEqual(wait_event(event, 30), 258)
+        self.assertEqual(suffix.value, 0)
+        gate.value = 0x1007
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(method(fence, 8, U64)(fence), 1)
+        self.assertEqual(suffix.value, 2)
+        self.reset_commands(allocator, first)
+        write(first, c.addressof(prefix), 3, 0, 0)
+        self.assertEqual(method(first, 9, HR)(first), 0)
+        method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(first))
+        self.signal(queue, fence, 2)
+        self.assertEqual(method(fence, 9, HR, U64, PTR)(fence, 2, event), 0)
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual((gate.value, prefix.value, suffix.value), (0x1007, 3, 2))
+
+    def test_value_wait_rejects_replaced_memory_instead_of_running_its_suffix(self):
+        guest = GuestMemory(self)
+        gate = U64.from_address(guest.address + guest.OFFSETS[1])
+        prefix, suffix = (U64.from_address(guest.address + i * 8) for i in range(2))
+        queue, _, first = self.queue_and_list(DIRECT)
+        write = method(first, 72, None, U64, U64, U32, U32)
+        wait64 = method(first, 74, None, U64, U32, U64, U32)
+        gate.value = 0
+        prefix.value = 0
+        suffix.value = 0
+        write(first, c.addressof(prefix), 1, 0, 0)
+        wait64(first, c.addressof(gate), 7, 1, 1)
+        write(first, c.addressof(suffix), 2, 0, 0)
+        self.assertEqual(method(first, 9, HR)(first), 0)
+        done = self.create_object(36, FENCE, (U64, U32), 0, 0)
+        event, wait_event = self.completion_event()
+        method(queue, 10, None, U32, PTR)(queue, 1, (PTR * 1)(first))
+        self.signal(queue, done, 1)
+        self.assertEqual(method(done, 9, HR, U64, PTR)(done, 1, event), 0)
+        self.await_value(prefix, 1)
+        guest.expected = guest.contents()
+        guest.replace_and_restore()
+        gate.value = 1
+        self.assertEqual(wait_event(event, 10000), 0)
+        self.assertEqual(method(done, 8, U64)(done), (1 << 64) - 1)
+        self.assertEqual(suffix.value, 0)
 
     def test_completion_timestamps_use_the_native_gpu_clock(self):
         guest = GuestMemory(self, private=True)
@@ -760,6 +875,9 @@ if __name__ == "__main__":
         GpuReadback("test_completion_value_writes_follow_the_gpu_and_recording_order"),
         GpuReadback("test_completion_value_write_rejects_a_stale_mapping"),
         GpuReadback("test_completion_values_reach_registered_private_graphics_memory"),
+        GpuReadback("test_wait64_suspends_only_its_suffix_and_preserves_queue_order"),
+        GpuReadback("test_wait32_uses_mask_and_reads_cpu_updates_after_the_prefix"),
+        GpuReadback("test_value_wait_rejects_replaced_memory_instead_of_running_its_suffix"),
         GpuReadback("test_completion_timestamps_use_the_native_gpu_clock"),
         GpuReadback("test_address_uav_automatically_publishes_to_guest_memory"),
         GpuReadback("test_address_uav_cross_queue_publication_detects_stale_mapping"),
