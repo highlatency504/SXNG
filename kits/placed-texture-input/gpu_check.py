@@ -36,6 +36,20 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 """
 
+VOLUME_MIP_SHADER = b"""
+Texture3D<float4> source : register(t0);
+RWTexture2D<uint> target : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height, depth, levels;
+    source.GetDimensions(id.x, width, height, depth, levels);
+    uint red = uint(round(source.Load(int4(width - 1, height - 1, depth - 1, id.x)).r * 255));
+    target[id.xy] = (levels << 24) | (depth << 16) | (width << 8) | red;
+}
+"""
+
 CUBE_SHADER = b"""
 #ifdef CUBE_ARRAY
 TextureCubeArray<float4> source : register(t0);
@@ -86,6 +100,20 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 """
 
+ARRAY_MIP_SHADER = b"""
+Texture2DArray<float4> source : register(t0);
+RWTexture2D<uint> target : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height, layers, levels;
+    source.GetDimensions(id.x, width, height, layers, levels);
+    uint red = uint(round(source.Load(int4(width - 1, height - 1, id.y, id.x)).r * 255));
+    target[id.xy] = (layers << 24) | (levels << 16) | (width << 8) | red;
+}
+"""
+
 LINE_SHADER = b"""
 #ifdef REFERENCE_2D
 Texture2D<float4> source : register(t0);
@@ -120,8 +148,8 @@ void main(uint3 id : SV_DispatchThreadID)
 """
 
 
-def layer_red(layer, x, y):
-    return (layer * 43 + x * 17 + y * 31 + 7) & 255
+def layer_red(layer, x, y, mip=0):
+    return (layer * 43 + x * 17 + y * 31 + mip * 61 + 7) & 255
 
 
 class PlacedTextureCheck(graphics.DescriptorCompute):
@@ -222,7 +250,7 @@ class PlacedTextureCheck(graphics.DescriptorCompute):
         self.finish(2)
         self.assertEqual(struct.unpack_from(f"<{levels}I", self.read(readback, 256)), expected)
 
-    def tile_layers(self, desc):
+    def tile_subresources(self, desc):
         xg = c.WinDLL(str(graphics.DIRECTORY / "xg_xs.dll"))
         make = graphics.bind(xg, "XGCreateTextureComputer", HR, PTR, graphics.OUT)
         plan = PTR()
@@ -241,12 +269,16 @@ class PlacedTextureCheck(graphics.DescriptorCompute):
         self.assertEqual(memory.map_frames(base, pages, frames), base)
         tile = method(plan, 8, HR, PTR, U32, U32, PTR, U32, U32)
 
-        width, height = desc.width, desc.height
-        for layer in range(desc.array):
-            linear = bytes(channel for y in range(height) for x in range(width)
-                           for channel in (layer_red(layer, x, y), 0, 0, 255))
-            self.assertEqual(tile(plan, base, 0, layer, c.create_string_buffer(linear),
-                                  width * 4, width * height * 4), 0)
+        volume = desc.dimension == 4
+        for layer in range(1 if volume else desc.array):
+            for mip in range(desc.mips):
+                width, height = max(1, desc.width >> mip), max(1, desc.height >> mip)
+                depth = max(1, desc.array >> mip) if volume else 1
+                linear = bytes(channel for z in range(depth) for y in range(height) for x in range(width)
+                               for channel in (layer_red(layer + z, x, y, mip), 0, 0, 255))
+                subresource = layer * desc.mips + mip
+                self.assertEqual(tile(plan, base, 0, subresource, c.create_string_buffer(linear),
+                                      width * 4, width * height * 4), 0)
         return base
 
     def test_shader_samples_a_single_texel_on_each_cube_face(self):
@@ -265,7 +297,7 @@ class PlacedTextureCheck(graphics.DescriptorCompute):
         desc = texture.resource()
         desc.width, desc.height, desc.array = side, side, layers
         desc.format = graphics.R8G8B8A8_UNORM
-        base = self.tile_layers(desc)
+        base = self.tile_subresources(desc)
         device = self.device
         views, samplers = self.heap(2, True), self.heap(1, True, 1)
         view_start = method(views, 9, graphics.ADDRESS)(views)
@@ -338,7 +370,7 @@ class PlacedTextureCheck(graphics.DescriptorCompute):
         desc = texture.resource()
         desc.dimension, desc.width, desc.height = 2, 256, 1
         desc.format, desc.layout = 29, 0x100
-        base = self.tile_layers(desc)
+        base = self.tile_subresources(desc)
         views = self.heap(2, True)
         start = method(views, 9, graphics.ADDRESS)(views)
         srv = c.create_string_buffer(struct.pack(
@@ -375,7 +407,7 @@ class PlacedTextureCheck(graphics.DescriptorCompute):
         desc = texture.resource()
         desc.width, desc.height, desc.array = width, height, layers
         desc.format = graphics.R8G8B8A8_UNORM
-        base = self.tile_layers(desc)
+        base = self.tile_subresources(desc)
         device = self.device
         staging, views = self.heap(1, False), self.heap(2, True)
         source = method(staging, 9, graphics.ADDRESS)(staging)
@@ -402,6 +434,47 @@ class PlacedTextureCheck(graphics.DescriptorCompute):
         expected = tuple(
             tuple((selected << 16) | layer_red(layer, x, y) for x in range(width))
             for layer in range(first, first + selected) for y in range(height)
+        )
+        self.assertEqual(actual, expected)
+
+    def test_shader_reads_selected_layers_and_mips_of_a_placed_array(self):
+        desc = texture.resource()
+        desc.width, desc.height, desc.array, desc.mips = 32, 16, 5, 4
+        desc.format = graphics.R8G8B8A8_UNORM
+        base = self.tile_subresources(desc)
+        first_layer, layers = 1, 3
+        first_mip, levels = 1, 2
+        device = self.device
+        staging, views = self.heap(1, False), self.heap(2, True)
+        source = method(staging, 9, graphics.ADDRESS)(staging)
+        destination = method(views, 9, graphics.ADDRESS)(views)
+        create = method(device, 70, None, PTR, PTR, graphics.ADDRESS)
+
+        def srv(mip, count):
+            return c.create_string_buffer(struct.pack(
+                "<10IQ", desc.format, 5, texture.DEFAULT_COMPONENT_MAPPING, 0,
+                mip, count, first_layer, layers, 0, 0, base))
+
+        create(device, c.byref(desc), srv(first_mip, levels), source)
+        before = c.string_at(source, graphics.STRIDE)
+        self.assert_diagnostic(create, device, c.byref(desc), srv(3, 2), source)
+        self.assertEqual(c.string_at(source, graphics.STRIDE), before)
+        method(device, 24, None, U32, graphics.ADDRESS, graphics.ADDRESS, U32)(
+            device, 1, destination, source, 0)
+        self.drop(staging)
+
+        self.recorder()
+        actual = self.read_with_compute(views, ARRAY_MIP_SHADER, (levels, layers, 1),
+                                        (levels, layers))
+
+        def expected_value(layer, mip):
+            width, height = desc.width >> mip, desc.height >> mip
+            return ((layers << 24) | (levels << 16) | (width << 8)
+                    | layer_red(layer, width - 1, height - 1, mip))
+
+        expected = tuple(
+            tuple(expected_value(layer, mip) for mip in range(first_mip, first_mip + levels))
+            for layer in range(first_layer, first_layer + layers)
         )
         self.assertEqual(actual, expected)
 
@@ -434,6 +507,29 @@ class PlacedTextureCheck(graphics.DescriptorCompute):
         self.finish(1)
         data = self.read(readback, row_pitch * rows)
         return tuple(struct.unpack_from(f"<{width}I", data, y * row_pitch) for y in range(rows))
+
+    def test_shader_reads_selected_mips_of_a_placed_volume(self):
+        desc = texture.resource()
+        desc.dimension, desc.width, desc.height, desc.array, desc.mips = 4, 32, 32, 32, 6
+        desc.format = graphics.R8G8B8A8_UNORM
+        base = self.tile_subresources(desc)
+        first_mip, levels = 1, 3
+        views = self.heap(2, True)
+        destination = method(views, 9, graphics.ADDRESS)(views)
+        view = c.create_string_buffer(struct.pack(
+            "<10IQ", desc.format, 8, texture.DEFAULT_COMPONENT_MAPPING, 0,
+            first_mip, levels, 0, 0, 0, 0, base))
+        method(self.device, 70, None, PTR, PTR, graphics.ADDRESS)(
+            self.device, c.byref(desc), view, destination)
+
+        self.recorder()
+        (actual,) = self.read_with_compute(views, VOLUME_MIP_SHADER, (levels, 1, 1), (levels, 1))
+        expected = []
+        for mip in range(first_mip, first_mip + levels):
+            width, height, depth = desc.width >> mip, desc.height >> mip, desc.array >> mip
+            expected.append((levels << 24) | (depth << 16) | (width << 8)
+                            | layer_red(depth - 1, width - 1, height - 1, mip))
+        self.assertEqual(actual, tuple(expected))
 
     def test_shader_reads_placed_volume_with_multiple_slices(self):
         self.check_volume(9, 7, 5)
@@ -587,6 +683,7 @@ if __name__ == "__main__":
         "test_placed_srv_samples_selected_mips",
         "test_shader_reads_current_mapping_through_a_copied_view",
         "test_shader_reads_placed_volume_with_multiple_slices",
+        "test_shader_reads_selected_mips_of_a_placed_volume",
         "test_single_voxel_retains_its_three_dimensional_view",
         "test_shader_samples_a_single_texel_on_each_cube_face",
         "test_shader_samples_every_texel_on_each_cube_face",
@@ -595,6 +692,7 @@ if __name__ == "__main__":
         "test_shader_reads_a_six_layer_placed_array",
         "test_shader_reads_the_selected_layers_of_a_larger_placed_array",
         "test_a_single_selected_layer_remains_an_array_view",
+        "test_shader_reads_selected_layers_and_mips_of_a_placed_array",
         "test_shader_reads_linear_placed_srgb_texture_1d",
     ))
     raise SystemExit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)
