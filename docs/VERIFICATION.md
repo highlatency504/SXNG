@@ -1,13 +1,13 @@
 # Verification
 
-The product checkout builds with the pinned Rust toolchain, .NET SDK and Windows x64 requirements listed in the [README](../README.md). Synthetic test sources and reproducible recipes are versioned separately on the `lab` branch. Clone it once as a sibling or set `SXNG_LAB_ROOT` to an existing lab checkout. Build outputs, generated fixtures, user data and local results remain untracked.
+The product checkout builds with the pinned Rust toolchain, Node.js, pnpm and Windows x64 requirements listed in the [README](../README.md). Synthetic test sources and reproducible recipes are versioned separately on the `lab` branch. Clone it once as a sibling or set `SXNG_LAB_ROOT` to an existing lab checkout. Build outputs, generated fixtures, user data and local results remain untracked.
 
 ```powershell
 ./dev.ps1 verify
 ./dev.ps1 verify -Area Engine -Profile Release -Suite Guest
 ./dev.ps1 verify -Area Engine -Profile Release -Suite State
 ./dev.ps1 verify -Area Engine -Profile Release -Suite Graphics
-./dev.ps1 verify -Area Launcher -Suite Library
+./dev.ps1 verify -Area Launcher
 ./dev.ps1 verify -Suite Metadata
 ```
 
