@@ -2,14 +2,22 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   Bootstrap,
+  Folder,
+  FolderScan,
   Game,
   ImportResult,
   Inspection,
+  LibraryFolders,
+  LibraryState,
   EffectiveProfile,
   TitleProfile,
   Preferences,
+  PresetAction,
+  PresetKind,
+  PresetState,
   Session,
   Sessions,
+  SystemInfo,
 } from "./types";
 
 export const api = {
@@ -21,6 +29,24 @@ export const api = {
       ...(directory ? {} : { filters: [{ name: "EXE", extensions: ["exe"] }] }),
     }),
   import: (path: string) => invoke<ImportResult>("import_games", { path }),
+  folders: (
+    action:
+      | { type: "list" }
+      | { type: "remove"; path: string }
+      | { type: "scanOnStart"; enabled: boolean },
+  ) => invoke<LibraryFolders>("library_folders", { action }),
+  scanFolders: () => invoke<FolderScan>("scan_folders"),
+  presets: <T>(kind: PresetKind, action: PresetAction<T>) =>
+    invoke<PresetState<T>>("presets", { kind, action }),
+  exportPreset: (kind: PresetKind, id: string) =>
+    invoke<boolean>("export_preset", { kind, id }),
+  importPreset: <T>(kind: PresetKind) =>
+    invoke<PresetState<T> | null>("import_preset", { kind }),
+  library: () => invoke<LibraryState>("library"),
+  remove: (id: string) => invoke<Game[]>("remove_game", { id }),
+  openFolder: (folder: Folder, id?: string) =>
+    invoke<void>("open_folder", { folder, id: id ?? null }),
+  system: () => invoke<SystemInfo>("system_info"),
   favorite: (id: string, enabled: boolean) =>
     invoke<Game[]>("favorite", { id, enabled }),
   artwork: (id: string, landscape = false) =>
@@ -38,6 +64,7 @@ export const api = {
   },
   cancel: (id: string) => invoke<void>("cancel_session", { id }),
   sessions: () => invoke<Sessions>("sessions"),
+  clearHistory: () => invoke<Sessions>("clear_history"),
   preferences: (preferences: Preferences) =>
     invoke<Preferences>("set_preferences", { preferences }),
   project: () => invoke<void>("open_project"),

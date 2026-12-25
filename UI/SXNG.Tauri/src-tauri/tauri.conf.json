@@ -13,13 +13,17 @@
     "windows": [
       {
         "label": "main",
-        "title": "SXNG · Next Generation Emulation",
-        "width": 1240,
-        "height": 780,
-        "minWidth": 720,
-        "minHeight": 520,
+        "title": "SXNG",
+        "width": 1320,
+        "height": 840,
+        "minWidth": 760,
+        "minHeight": 560,
         "center": true,
-        "visible": false
+        "visible": false,
+        "decorations": false,
+        "shadow": true,
+        "theme": "Dark",
+        "backgroundColor": "#07090c"
       }
     ],
     "security": {

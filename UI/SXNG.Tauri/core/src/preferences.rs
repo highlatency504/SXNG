@@ -12,6 +12,13 @@ pub struct Preferences {
     pub animations: bool,
     pub startup_page: u32,
     pub start_maximized: bool,
+    pub library_view: String,
+    pub library_sort: String,
+    pub controller_on_connect: bool,
+    pub button_prompts: String,
+    pub interface_scale: u32,
+    pub ambient_artwork: bool,
+    pub minimize_on_launch: bool,
 }
 
 impl Default for Preferences {
@@ -22,6 +29,13 @@ impl Default for Preferences {
             animations: true,
             startup_page: 0,
             start_maximized: false,
+            library_view: "grid".into(),
+            library_sort: "recent".into(),
+            controller_on_connect: false,
+            button_prompts: "auto".into(),
+            interface_scale: 100,
+            ambient_artwork: true,
+            minimize_on_launch: false,
         }
     }
 }
@@ -34,6 +48,16 @@ impl Preferences {
         if self.startup_page != 1 {
             self.startup_page = 0;
         }
+        if self.library_view != "list" {
+            self.library_view = "grid".into();
+        }
+        if !["title", "added", "playtime"].contains(&self.library_sort.as_str()) {
+            self.library_sort = "recent".into();
+        }
+        if !["xbox", "playstation", "nintendo"].contains(&self.button_prompts.as_str()) {
+            self.button_prompts = "auto".into();
+        }
+        self.interface_scale = self.interface_scale.clamp(80, 130);
         self
     }
 }

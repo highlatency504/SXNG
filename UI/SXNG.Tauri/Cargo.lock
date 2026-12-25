@@ -3018,6 +3018,7 @@ name = "sxng-launcher"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "sxng-launcher-core",
  "tauri",
  "tauri-build",
@@ -3037,6 +3038,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uuid",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
