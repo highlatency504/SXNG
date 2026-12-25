@@ -18,7 +18,7 @@ The extended allocation query `GetResourceAllocationInfo2` (slot 108) uses the s
 
 `CreateCommandQueue` accepts a 16-byte descriptor for DIRECT, COMPUTE or COPY queues. `CreateCommandQueueX` reads four u32 fields for type, flags, engine and queue index. It shares the creation path, translates to a normal-priority queue on node 1 and delegates physical engine selection to Windows. Queue objects expose 38 entries.
 
-`CreateFence` accepts a u64 initial value, supported flags and an interface ID. The 24-entry fence supports completion value, event registration and signaling. Queue signal and wait use guest slots 16 and 17, validating fence type and device ownership before lending the host reference. Events supplied to completion registration remain valid until signaled. Objects retain their parent device.
+`CreateFence` accepts a u64 initial value, supported flags and an interface ID. The 24-entry fence supports completion value, event registration and signaling. Slot 12 returns the stable guest address of an aligned 64-bit completion value. The caller treats this address as read-only and retains the fence while polling it. SXNG publishes the value before notifying CPU events, after queued graphics work and its writeback are visible. A fence failure publishes `UINT64_MAX`. Queue signal and wait use guest slots 16 and 17, validating fence type and device ownership before lending the host reference. Events supplied to completion registration remain valid until signaled. Objects retain their parent device.
 
 Queue slot 35 accepts `ExecuteCommandListsX` submissions with option word 0 or 3. The frame token and these option values use the same validated queue submission path. Frame timing is managed through frame events and presentation.
 
