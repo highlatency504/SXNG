@@ -5,16 +5,19 @@ use shader_translator::{Interface, environment::RootKind};
 use sxng_pipeline::{
     GuestStage, INPUT_LAYOUT, RESOURCE_HEAP, RootView, SAMPLER_HEAP, build_guest_root,
 };
-use windows::Win32::Graphics::Direct3D12::{ID3D12Resource, ID3D12RootSignature};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_STATIC_SAMPLER_DESC, ID3D12Resource, ID3D12RootSignature,
+};
 use windows_sys::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
 
-use super::{device::Device, upload};
+use super::{device::Device, samplers, upload};
 
 pub(super) const MAX_SHADER_BYTES: usize = 64 << 20;
 
 pub(super) struct Stage {
     kind: u32,
     interface: Interface,
+    samplers: Vec<D3D12_STATIC_SAMPLER_DESC>,
     pub bindings: Vec<RootBinding>,
     pub code: Vec<u8>,
     module: Option<(u32, Vec<u8>)>,
@@ -53,16 +56,20 @@ pub(super) fn translate(bytes: &[u8], kind: u32) -> Result<Option<Stage>, i32> {
     let linked =
         guest_shader::link(&container, &native, &|_| Component::Float32).map_err(|_| E_NOTIMPL)?;
     let program = Program::decode(&native.code, native.wave).map_err(|_| E_NOTIMPL)?;
-    let translated =
+    let mut translated =
         shader_translator::translate(&program, &linked.environment).map_err(|_| E_NOTIMPL)?;
-    if !translated.interface.samplers.is_empty()
-        || linked
-            .bindings
-            .iter()
-            .any(|binding| matches!(binding.source, Source::ResourceHeap | Source::SamplerHeap))
+    if linked
+        .bindings
+        .iter()
+        .any(|binding| matches!(binding.source, Source::ResourceHeap | Source::SamplerHeap))
     {
         return Err(E_NOTIMPL);
     }
+    let native_samplers = std::mem::take(&mut translated.interface.samplers)
+        .into_iter()
+        .map(samplers::packed_static)
+        .collect::<Option<Vec<_>>>()
+        .ok_or(E_NOTIMPL)?;
     let options = Options {
         wave_size: translated.interface.wave_size,
         ..Default::default()
@@ -78,6 +85,7 @@ pub(super) fn translate(bytes: &[u8], kind: u32) -> Result<Option<Stage>, i32> {
     Ok(Some(Stage {
         kind,
         interface: translated.interface,
+        samplers: native_samplers,
         bindings: linked.bindings,
         code,
         module,
@@ -121,7 +129,7 @@ impl Plan {
             stages_desc.push(GuestStage {
                 kind: stage.kind,
                 user_data: stage.interface.user_data,
-                samplers: &[],
+                samplers: &stage.samplers,
             });
             view_keys.extend(stage.interface.views.iter().map(|view| RootView {
                 kind: match view.kind {
