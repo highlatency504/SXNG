@@ -97,6 +97,9 @@ impl Decoder<'_> {
         encoding: Encoding,
     ) -> Result<Instruction, Error> {
         let mut out = self.start(encoding, encoding, row);
+        if row.destinations.is_empty() && row.sources.is_empty() {
+            return self.finish(out);
+        }
         let first = match bits(word, 0, 9) {
             233 => First::Group {
                 word: self.next()?,
@@ -361,6 +364,9 @@ impl Decoder<'_> {
         }
 
         let mut out = self.start(Encoding::Vop3, table, row);
+        if row.destinations.is_empty() && row.sources.is_empty() {
+            return self.finish(out);
+        }
         let carries = table != Encoding::Vopc && row.destinations.contains(&Slot::Mask);
         for &slot in row.destinations {
             let ty = self.typed(slot);
