@@ -438,23 +438,24 @@ class DescriptorCompute(unittest.TestCase):
         self.check_copied_buffer_views(False)
 
     def test_create_compute_pipeline_x_executes_the_same_shader(self):
-        self.check_copied_buffer_views(True)
+        self.check_copied_buffer_views(True, "create")
 
-    def check_copied_buffer_views(self, extended):
+    def test_reset_x_retains_initial_compute_pipeline(self):
+        self.check_copied_buffer_views(True, "reset")
+
+    def check_copied_buffer_views(self, extended, initial=None):
         self.assertEqual(c.sizeof(Transition), 32)
         device = self.device
         root = self.root_signature()
         shader = compile_shader()
         desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
         if extended:
-            create = method(device, 62, HR, PTR, U32, PTR, PTR, OUT)
-            rejected = PTR(1)
-            self.assertEqual(create(device, c.byref(desc), 1, None, guid(PIPELINE), c.byref(rejected)),
-                             NOT_IMPLEMENTED)
-            self.assertIsNone(rejected.value)
-            program = self.create_object(62, PIPELINE, (PTR, U32, PTR), c.byref(desc), 0, None)
+            hints = (U32 * 2)(0x20, 0x40)
+            program = self.create_object(62, PIPELINE, (PTR, U32, PTR), c.byref(desc), 1, hints)
         else:
             program = self.create_object(11, PIPELINE, (PTR,), c.byref(desc))
+        self.assertEqual(program.value % 16, 0)
+        self.assertEqual(c.string_at(program.value + 0x10, 32), bytes(32))
         byte_count = ARRAY_LENGTH * c.sizeof(U32)
         input_start, output_start = 17, 5
         constants = self.buffer(512, 2, 0xAC3)
@@ -494,10 +495,18 @@ class DescriptorCompute(unittest.TestCase):
         allocator = self.create_object(9, COMMAND_ALLOCATOR, (U32,), 0)
         commands = self.create_object(
             73, XBOX_GRAPHICS_LIST6, (PTR, PTR, PTR),
-            c.byref(ListDescX(0, 6, 1, 0)), allocator, None,
+            c.byref(ListDescX(0, 6, 1, 0)), allocator, program if initial == "create" else None,
         )
         fence = self.create_object(36, FENCE, (U64, U32), 0, 0)
-        method(commands, 25, None, PTR)(commands, program)
+        if initial == "reset":
+            self.assertEqual(method(commands, 9, HR)(commands), 0)
+            reset_x = method(commands, 139, HR, PTR, PTR, U32)
+            self.assertEqual(reset_x(commands, allocator, root, 2), INVALID_ARGUMENT)
+            self.assertEqual(reset_x(commands, allocator, program, 2), 0)
+        elif initial is None:
+            method(commands, 25, None, PTR)(commands, program)
+        self.assertEqual(method(program, 2, U32)(program), 0)
+        program.value = None
         method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
         method(commands, 33, None, PTR)(commands, root)
         set_table = method(commands, 35, None, U32, ADDRESS)
@@ -548,6 +557,12 @@ class DescriptorCompute(unittest.TestCase):
         expected = [((value * multiplier) & 0xFFFFFFFF) ^ mask for value in payload]
         self.assertEqual(actual, struct.pack(f"<{ARRAY_LENGTH}I", *expected))
         self.assertEqual(method(device, 37, HR)(device), 0)
+        if initial == "reset":
+            self.assertEqual(reset_x(commands, allocator, None, 2), 0)
+            method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
+            method(commands, 33, None, PTR)(commands, root)
+            set_table(commands, 0, high_table)
+            self.assert_diagnostic(dispatch, commands, 1, 1, 1)
 
     def test_textures_keep_every_subresource_while_released_in_flight_and_after_restart(self):
         self.assertEqual(c.sizeof(CopyLocation), 48)
