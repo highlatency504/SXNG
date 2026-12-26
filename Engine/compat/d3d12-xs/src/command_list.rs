@@ -384,6 +384,24 @@ fn new_recording(
     Ok(NativeRecording::new(host, enhanced_barriers, id))
 }
 
+unsafe fn initial_program(
+    parent: *mut Device,
+    kind: D3D12_COMMAND_LIST_TYPE,
+    object: *const c_void,
+) -> Result<Option<Arc<Program>>, i32> {
+    if object.is_null() {
+        return Ok(None);
+    }
+    let program = unsafe { compute::program(parent, object) }.ok_or(E_INVALIDARG)?;
+    match kind {
+        D3D12_COMMAND_LIST_TYPE_DIRECT => Ok(Some(program)),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE if program.kind == PipelineKind::Compute => {
+            Ok(Some(program))
+        }
+        _ => Err(E_INVALIDARG),
+    }
+}
+
 pub(super) unsafe extern "system" fn create_x(
     parent: *mut Device,
     desc: *const ListDescX,
@@ -403,14 +421,15 @@ pub(super) unsafe extern "system" fn create_x(
     if desc.nodes > 1 {
         return E_INVALIDARG;
     }
-    if !matches!(desc.flags, 0 | SUPPORTED_XBOX_FLAGS | 6)
-        || desc.barrier_batch != 0
-        || !pipeline.is_null()
-    {
+    if !matches!(desc.flags, 0 | SUPPORTED_XBOX_FLAGS | 6) || desc.barrier_batch != 0 {
         return E_NOTIMPL;
     }
     let Some(allocator) = (unsafe { AllocatorRef::acquire(allocator, parent, desc.kind) }) else {
         return E_INVALIDARG;
+    };
+    let program = match unsafe { initial_program(parent, desc.kind, pipeline) } {
+        Ok(program) => program,
+        Err(error) => return error,
     };
     let device = unsafe { &*parent };
     let mut commands = if submission::kind(desc.kind).is_some() {
@@ -448,7 +467,7 @@ pub(super) unsafe extern "system" fn create_x(
             graphics_bindings: Bindings::default(),
             raster: draw::Raster::default(),
             heaps: ShaderHeaps::default(),
-            program: None,
+            program,
             targets: Vec::new(),
             queries: queries::Queries::default(),
             pending_cache_sync: false,
@@ -547,10 +566,12 @@ unsafe extern "system" fn reset(
     allocator: *mut c_void,
     pipeline: *const c_void,
 ) -> i32 {
-    if !pipeline.is_null() {
-        return E_NOTIMPL;
-    }
     let list = unsafe { &*this };
+    let program = match unsafe { initial_program(list.parent.as_ptr(), list.guest.kind, pipeline) }
+    {
+        Ok(program) => program,
+        Err(error) => return error,
+    };
     let Some(next) =
         (unsafe { AllocatorRef::acquire(allocator, list.parent.as_ptr(), list.guest.kind) })
     else {
@@ -569,7 +590,7 @@ unsafe extern "system" fn reset(
     recording.graphics_bindings = Bindings::default();
     recording.raster = draw::Raster::default();
     recording.heaps = ShaderHeaps::default();
-    recording.program = None;
+    recording.program = program;
     recording.targets.clear();
     recording.queries = queries::Queries::default();
     recording.pending_cache_sync = false;

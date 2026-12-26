@@ -94,6 +94,10 @@ Recording a draw or dispatch materializes a native texture, a shared upload buff
 
 The optional precompiled pipeline queries at device slots 57 and 67 return `E_NOTIMPL` and clear any provided output. The queries leave the supplied descriptions and interface identifiers unread. The guest can then submit the full pipeline description through the ordinary creation path.
 
+Pipeline objects expose a 32-byte zeroed inline packet at byte offset `0x10`, aligned for 16-byte guest reads. The backend records commands through list methods. `CreateComputePipelineStateX` (device slot 62) uses the same compute pipeline creation path as slot 11 and treats hardware hint records as opaque optional inputs.
+
+`CreateCommandListX`, `Reset` and `ResetX` can bind an initial pipeline owned by the same device. Direct lists accept compute and graphics pipelines, and compute lists accept compute pipelines. A successful reset replaces the previous selection and clears root bindings. A null pipeline leaves the list without a program. The recording retains the selected program and binds its native state with validated root arguments at the first draw or dispatch.
+
 The extended compute entry point at slot 62 shares the compute description, root ownership and native creation path of slot 11 when the extension count is zero. Nonempty extension sets return `E_NOTIMPL` and leave the output null.
 
 Device slots 10 and 86 accept a 656-byte legacy graphics description and a console-numbered pipeline stream respectively. The adapter resolves the borrowed root handle against the calling device. The native pipeline backend takes the serialized signature and reuses the already-created Windows root signature. It validates pipeline state and compiles the native objects on the device that owns the command list. The stream can also create a compute pipeline from a compute stage and a root. Empty signatures and descriptor tables are supported. Guest-native shader linking, root constants, and direct descriptor heap indexing require the guest shader interface.
