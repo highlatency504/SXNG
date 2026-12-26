@@ -99,8 +99,11 @@ def meaningful_encoding(encoding, opcode, encoded):
     if opcode in ("V_NOP", "V_PIPEFLUSH", "V_CLREXCP"):
         if encoding == "Vop1" and len(words) == 1:
             return (int(words[0], 16) & 0xFE01FE00,)
-        if encoding == "Vop3" and len(words) == 2:
-            return (int(words[0], 16) & 0xFFFF0000, 0)
+        if encoding == "Vop3" and len(words) >= 2:
+            fields = int(words[1], 16)
+            has_literal = any((fields >> shift) & 0x1FF == 0xFF for shift in (0, 9, 18))
+            if len(words) == 2 + has_literal:
+                return (int(words[0], 16) & 0xFFFF0000, 0)
     return encoded
 
 
