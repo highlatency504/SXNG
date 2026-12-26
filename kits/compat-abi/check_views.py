@@ -11,7 +11,7 @@ from check_abi import (
 )
 from check_descriptors import HEAP_IID, HeapDesc, PlacedHeap
 from check_device import (
-    COMMAND_ALLOCATOR, COMMAND_QUEUE, FENCE, UNSUPPORTED_SLOT, XBOX_GRAPHICS_LIST6,
+    COMMAND_ALLOCATOR, COMMAND_QUEUE, FENCE, UNSUPPORTED_SLOT, XBOX_DEVICE11, XBOX_GRAPHICS_LIST6,
     HeapProperties, ListDescX, QueueDesc, exports, guid, make_device, method,
 )
 from check_gpu_copy import RESOURCE, AddressBufferDesc, BufferDesc, Range
@@ -354,6 +354,24 @@ class DescriptorCompute(unittest.TestCase):
         with self.assertRaises(OSError) as diagnostic:
             call(*args)
         self.assertEqual(diagnostic.exception.winerror & 0xFFFFFFFF, UNSUPPORTED_SLOT)
+
+    def test_root_objects_preserve_direct_heap_flags_until_pipeline_validation(self):
+        for flags in (0x400, 0x800, 0xC00):
+            with self.subTest(flags=flags):
+                root = self.root_signature((), flags=flags)
+                parent = PTR()
+                get_device = method(root, 7, HR, PTR, OUT)
+                self.assertEqual(get_device(root, guid(XBOX_DEVICE11), c.byref(parent)), 0)
+                self.assertEqual(parent.value, self.device.value)
+                method(parent, 2, U32)(parent)
+
+                shader = compile_shader(b"[numthreads(1,1,1)] void main() {}")
+                desc = ComputeDesc(root, c.addressof(shader), len(shader) - 1)
+                pipeline = method(self.device, 11, HR, PTR, PTR, OUT)
+                rejected = PTR(1)
+                status = pipeline(self.device, c.byref(desc), guid(PIPELINE), c.byref(rejected))
+                self.assertEqual(status, NOT_IMPLEMENTED)
+                self.assertIsNone(rejected.value)
 
     def test_device_rejects_misaligned_handles_and_non_dxbc_programs(self):
         words = (U32 * 10)(R32_UINT, BUFFER, DEFAULT_COMPONENT_MAPPING, 0, 0, 0, 1)
