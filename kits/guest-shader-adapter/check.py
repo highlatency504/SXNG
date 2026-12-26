@@ -15,6 +15,7 @@ from check_device import guid, method
 
 
 FIXTURES = None
+R32_FLOAT = 41
 DATA = (0x11111111, 0x22222222, 0x33333333, 0x44444444)
 
 
@@ -23,10 +24,14 @@ class RootParameter(c.Structure):
 
 
 class NativeShaderAdapter(views.DescriptorCompute):
-    def root(self, *, graphics=False, flags=0):
-        constants = RootParameter(1, (U64 * 2)(0, 4 if graphics else 2), 0)
+    def root(self, *, graphics=False, flags=0, sampled=False):
+        if sampled:
+            ranges = views.DescriptorRange(0, 1, 0, 0, 0xFFFFFFFF)
+            first = RootParameter(0, (U64 * 2)(1, c.addressof(ranges)), 0)
+        else:
+            first = RootParameter(1, (U64 * 2)(0, 4 if graphics else 2), 0)
         output = RootParameter(4, (U64 * 2)(1, 0), 0)
-        entries = [constants] if graphics else [constants, output]
+        entries = [first] if graphics else [first, output]
         parameters = (RootParameter * len(entries))(*entries)
         self.assertEqual(c.sizeof(RootParameter), 32)
         request = VersionedRoot(1, RootDesc(len(parameters), c.addressof(parameters), 0, None, flags))
@@ -82,6 +87,39 @@ class NativeShaderAdapter(views.DescriptorCompute):
                     expected = (0x10203040, 0x77) * 2 if name == "constants" else DATA
                     self.assertEqual(struct.unpack("<32I", self.read(readback, size)), expected * 8)
                     fence += 1
+
+    def test_packed_static_samplers_filter_and_address_texture(self):
+        root = self.root(sampled=True)
+        program = self.make_program(root, (FIXTURES / "static-samplers.dxbc").read_bytes())
+        upload = self.buffer(512, 2, 0xAC3)
+        source = self.texture(2, 2, 1, R32_FLOAT, 0x400)
+        row = struct.pack("<2f", 0.0, 1.0)
+        self.write_upload(upload, 0, row + bytes(256 - len(row)) + row)
+        heap = self.heap(1, True)
+        start = method(heap, 10, views.ADDRESS)(heap)
+        srv = (U32 * 10)(R32_FLOAT, views.TEXTURE2D_VIEW, views.DEFAULT_COMPONENT_MAPPING, 0, 0, 1)
+        method(self.device, 18, None, PTR, PTR, views.ADDRESS)(self.device, source, c.byref(srv), start)
+
+        size = 3 * c.sizeof(U32)
+        output = self.buffer(size, 1, 0, flags=4)
+        output_addr = method(output, 11, U64)(output)
+        readback = self.buffer(size, 3, 0x400)
+        self.recorder()
+        commands = self.commands
+        self.copy_texture(views.subresource(source, 0), views.placed(upload, 0, 2, 2, R32_FLOAT))
+        self.transition(source, 0x400, 0x40)
+        self.transition(output, 0, 8)
+        method(commands, 25, None, PTR)(commands, program)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(heap))
+        method(commands, 33, None, PTR)(commands, root)
+        method(commands, 35, None, U32, views.ADDRESS)(commands, 0, start)
+        method(commands, 45, None, U32, U64)(commands, 1, output_addr)
+        method(commands, 14, None, U32, U32, U32)(commands, 1, 1, 1)
+        self.transition(output, 8, 0x800)
+        self.copy_buffer(readback, output, size)
+        self.submit(1)
+        self.finish(1)
+        self.assertEqual(struct.unpack("<3f", self.read(readback, size)), (1.0, 0.75, 1.0))
 
     def test_native_vertex_and_pixel_render_exact_colors(self):
         root = self.root(graphics=True)
@@ -146,6 +184,7 @@ if __name__ == "__main__":
     suite = unittest.TestSuite(NativeShaderAdapter(name) for name in (
         "test_native_dispatch_retains_constants_root_buffer_and_program",
         "test_native_dispatch_with_direct_heap_flags_uses_its_translated_interface",
+        "test_packed_static_samplers_filter_and_address_texture",
         "test_native_vertex_and_pixel_render_exact_colors",
         "test_rejects_malformed_guest_metadata",
     ))
