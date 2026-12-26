@@ -37,7 +37,7 @@ Implicit state appears only in `Traits`. Vector instructions also depend on EXEC
 
 Fields that the hardware ignores for an operation, such as an unused register field, are ignored here as well. Modifiers that an operation does not accept are errors.
 
-Vector operations with no encoded operands keep their base width. In VOP1 and VOP3 encodings of `V_NOP`, `V_PIPEFLUSH` and `V_CLREXCP`, unused bits do not select register operands, modifiers or trailing instruction words. A VOP3 instruction still requires both of its base words.
+`V_NOP`, `V_PIPEFLUSH` and `V_CLREXCP` decode without operands or modifiers. Their VOP1 encoding uses one word. Their VOP3 encoding consumes both base words and one literal word if any source field selects it. Control flow resumes after the whole encoding.
 
 ## Errors
 

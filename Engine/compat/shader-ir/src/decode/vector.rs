@@ -364,7 +364,11 @@ impl Decoder<'_> {
         }
 
         let mut out = self.start(Encoding::Vop3, table, row);
+        let codes = [bits(second, 0, 9), bits(second, 9, 9), bits(second, 18, 9)];
         if row.destinations.is_empty() && row.sources.is_empty() {
+            if codes.contains(&255) {
+                self.next()?;
+            }
             return self.finish(out);
         }
         let carries = table != Encoding::Vopc && row.destinations.contains(&Slot::Mask);
@@ -382,7 +386,6 @@ impl Decoder<'_> {
             out.destinations.push(operand);
         }
 
-        let codes = [bits(second, 0, 9), bits(second, 9, 9), bits(second, 18, 9)];
         let attribute = row.sources.first() == Some(&Slot::Parameter);
         for (index, &slot) in row.sources.iter().enumerate() {
             let operand = match slot {
