@@ -848,6 +848,107 @@ class DescriptorCompute(unittest.TestCase):
         for row in range(4):
             self.assertEqual(actual[row * 256:row * 256 + 32], bytes((64, 128, 255, 255)) * 8)
 
+    def test_addressed_volume_uav_writes_are_visible_through_a_volume_srv(self):
+        import check_xmem as memory
+
+        device = self.device
+        memory.XMEM = self.modules[0]
+        pages = 8
+        base = memory.reserve_graphics(pages)
+        frames = memory.physical_frames(pages)
+        self.addCleanup(memory.release_placeholder, base, pages)
+        self.addCleanup(memory.release_frames, frames)
+        self.addCleanup(memory.map_frames, base, pages)
+        self.assertEqual(memory.map_frames(base, pages, frames), base)
+
+        rgba16_float, texture3d, texture3d_view = 10, 4, 8
+        desc = AddressBufferDesc(texture3d, 0, 33, 33, 33, 1, rgba16_float, 1, 0, 0x105, 0x300004)
+        volume = self.create_object(133, RESOURCE, (ADDRESS, PTR, c.c_int32, PTR),
+                                    base, c.byref(desc), 3, None)
+        reported = BufferDesc()
+        method(volume, 10, None, PTR)(volume, c.byref(reported))
+        for name, _ in BufferDesc._fields_:
+            self.assertEqual(getattr(reported, name), getattr(desc, name), name)
+        self.assertEqual(method(volume, 11, U64)(volume), base)
+
+        expected = (1, -2, 0.5, 16, -8, 0.125, 3.5, 9, 0.75, 5, -0.25, 32)
+        result_words = len(expected)
+        result_bytes = result_words * c.sizeof(U32)
+        output = self.buffer(result_bytes, 1, 0, flags=4)
+        readback = self.buffer(result_bytes, 3, 0x400)
+        views = self.heap(3, True)
+        start = method(views, 10, ADDRESS)(views)
+        create_uav = method(device, 19, None, PTR, PTR, PTR, ADDRESS)
+        create_srv = method(device, 18, None, PTR, PTR, ADDRESS)
+        volume_uav = (U32 * 10)(rgba16_float, texture3d_view, 0, 0, 33)
+        bad_slice = (U32 * 10)(rgba16_float, texture3d_view, 0, 32, 2)
+        volume_srv = (U32 * 10)(rgba16_float, texture3d_view, DEFAULT_COMPONENT_MAPPING, 0, 0, 1)
+        output_uav = (U32 * 10)(R32_UINT, BUFFER, 0, 0, result_words)
+        create_srv(device, volume, c.byref(volume_srv), start + STRIDE)
+        create_uav(device, output, None, c.byref(output_uav), start + 2 * STRIDE)
+
+        write_root = self.root_signature((((1, 1, 0),),))
+        read_root = self.root_signature((((0, 1, 0), (1, 1, 0)),))
+        write_shader = compile_shader(b"""
+            RWTexture3D<float4> volume : register(u0);
+
+            [numthreads(1,1,1)] void main() {
+                volume[uint3(0, 0, 0)] = float4(1, -2, 0.5, 16);
+                volume[uint3(11, 7, 17)] = float4(-8, 0.125, 3.5, 9);
+                volume[uint3(32, 32, 32)] = float4(0.75, 5, -0.25, 32);
+            }
+        """)
+        read_shader = compile_shader(b"""
+            Texture3D<float4> volume : register(t0);
+            RWBuffer<uint> target : register(u0);
+
+            void capture(uint index, int3 voxel) {
+                uint4 bits = asuint(volume.Load(int4(voxel, 0)));
+                target[index] = bits.x;
+                target[index + 1] = bits.y;
+                target[index + 2] = bits.z;
+                target[index + 3] = bits.w;
+            }
+
+            [numthreads(1,1,1)] void main() {
+                capture(0, int3(0, 0, 0));
+                capture(4, int3(11, 7, 17));
+                capture(8, int3(32, 32, 32));
+            }
+        """)
+        write_desc = ComputeDesc(write_root, c.addressof(write_shader), len(write_shader) - 1)
+        read_desc = ComputeDesc(read_root, c.addressof(read_shader), len(read_shader) - 1)
+        writer = self.create_object(11, PIPELINE, (PTR,), c.byref(write_desc))
+        reader = self.create_object(11, PIPELINE, (PTR,), c.byref(read_desc))
+
+        self.recorder()
+        commands = self.commands
+        set_program = method(commands, 25, None, PTR)
+        set_root = method(commands, 33, None, PTR)
+        set_table = method(commands, 35, None, U32, ADDRESS)
+        dispatch = method(commands, 14, None, U32, U32, U32)
+        method(commands, 32, None, U32, PTR)(commands, 1, (PTR * 1)(views))
+
+        set_program(commands, writer)
+        set_root(commands, write_root)
+        set_table(commands, 0, start)
+        create_uav(device, volume, None, c.byref(bad_slice), start)
+        self.assert_diagnostic(dispatch, commands, 1, 1, 1)
+        create_uav(device, volume, None, c.byref(volume_uav), start)
+        dispatch(commands, 1, 1, 1)
+
+        self.transition(volume, 8, 0x40)
+        self.transition(output, 0, 8)
+        set_program(commands, reader)
+        set_root(commands, read_root)
+        set_table(commands, 0, start + STRIDE)
+        dispatch(commands, 1, 1, 1)
+        self.transition(output, 8, COPY_SOURCE)
+        self.copy_buffer(readback, output, result_bytes)
+        self.submit(1)
+        self.finish(1)
+        self.assertEqual(self.read(readback, result_bytes), struct.pack(f"<{result_words}f", *expected))
+
     def test_addressed_msaa_color_resolves_and_depth_is_readable(self):
         import check_xmem as memory
 
