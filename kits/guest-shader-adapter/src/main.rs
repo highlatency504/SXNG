@@ -14,6 +14,8 @@ use anyhow::{Context, Result, ensure};
 use shader_ir::{FourCc, WaveSize};
 
 const SAME_BUFFER: &str = "
+.long 0xd580ffff, 0xffffffff
+.long 0xd580ffff, 0x03fc0000, 0xfc000001
 s_and_b32 s3, s3, 0xffff
 v_mov_b32 v4, s0
 v_mov_b32 v5, s1

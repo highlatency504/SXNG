@@ -94,6 +94,19 @@ PRODUCT = None
 DEFINITIONS = None
 
 
+def meaningful_encoding(encoding, opcode, encoded):
+    words = encoded.split()
+    if opcode in ("V_NOP", "V_PIPEFLUSH", "V_CLREXCP"):
+        if encoding == "Vop1" and len(words) == 1:
+            return (int(words[0], 16) & 0xFE01FE00,)
+        if encoding == "Vop3" and len(words) >= 2:
+            fields = int(words[1], 16)
+            has_literal = any((fields >> shift) & 0x1FF == 0xFF for shift in (0, 9, 18))
+            if len(words) == 2 + has_literal:
+                return (int(words[0], 16) & 0xFFFF0000, 0)
+    return encoded
+
+
 def rustup():
     return shutil.which("rustup.exe") or str(Path(os.environ["USERPROFILE"]) / ".cargo/bin/rustup.exe")
 
@@ -184,8 +197,12 @@ class ShaderIrCheck(unittest.TestCase):
         for key, reason in UNSUPPORTED.items():
             self.assertIn(reason, rejected[key])
         rows = [row for row in rows if row[2]]
-        differences = [(*row, got) for row, got in zip(rows, self.assemble([row[3] for row in rows], wave), strict=True)
-                       if row[2] != got]
+        differences = []
+        disassembled = self.assemble([row[3] for row in rows], wave)
+        for row, got in zip(rows, disassembled, strict=True):
+            encoding, opcode, original, _ = row
+            if meaningful_encoding(encoding, opcode, original) != meaningful_encoding(encoding, opcode, got):
+                differences.append((*row, got))
         self.assertEqual(differences[:20], [])
         opcodes = {(row[0], row[1]) for row in rows}
         print(f"wave{wave}: {len(rows)} encodings, {len(opcodes)} format/opcode pairs", flush=True)

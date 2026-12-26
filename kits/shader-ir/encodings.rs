@@ -353,6 +353,14 @@ pub fn encode(format: Encoding, code: u32, variant: u32, random: &mut Random) ->
 }
 
 pub fn canonical(format: Encoding, words: &mut Vec<u32>, instruction: &Instruction) {
+    if format == Encoding::Vop3
+        && matches!(
+            instruction.opcode,
+            op::V_NOP | op::V_PIPEFLUSH | op::V_CLREXCP
+        )
+    {
+        return;
+    }
     let sources = &instruction.sources[..];
     let has = |role| sources.iter().any(|operand| operand.role == role);
     let absent = instruction.destinations.is_empty();

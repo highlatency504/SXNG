@@ -43,6 +43,48 @@ fn failure(code: &[u32]) -> (usize, ErrorKind) {
     (error.offset, error.kind)
 }
 
+#[test]
+fn operand_free_vector_encodings_preserve_instruction_boundaries() {
+    for opcode in [op::V_NOP, op::V_PIPEFLUSH, op::V_CLREXCP] {
+        let short = 0x7ffe_0000 | (u32::from(opcode.code) << 9) | 0xfa;
+        let long = (0x35 << 26) | ((0x180 + u32::from(opcode.code)) << 16) | 0xffff;
+        let literal_selector = 0xff << 18;
+        let program = decode(&[
+            short,
+            long,
+            0xffff_ffff,
+            long,
+            literal_selector,
+            MOVE,
+            MOVE,
+            END,
+        ])
+        .unwrap();
+        let instructions = program.instructions();
+        assert_eq!(instructions.len(), 5);
+        for (instruction, encoding, offset, size) in [
+            (&instructions[0], Encoding::Vop1, 0, 4),
+            (&instructions[1], Encoding::Vop3, 4, 8),
+            (&instructions[2], Encoding::Vop3, 12, 12),
+        ] {
+            assert_eq!(instruction.opcode, opcode);
+            assert_eq!(instruction.encoding, encoding);
+            assert_eq!((instruction.offset, instruction.size), (offset, size));
+            assert!(instruction.destinations.is_empty());
+            assert!(instruction.sources.is_empty());
+            assert_eq!(instruction.output, Default::default());
+            assert_eq!(instruction.lanes, Lanes::Own);
+        }
+        assert_eq!(instructions[3].opcode, op::V_MOV_B32);
+        assert_eq!(instructions[3].offset, 24);
+        assert!(matches!(failure(&[long]), (0, ErrorKind::Truncated { .. })));
+        assert!(matches!(
+            failure(&[long, literal_selector]),
+            (0, ErrorKind::Truncated { .. })
+        ));
+    }
+}
+
 fn consistent(program: &Program, size: usize) {
     let blocks = program.blocks();
     assert_eq!(program.entry(), BlockId(0));
