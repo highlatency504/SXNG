@@ -673,7 +673,7 @@ class XboxDeviceCheck(unittest.TestCase):
             (desc, compute, None, iid, INVALID_ARGUMENT),
             (desc, foreign, None, iid, INVALID_ARGUMENT),
             (desc, device, None, iid, INVALID_ARGUMENT),
-            (desc, direct, device, iid, NOT_IMPLEMENTED),
+            (desc, direct, device, iid, INVALID_ARGUMENT),
             (c.byref(ListDescX(0, 4, 1, 0)), direct, None, iid, NOT_IMPLEMENTED),
             (c.byref(ListDescX(0, 2, 2, 0)), direct, None, iid, INVALID_ARGUMENT),
             (c.byref(ListDescX(0, 2, 1, 1)), direct, None, iid, NOT_IMPLEMENTED),
