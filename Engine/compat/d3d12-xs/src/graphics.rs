@@ -150,6 +150,9 @@ unsafe fn create_graphics(
     }
     let device = unsafe { &*parent };
     let guest = if translated.is_empty() {
+        if root.declares_direct_heaps() {
+            return E_NOTIMPL;
+        }
         None
     } else {
         if translated.len() != stages.len() {

@@ -31,8 +31,17 @@ const MAX_SAMPLERS: usize = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE as usize;
 pub(super) struct Layout {
     pub(super) host: ID3D12RootSignature,
     pub(super) serialized: Box<[u8]>,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
     ranges: Vec<D3D12_DESCRIPTOR_RANGE_TYPE>,
     parameters: Vec<Parameter>,
+}
+
+impl Layout {
+    pub(super) fn declares_direct_heaps(&self) -> bool {
+        let direct = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        self.flags.0 & direct.0 != 0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -209,7 +218,7 @@ fn layout(device: &Device, nodes: u32, blob: &[u8]) -> Result<Layout, i32> {
     }
     let decoder = unsafe { ID3D12RootSignatureDeserializer::from_raw(raw) };
     let desc = unsafe { &*decoder.GetRootSignatureDesc() };
-    if desc.NumParameters > 64 || desc.Flags.0 & 0xc00 != 0 {
+    if desc.NumParameters > 64 {
         return Err(E_NOTIMPL);
     }
     let params = if desc.NumParameters == 0 {
@@ -244,6 +253,7 @@ fn layout(device: &Device, nodes: u32, blob: &[u8]) -> Result<Layout, i32> {
     Ok(Layout {
         host,
         serialized: blob.into(),
+        flags: desc.Flags,
         ranges,
         parameters,
     })
@@ -412,6 +422,9 @@ pub(super) unsafe fn create_compute(
         };
         (plan.root.clone(), code, Some(plan))
     } else {
+        if root.declares_direct_heaps() {
+            return E_NOTIMPL;
+        }
         (root.host.clone(), code, None)
     };
     let mut request = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -826,12 +839,6 @@ impl ShaderWork {
             .map_or(&self.program.layout.host, |plan| &plan.root);
         unsafe {
             list.SetPipelineState(&self.program.host);
-            match self.program.kind {
-                PipelineKind::Compute => list.SetComputeRootSignature(root),
-                PipelineKind::Graphics | PipelineKind::Rectangles | PipelineKind::Mesh => {
-                    list.SetGraphicsRootSignature(root)
-                }
-            }
             match (&self.table.heap, &self.samplers) {
                 (Some(views), Some(samplers)) => {
                     list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())])
@@ -839,6 +846,12 @@ impl ShaderWork {
                 (Some(views), None) => list.SetDescriptorHeaps(&[Some(views.clone())]),
                 (None, Some(samplers)) => list.SetDescriptorHeaps(&[Some(samplers.clone())]),
                 (None, None) => list.SetDescriptorHeaps(&[]),
+            }
+            match self.program.kind {
+                PipelineKind::Compute => list.SetComputeRootSignature(root),
+                PipelineKind::Graphics | PipelineKind::Rectangles | PipelineKind::Mesh => {
+                    list.SetGraphicsRootSignature(root)
+                }
             }
             let view_base = self
                 .table
