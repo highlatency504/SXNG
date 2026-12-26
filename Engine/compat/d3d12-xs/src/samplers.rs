@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::Mutex};
 
+use shader_translator::interface::StaticSampler;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{
@@ -14,7 +15,14 @@ const REDUCTION: i32 = 0x180;
 const COMPARISON: i32 = 0x80;
 const POINT_ANISOTROPIC: u32 = 2;
 const MIP_NONE: u32 = 0;
+const MIP_POINT: u32 = 1;
 const MIP_LINEAR: u32 = 2;
+const FORCE_UNNORMALIZED: u32 = 1 << 15;
+const TRUNCATE_COORDINATES: u32 = (1 << 19) | (1 << 27);
+const CHANGE_COLOR_TRANSFER: u32 = (1 << 20) | (1 << 31);
+const DISABLE_CUBE_WRAP: u32 = 1 << 28;
+const MIP_POINT_PRECLAMP: u32 = 1 << 28;
+const DERIVATIVE_ADJUST: u32 = 1 << 31;
 type Words = [u32; 13];
 type ConsoleWords = [u32; 27];
 pub(super) type SamplerRecord = [u32; 4];
@@ -128,6 +136,100 @@ fn console_desc(words: &ConsoleWords) -> Option<D3D12_SAMPLER_DESC> {
         MinLOD: minimum,
         MaxLOD: if mip == MIP_NONE { minimum } else { float(10) },
     })
+}
+
+pub(super) fn packed_static(sampler: StaticSampler) -> Option<D3D12_STATIC_SAMPLER_DESC> {
+    let [addressing, mip_limits, filtering, border] = sampler.words;
+    let unsupported_addressing =
+        FORCE_UNNORMALIZED | TRUNCATE_COORDINATES | CHANGE_COLOR_TRANSFER | DISABLE_CUBE_WRAP;
+    if addressing & unsupported_addressing != 0 || filtering & DERIVATIVE_ADJUST != 0 {
+        return None;
+    }
+    let address_u = packed_address(addressing & 7)?;
+    let address_v = packed_address((addressing >> 3) & 7)?;
+    let address_w = packed_address((addressing >> 6) & 7)?;
+    let border_color =
+        if [address_u, address_v, address_w].contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER) {
+            match border >> 30 {
+                0 => D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+                1 => D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+                2 => D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+                _ => return None,
+            }
+        } else {
+            D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK
+        };
+
+    let filter_mode = (addressing >> 29) & 3;
+    let reduction = match (filter_mode, sampler.comparison) {
+        (0, false) => D3D12_FILTER_REDUCTION_TYPE_STANDARD,
+        (0, true) => D3D12_FILTER_REDUCTION_TYPE_COMPARISON,
+        (1, false) => D3D12_FILTER_REDUCTION_TYPE_MINIMUM,
+        (2, false) => D3D12_FILTER_REDUCTION_TYPE_MAXIMUM,
+        _ => return None,
+    };
+    let magnification = (filtering >> 20) & 3;
+    let minification = (filtering >> 22) & 3;
+    let mip = (filtering >> 26) & 3;
+    let anisotropy_exponent = (addressing >> 9) & 7;
+    if mip > MIP_LINEAR || anisotropy_exponent > 4 {
+        return None;
+    }
+    let uses_anisotropy = magnification >= 2 || minification >= 2;
+    let mip_bit = i32::from(mip == MIP_LINEAR);
+    let base_filter = if uses_anisotropy {
+        ANISOTROPIC | D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT.0 | mip_bit
+    } else {
+        (minification as i32) << 4 | (magnification as i32) << 2 | mip_bit
+    };
+    let min_lod = (mip_limits & 0x0fff) as f32 / 256.0;
+    let max_lod = (mip_limits >> 12 & 0x0fff) as f32 / 256.0;
+    let (min_lod, max_lod) = if mip == MIP_NONE {
+        (0.0, 0.0)
+    } else {
+        (min_lod, max_lod)
+    };
+    let signed_bias = ((filtering << 18) as i32) >> 18;
+    let mip_lod_bias = signed_bias as f32 / 256.0;
+    let fractional_preclamp = mip == MIP_POINT
+        && filtering & MIP_POINT_PRECLAMP != 0
+        && (min_lod.fract() != 0.0 || max_lod.fract() != 0.0);
+    if min_lod > max_lod
+        || fractional_preclamp
+        || !(D3D12_MIP_LOD_BIAS_MIN..=D3D12_MIP_LOD_BIAS_MAX).contains(&mip_lod_bias)
+    {
+        return None;
+    }
+    Some(D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(base_filter | reduction.0 << 7),
+        AddressU: address_u,
+        AddressV: address_v,
+        AddressW: address_w,
+        MipLODBias: mip_lod_bias,
+        MaxAnisotropy: if uses_anisotropy {
+            1 << anisotropy_exponent
+        } else {
+            1
+        },
+        ComparisonFunc: D3D12_COMPARISON_FUNC(
+            D3D12_COMPARISON_FUNC_NEVER.0 + ((addressing >> 12) & 7) as i32,
+        ),
+        BorderColor: border_color,
+        MinLOD: min_lod,
+        MaxLOD: max_lod,
+        ..Default::default()
+    })
+}
+
+fn packed_address(mode: u32) -> Option<D3D12_TEXTURE_ADDRESS_MODE> {
+    match mode {
+        0 => Some(D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        1 => Some(D3D12_TEXTURE_ADDRESS_MODE_MIRROR),
+        2 => Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        3 => Some(D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE),
+        6 => Some(D3D12_TEXTURE_ADDRESS_MODE_BORDER),
+        _ => None,
+    }
 }
 
 fn write(device: &Device, words: Option<Words>, handle: usize) -> Option<()> {
