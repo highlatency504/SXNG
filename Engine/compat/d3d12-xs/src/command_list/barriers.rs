@@ -230,7 +230,7 @@ fn texture_indices(
     range: D3D12_BARRIER_SUBRESOURCE_RANGE,
 ) -> Option<impl Iterator<Item = u32>> {
     let mips = u32::from(desc.MipLevels);
-    let layers = u32::from(desc.DepthOrArraySize);
+    let layers = texture::array_layers(desc);
     let planes = u32::from(texture::planes(desc));
     let first = range.IndexOrFirstMipLevel;
     let (single, m, l, p) = if range.NumMipLevels == 0 {
