@@ -35,7 +35,7 @@ try {
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 } finally {
     $env:PATH = $inheritedPath
-    foreach ($name in 'constants-32', 'constants-64', 'program-data-32', 'program-data-64', 'vertex', 'pixel') {
+    foreach ($name in 'constants-32', 'constants-64', 'program-data-32', 'program-data-64', 'vertex', 'pixel', 'static-samplers') {
         [IO.File]::Delete((Join-Path $fixtureDir "$name.dxbc"))
     }
     [IO.Directory]::Delete($fixtureDir)
