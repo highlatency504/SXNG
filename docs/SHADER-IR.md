@@ -37,6 +37,8 @@ Implicit state appears only in `Traits`. Vector instructions also depend on EXEC
 
 Fields that the hardware ignores for an operation, such as an unused register field, are ignored here as well. Modifiers that an operation does not accept are errors.
 
+`V_NOP`, `V_PIPEFLUSH` and `V_CLREXCP` decode without operands or modifiers. Their VOP1 encoding uses one word. Their VOP3 encoding consumes both base words and one literal word if any source field selects it. Control flow resumes after the whole encoding.
+
 ## Errors
 
 Each `Error` names the container, a part or the program, with a byte offset inside that section. Part offsets are relative to the start of the container. Program offsets point to the instruction, or to the branch for an invalid target. Malformed input never panics, and allocation is bounded by the input size.
