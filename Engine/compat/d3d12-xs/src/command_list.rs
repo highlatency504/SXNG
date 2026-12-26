@@ -1537,6 +1537,7 @@ unsafe extern "system" fn resolve_subresource(
         if list.guest.kind != D3D12_COMMAND_LIST_TYPE_DIRECT
             || src.SampleDesc.Count <= 1
             || dst.SampleDesc.Count != 1
+            || dst.Dimension != src.Dimension
             || texture::is_depth(src)
             || texture::is_depth(dst)
             || texture::view_format(src.Format, format) != Some(format)

@@ -67,8 +67,10 @@ pub(super) fn addressed_native_desc(mut desc: D3D12_RESOURCE_DESC) -> D3D12_RESO
 }
 
 pub(super) fn copy_desc(desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
-    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.Flags.0 & ADDRESSED_GUEST_FLAGS != 0
+    if matches!(
+        desc.Dimension,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D | D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    ) && desc.Flags.0 & ADDRESSED_GUEST_FLAGS != 0
     {
         addressed_native_desc(desc)
     } else {
@@ -93,6 +95,21 @@ pub(super) fn validate(
         || (planes(desc) == 2 && !is_depth(desc))
     {
         return Err(E_NOTIMPL);
+    }
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        let limit = D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
+        let largest = desc
+            .Width
+            .max(u64::from(desc.Height))
+            .max(u64::from(desc.DepthOrArraySize));
+        let max_mips = u64::BITS - largest.leading_zeros();
+        if largest > u64::from(limit)
+            || u32::from(desc.MipLevels) > max_mips
+            || desc.SampleDesc.Count != 1
+            || is_depth(desc)
+        {
+            return Err(E_INVALIDARG);
+        }
     }
     if desc.Width == 0
         || desc.Width > u64::from(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
@@ -268,12 +285,22 @@ pub(super) fn block_extent(format: DXGI_FORMAT) -> [u32; 2] {
     }
 }
 
+pub(super) fn array_layers(desc: &D3D12_RESOURCE_DESC) -> u32 {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize)
+    }
+}
+
 pub(super) fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> u32 {
-    u32::from(desc.MipLevels) * u32::from(desc.DepthOrArraySize) * u32::from(planes(desc))
+    u32::from(desc.MipLevels) * array_layers(desc) * u32::from(planes(desc))
 }
 
 pub(super) fn extent(desc: &D3D12_RESOURCE_DESC, subresource: u32) -> Option<[u32; 2]> {
-    if subresource >= subresource_count(desc) {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        || subresource >= subresource_count(desc)
+    {
         return None;
     }
     let mip = subresource % u32::from(desc.MipLevels);

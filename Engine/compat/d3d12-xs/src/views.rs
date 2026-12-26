@@ -27,6 +27,7 @@ const PLACED_BUFFER_SRV: u32 = u32::from_le_bytes(*b"pSRV");
 const BUFFER_VIEW: u32 = 1;
 const ACCELERATION_STRUCTURE_VIEW: u32 = 11;
 const TEXTURE2D_VIEW: u32 = 4;
+const TEXTURE3D_VIEW: u32 = D3D12_SRV_DIMENSION_TEXTURE3D.0 as u32;
 const TEXTURE2D_MS_VIEW: u32 = D3D12_SRV_DIMENSION_TEXTURE2DMS.0 as u32;
 const TEXTURE2D_MS_ARRAY_VIEW: u32 = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY.0 as u32;
 type Words = [u32; 10];
@@ -285,6 +286,8 @@ unsafe fn read_view_words(
         (TEXTURE2D_MS_VIEW, false) => (4, 4),
         (TEXTURE2D_MS_ARRAY_VIEW, false) => (4, 6),
         (TEXTURE2D_VIEW, true) => (2, 4),
+        (TEXTURE3D_VIEW, false) if !null_resource => (4, 7),
+        (TEXTURE3D_VIEW, true) if !null_resource => (2, 5),
         (ACCELERATION_STRUCTURE_VIEW, false) if null_resource => (4, 6),
         (dimension, false)
             if null_resource
@@ -405,6 +408,7 @@ const _: () = {
     assert!(size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>() == size_of::<Words>());
     assert!(D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 == TEXTURE2D_VIEW);
     assert!(D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 == TEXTURE2D_VIEW);
+    assert!(D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32 == TEXTURE3D_VIEW);
     assert!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == size_of::<Words>());
 };
 
@@ -618,7 +622,10 @@ impl Table {
             return Some(());
         }
         let is_texture = match (&source, shape) {
-            (Some(source), _) => source.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            (Some(source), _) => matches!(
+                source.desc.Dimension,
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D | D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            ),
             (None, Shape::Shader(Some(words)) | Shape::Unordered(Some(words), _)) => {
                 words[1] == TEXTURE2D_VIEW
             }
@@ -970,7 +977,28 @@ fn texture_shader_view(
             let samples = desc.map_or(1, |desc| desc.SampleDesc.Count);
             let layers = desc.map_or(1, |desc| u32::from(desc.DepthOrArraySize));
             match view.ViewDimension {
-                D3D12_SRV_DIMENSION_TEXTURE2D if samples == 1 && layers == 1 => {
+                D3D12_SRV_DIMENSION_TEXTURE3D
+                    if desc.is_some_and(|desc| {
+                        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                    }) =>
+                {
+                    let range = unsafe { view.Anonymous.Texture3D };
+                    let available = mips.checked_sub(range.MostDetailedMip)?;
+                    if available == 0
+                        || range.MipLevels == 0
+                        || (range.MipLevels != u32::MAX && range.MipLevels > available)
+                        || range.ResourceMinLODClamp.is_nan()
+                    {
+                        return None;
+                    }
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2D
+                    if samples == 1
+                        && layers == 1
+                        && desc.is_none_or(|desc| {
+                            desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        }) =>
+                {
                     let range = unsafe { view.Anonymous.Texture2D };
                     let available = mips.checked_sub(range.MostDetailedMip)?;
                     if available == 0
@@ -1057,14 +1085,38 @@ fn write_texture(
                             .cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>()
                             .read_unaligned()
                     };
-                    if view.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D
-                        || desc.is_some_and(|desc| desc.DepthOrArraySize != 1)
-                    {
-                        return None;
-                    }
-                    let slice = unsafe { view.Anonymous.Texture2D };
-                    if slice.MipSlice >= mips || slice.PlaneSlice != 0 {
-                        return None;
+                    match view.ViewDimension {
+                        D3D12_UAV_DIMENSION_TEXTURE2D
+                            if desc.is_none_or(|desc| {
+                                desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                                    && desc.DepthOrArraySize == 1
+                            }) =>
+                        {
+                            let slice = unsafe { view.Anonymous.Texture2D };
+                            if slice.MipSlice >= mips || slice.PlaneSlice != 0 {
+                                return None;
+                            }
+                        }
+                        D3D12_UAV_DIMENSION_TEXTURE3D => {
+                            let desc = desc.filter(|desc| {
+                                desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                            })?;
+                            let slice = unsafe { view.Anonymous.Texture3D };
+                            if slice.MipSlice >= mips || slice.WSize == 0 {
+                                return None;
+                            }
+                            let depth = u32::from(desc.DepthOrArraySize)
+                                .checked_shr(slice.MipSlice)
+                                .unwrap_or(0)
+                                .max(1);
+                            let available = depth.checked_sub(slice.FirstWSlice)?;
+                            if available == 0
+                                || (slice.WSize != u32::MAX && slice.WSize > available)
+                            {
+                                return None;
+                            }
+                        }
+                        _ => return None,
                     }
                     view.Format = format(view.Format)?;
                     Some(view)
