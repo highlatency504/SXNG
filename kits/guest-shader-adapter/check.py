@@ -23,13 +23,13 @@ class RootParameter(c.Structure):
 
 
 class NativeShaderAdapter(views.DescriptorCompute):
-    def root(self, *, graphics=False):
+    def root(self, *, graphics=False, flags=0):
         constants = RootParameter(1, (U64 * 2)(0, 4 if graphics else 2), 0)
         output = RootParameter(4, (U64 * 2)(1, 0), 0)
         entries = [constants] if graphics else [constants, output]
         parameters = (RootParameter * len(entries))(*entries)
         self.assertEqual(c.sizeof(RootParameter), 32)
-        request = VersionedRoot(1, RootDesc(len(parameters), c.addressof(parameters), 0, None, 0))
+        request = VersionedRoot(1, RootDesc(len(parameters), c.addressof(parameters), 0, None, flags))
         serialize = bind(self.modules[1], "D3D12SerializeVersionedRootSignature", HR, PTR, OUT, OUT)
         blob, errors = PTR(), PTR()
         status = serialize(c.byref(request), c.byref(blob), c.byref(errors))
@@ -44,7 +44,12 @@ class NativeShaderAdapter(views.DescriptorCompute):
         return self.create_object(11, views.PIPELINE, (PTR,), c.byref(request))
 
     def test_native_dispatch_retains_constants_root_buffer_and_program(self):
-        root = self.root()
+        self.check_dispatch(self.root())
+
+    def test_native_dispatch_with_direct_heap_flags_uses_its_translated_interface(self):
+        self.check_dispatch(self.root(flags=0xC00))
+
+    def check_dispatch(self, root):
         self.recorder()
         fence = 1
         for width in (32, 64):
@@ -140,6 +145,7 @@ if __name__ == "__main__":
     FIXTURES = args.fixtures.resolve(strict=True)
     suite = unittest.TestSuite(NativeShaderAdapter(name) for name in (
         "test_native_dispatch_retains_constants_root_buffer_and_program",
+        "test_native_dispatch_with_direct_heap_flags_uses_its_translated_interface",
         "test_native_vertex_and_pixel_render_exact_colors",
         "test_rejects_malformed_guest_metadata",
     ))
