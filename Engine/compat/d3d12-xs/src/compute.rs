@@ -79,12 +79,19 @@ enum State {
     Pipeline(Arc<Program>),
 }
 
-#[repr(C)]
+#[repr(C, align(16))]
 struct Child {
     header: Header<16>,
+    pipeline_packet: [u32; 8],
     parent: DeviceRef,
     state: State,
 }
+
+const _: () = {
+    assert!(std::mem::align_of::<Child>() == 16);
+    assert!(std::mem::offset_of!(Child, pipeline_packet) == 0x10);
+    assert!(std::mem::offset_of!(Child, parent) == 0x30);
+};
 
 static VTABLE: Vtable<16> = {
     let mut slots = unsupported_slots![COMPUTE;0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
@@ -142,6 +149,7 @@ unsafe extern "system" fn get_device(this: *const Child, iid: *const GUID, out: 
 unsafe fn publish(parent: *mut Device, state: State, out: Output) -> i32 {
     let child = Box::new(Child {
         header: Header::new(&VTABLE),
+        pipeline_packet: [0; 8],
         parent: unsafe { DeviceRef::retain(parent) },
         state,
     });
@@ -378,18 +386,12 @@ pub(super) unsafe extern "system" fn create_pipeline(
 pub(super) unsafe extern "system" fn create_pipeline_x(
     parent: *mut Device,
     desc: *const ComputeHead,
-    extensions: u32,
+    _: u32,
     _: *const c_void,
     iid: *const GUID,
     out: Output,
 ) -> i32 {
-    if extensions == 0 {
-        return unsafe { create_pipeline(parent, desc, iid, out) };
-    }
-    match unsafe { validate(iid, out, false) } {
-        Ok(()) => E_NOTIMPL,
-        Err(status) => status,
-    }
+    unsafe { create_pipeline(parent, desc, iid, out) }
 }
 
 pub(super) unsafe fn create_compute(
